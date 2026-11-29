@@ -38,6 +38,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["interface_style", "color_scheme"],
       },
       {
+        text: "With each launch, your Picture in Picture settings: whether Automatic Picture in Picture, Keep playing in the background, the mini player and showing it in every space are on, and the skip length you chose",
+        fields: ["auto_pip", "background_play", "mini_player", "mini_player_every_space", "media_skip_seconds"],
+      },
+      {
         text: "With each launch, whether your color matches your Mac, is one of Ardia’s colors, or is a custom theme. Never which colors",
         fields: ["color_choice"],
       },
@@ -50,8 +54,16 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["glass_render"],
       },
       {
+        text: "With each launch, whether Page Border is on in Appearance and its corner radius in points. Both can be changed only on iPad, so other devices send the defaults",
+        fields: ["page_border", "page_corner_radius"],
+      },
+      {
         text: "On Android, with each launch, whether the Material You design was off, and with it on, whether Dynamic Colors used your wallpaper, Ardia used your custom color, or the phone gave no wallpaper palette and Ardia used its own",
         fields: ["material_colors"],
+      },
+      {
+        text: "On Android, with each launch, how many text colors in your wallpaper palette Ardia had to darken or lighten because they were too close to the color behind them to read. Never the colors",
+        fields: ["material_inks_fixed"],
       },
       {
         text: "With each launch, whether Ardia last left the screen normally, was still in front when it stopped (a crash, a forced quit or the system ending it), or there was nothing to compare, because this is the first launch or sharing was off then",
@@ -64,6 +76,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       {
         text: "In the same daily counts: how many errors in Ardia’s own code it recovered from without stopping. A count only, never the error",
         fields: ["js_errors"],
+      },
+      {
+        text: "In the same daily counts: how many downloads were saved, how many stopped partway, and how many Ardia couldn’t start because of the kind of link. Counts only, never the file, its name or the site, and never from a private tab",
+        fields: ["downloads_saved", "downloads_failed", "downloads_refused"],
       },
       {
         text: "How long Ardia took to open, from when the system started it to its first screen, and how much of that passed before its code began to run",
@@ -98,8 +114,8 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["tray_incognito_switches", "incognito_unavailable"],
       },
       {
-        text: "In the same daily counts, on iPhone: how often you summarized a page by pinching in or from the page menu, how many summaries Apple Intelligence wrote on the phone or were the page’s own lines, and how many it couldn’t write. Counts only, never which page or what the summary said",
-        fields: ["page_summaries_pinched", "page_summaries_from_menu", "page_summaries_on_device", "page_summaries_excerpts", "page_summaries_failed"],
+        text: "In the same daily counts, on iPhone: how often you summarized a page by pinching in or from the page menu, how many summaries Apple Intelligence wrote on the phone or were the page’s own lines, how many it couldn’t write, and how often you shared a summary. Counts only, never which page or what the summary said",
+        fields: ["page_summaries_pinched", "page_summaries_from_menu", "page_summaries_on_device", "page_summaries_excerpts", "page_summaries_failed", "page_summaries_shared"],
       },
       {
         text: "In the same daily counts, on Android: when a search answer or a page summary couldn’t use Gemini Nano, why: it was still downloading, its download stopped, Google doesn’t offer it to apps on this phone, it needed a Google AICore or system update, it didn’t start, or it started but couldn’t write; and how often you rewrote a search answer with Gemini Nano once its download finished. Counts only, never what you searched for or which page",
@@ -166,6 +182,14 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["launch_looks_stale"],
       },
       {
+        text: "In the same daily counts, on iPhone: how often a screenshot’s Full Page tab got the page as a PDF, never while browsing privately. Counts only, never which page",
+        fields: ["full_page_pdf_provided"],
+      },
+      {
+        text: "In the same daily counts, on Android: how often a system screenshot’s Capture more scrolled a page for a longer picture, and whether that ended with every part drawn, was cut short, or couldn’t draw the page, never while browsing privately. Counts only, never which page or what it showed",
+        fields: ["scroll_capture_started", "scroll_capture_ended_complete", "scroll_capture_ended_cancelled", "scroll_capture_failed"],
+      },
+      {
         text: "In the same daily counts: how often you opened one of the Settings panes, such as General or Tabs. Counts only, never which pane or what you changed",
         fields: ["settings_panes_opened"],
       },
@@ -182,8 +206,16 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["web_videos_floated", "web_videos_kept_playing"],
       },
       {
+        text: "In the same daily counts, on iPhone: how often the mini player appeared for a tab playing off screen (once each time something starts playing), how often you tapped it to go back to the tab, closed it or used its play, skip or Picture in Picture buttons, how often a video or song was still playing 5 seconds after you left Ardia, how often a page refused to keep playing, how often leaving Ardia paused something playing because Keep playing in the background was off, how often a page took more than half a second to answer that pause, how often that pause only landed after you’d come back, so the page played again or refused to, how often a video floated into Picture in Picture by itself as you left Ardia or iPhone refused to float it, and how often Picture in Picture’s return button brought you back to its tab. Counts only, never which video, song or page, and never while browsing privately",
+        fields: ["mini_player_shown", "mini_player_returned", "mini_player_closed", "mini_player_controls_used", "media_kept_playing_background", "media_resumes_refused", "media_paused_on_leaving", "media_departure_answers_late", "media_departures_undone", "media_departure_undo_refused", "auto_pip_started", "auto_pip_refused", "pip_returned_to_tab"],
+      },
+      {
         text: "In the same daily counts, on Android: how many glass buttons and bars found nothing under them to blur, so they drew a flat fill instead of glass. Counts only",
         fields: ["glass_unsourced"],
+      },
+      {
+        text: "In the same daily counts, on Android: how often a glass button or bar had to be darkened or lightened so its text stayed readable over a very bright or very dark page. Counts only, never which page",
+        fields: ["glass_plates_pulled"],
       },
       {
         text: "In the same daily counts, on Android: how often you tapped the Ardia logo on the start page to search. Counts only, and never while browsing privately",
@@ -212,6 +244,14 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       {
         text: "In the same daily counts, on Android: how often the content blocker built and installed its rule engine. Counts only, never which lists or sites",
         fields: ["blocker_engines_installed"],
+      },
+      {
+        text: "In the same daily counts: how often you retried a failed download, cancelled one in Downloads, opened Downloads from the download ring or check in the address bar, or opened it from the warning a failed download leaves there, never while browsing privately or for a private download. Counts only, never which file or site",
+        fields: ["downloads_retried", "downloads_cancelled", "download_indicator_opened", "download_warning_opened"],
+      },
+      {
+        text: "In the same daily counts on Android: how often you opened a finished download from its notification and how often you cancelled a download from its notification, never for a private download. Counts only, never which file or site",
+        fields: ["download_notifications_opened", "download_notification_cancels"],
       },
     ],
   },
