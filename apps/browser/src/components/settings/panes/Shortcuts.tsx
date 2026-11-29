@@ -1,7 +1,7 @@
 import { cancelShortcutRecording, recordShortcut, type MenuShortcut, useCtrlTabKeys } from "../../../state/commands/commandShortcuts";
 import { Box, Button, EmptyState, PopUp, SearchField, space, Text, type Option } from "../../ui";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { View, type LayoutChangeEvent } from "react-native";
 import { PLATFORM_FEATURES } from "../../../lib/platformFeatures";
 import { useSettings } from "../../../state/browser/hooks";
 import type { Settings } from "../../../state/settings/settings";
@@ -12,7 +12,7 @@ import { setting, type SettingId } from "../settingsIndex";
 import { shortcutSearchHit } from "../shortcutSearch";
 import { shortcutItems } from "../../../state/settings/paneData";
 import { useResource } from "../../../state/settings/resources";
-import { comboKey, formatShortcut, type Shortcut } from "../../../state/commands/shortcuts";
+import { comboKey, formatShortcut, type ResolvedShortcuts, type Shortcut } from "../../../state/commands/shortcuts";
 import { splitLinkModifierOf, type PeekModifier, type SplitLinkModifier } from "../../../state/settings/settings";
 import { keyText } from "../../../state/commands/keyText";
 import type { SettingsPlace } from "../../../state/settings/settingsWindows";
@@ -21,11 +21,15 @@ import { bindsCombo, parseCombo } from "../../../state/commands/comboQuery";
 import { commandBarKeywords } from "../../../state/omnibox/barActions";
 import { noteShortcutsKeywordFind } from "../../../state/telemetry/settingsPickerCounts";
 import { ShortcutConflict, ShortcutField, useResolvedShortcuts } from "../ShortcutField";
+import { ShowMore, usePendingRows } from "../Deferred";
+import { canPredictShortcutRow, keepShortcutRowHeights, noteShortcutRowHeight, predictShortcutRowHeights, SHORTCUT_ROW_DIVIDER, shortcutRowHeight, type ShortcutRowKind, type ShortcutRowParts } from "../shortcutRowHeights";
+import { conflictMessage } from "../../../state/commands/shortcutConflicts";
 import { applyRecordedShortcut, clearShortcut, NO_SHORTCUT } from "../../../state/settings/recordedShortcut";
 
 type Filter = "all" | "customized" | "conflicts";
 
 const EXTENSION_ITEM = "openExtension:";
+const LIVE_ROWS_BATCH = 12;
 const KEY_SEARCH_SETTLE_MS = 1000;
 const KEY_SEARCH_CANCEL_PRESS_MS = 600;
 
@@ -48,16 +52,16 @@ const SPLIT_WITH: Option<SplitLinkModifier>[] = [
 
 const withNote = (anchor: SettingId, note: string | null) => (note ? `${setting(anchor).description ?? ""} ${note}`.trim() : undefined);
 
-export function ShortcutsPane(_place: SettingsPlace) {
+export function ShortcutsPane({ visit }: SettingsPlace & { visit: number }) {
   return (
     <View>
-      <KeyboardSection />
+      <KeyboardSection visit={visit} />
       <ClicksSection />
     </View>
   );
 }
 
-function KeyboardSection() {
+function KeyboardSection({ visit }: { visit: number }) {
   const overrides = useSettings((s) => s.shortcuts);
   const [loaded] = useResource(shortcutItems);
   const items = loaded ?? null;
@@ -79,12 +83,12 @@ function KeyboardSection() {
   const effective = (item: MenuShortcut): Shortcut => resolved.bindings.get(item.id)?.[0] ?? NO_SHORTCUT;
   const conflictsOf = (item: MenuShortcut) => resolved.conflictsOf(item.id).flatMap((id) => byId.get(id) ?? []);
 
-  const record = async (item: MenuShortcut) => {
+  const record = useCallback(async (item: MenuShortcut) => {
     setRecording(item.id);
     const combo = await recordShortcut();
     setRecording(null);
     applyRecordedShortcut(item, combo);
-  };
+  }, []);
 
   const searchKeys = async () => {
     if (Date.now() - keySearchEndedAt.current < KEY_SEARCH_CANCEL_PRESS_MS) return;
@@ -112,6 +116,28 @@ function KeyboardSection() {
   const menuItems = shown.filter((i) => !i.id.startsWith(EXTENSION_ITEM));
   const extensionItems = shown.filter((i) => i.id.startsWith(EXTENSION_ITEM));
   const menus = [...new Set(menuItems.map((i) => i.path[0] ?? ""))];
+  const menuGroups = menus.map((menu) => menuItems.filter((i) => (i.path[0] ?? "") === menu));
+  const ordered = [...menuGroups.flat(), ...extensionItems];
+  const [heightsSeen, noteHeightsChanged] = useReducer((n: number) => n + 1, 0);
+  const heightsFrame = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (heightsFrame.current !== null) cancelAnimationFrame(heightsFrame.current);
+  }, []);
+  useEffect(() => keepShortcutRowHeights(new Set((items ?? []).map((item) => item.id))), [items]);
+  const noteHeight = useCallback((row: ShortcutRowParts, width: number, height: number) => {
+    if (!noteShortcutRowHeight(row, width, height) || heightsFrame.current !== null) return;
+    heightsFrame.current = requestAnimationFrame(() => {
+      heightsFrame.current = null;
+      noteHeightsChanged();
+    });
+  }, []);
+  const layoutInputs = useRef({ resolved, items, overrides, revision: 0 });
+  if (layoutInputs.current.resolved !== resolved || layoutInputs.current.items !== items || layoutInputs.current.overrides !== overrides) {
+    layoutInputs.current = { resolved, items, overrides, revision: layoutInputs.current.revision + 1 };
+  }
+  const partsOf = (item: MenuShortcut) => shortcutRowLook(item, resolved, byId, !!overrides[item.id]).parts;
+  const pendingHeight = (item: MenuShortcut) => shortcutRowHeight(partsOf(item));
+  const live = usePendingRows(visit, ordered.length, LIVE_ROWS_BATCH, (index) => pendingHeight(ordered[index]!) + SHORTCUT_ROW_DIVIDER, `${query}|${filter}|${ordered.length}|${heightsSeen}|${layoutInputs.current.revision}`, ordered.some((item) => !canPredictShortcutRow(partsOf(item))));
   const customizedCount = Object.keys(overrides).length + resolved.mouse.size;
   const found = shown.length > 0;
   const foundByKeyword = !combo && !!query.trim() && shown.some((item) => hitOf(item) === "keyword");
@@ -131,33 +157,40 @@ function KeyboardSection() {
     return () => clearTimeout(timer);
   }, [query, foundByKeyword]);
 
-  const itemRow = (item: MenuShortcut) => {
-    const others = conflictsOf(item);
-    return (
-      <Row
+  if (live.count < ordered.length) predictShortcutRowHeights(ordered.slice(live.count).map(partsOf));
+  const groupRows = (list: MenuShortcut[], start: number) => {
+    const mounted = list.slice(0, Math.max(0, live.count - start));
+    const pending = list.slice(mounted.length);
+    const rows = mounted.map((item) => (
+      <ShortcutRow
         key={item.id}
-        icon={null}
-        title={item.title}
-        description={
-          others.length ? (
-            <ShortcutConflict titles={others.map((o) => o.title)} />
-          ) : item.path.length > 1 ? (
-            item.path.slice(1).join(" › ")
-          ) : undefined
-        }
-      >
-        {overrides[item.id] && <Button variant="icon" icon="arrow.uturn.backward" size="m" onPress={() => setShortcutOverride(item.id, null)} tooltip="Reset to Default" />}
-        <ShortcutField
-          combo={effective(item)}
-          mouse={resolved.mouse.get(item.id)}
-          onClearMouse={() => setMouseShortcut(item.id, null)}
-          remappable={item.remappable}
-          recording={recording === item.id}
-          onRecord={() => void record(item)}
-          onClear={() => clearShortcut(item)}
-        />
-      </Row>
-    );
+        item={item}
+        overridden={!!overrides[item.id]}
+        recording={recording === item.id}
+        resolved={resolved}
+        byId={byId}
+        onRecord={record}
+        onHeight={noteHeight}
+      />
+    ));
+    if (!pending.length) return rows;
+    const heights = pending.map(pendingHeight);
+    const height = heights.reduce((sum, rowHeight) => sum + rowHeight, 0) + (pending.length - 1) * SHORTCUT_ROW_DIVIDER;
+    if (start + mounted.length !== live.count) return [...rows, <View key="pending" style={{ height }} />];
+    return [
+      ...rows,
+      <View key={live.edge.key} ref={live.edge.ref} collapsable={false} onLayout={live.edge.onLayout} style={{ height }}>
+        <ShowMore label="Show More Commands" onPress={live.showMore}>
+          <View style={{ height: heights[0] }} />
+        </ShowMore>
+      </View>,
+    ];
+  };
+  let groupStart = 0;
+  const nextGroup = (list: MenuShortcut[]) => {
+    const start = groupStart;
+    groupStart += list.length;
+    return groupRows(list, start);
   };
 
   return (
@@ -185,10 +218,10 @@ function KeyboardSection() {
           <EmptyState symbol={combo ? "keyboard" : "magnifyingglass"} title={combo ? `No command uses ${formatShortcut(combo)}` : "No matching commands"} />
         </View>
       )}
-      {menus.map((menu) => (
+      {menus.map((menu, i) => (
         <View key={menu}>
           <SectionHeader title={menu} />
-          <Group>{menuItems.filter((i) => (i.path[0] ?? "") === menu).map(itemRow)}</Group>
+          <Group>{nextGroup(menuGroups[i]!)}</Group>
         </View>
       ))}
       <View style={EXTENSIONS}>
@@ -196,12 +229,57 @@ function KeyboardSection() {
           <Row anchor="shortcuts.extensionShortcuts">
             <Button title="Edit…" onPress={() => openUrls(["chrome://extensions/shortcuts"])} />
           </Row>
-          {extensionItems.map(itemRow)}
+          {nextGroup(extensionItems)}
         </Group>
       </View>
     </>
   );
 }
+
+function shortcutRowLook(item: MenuShortcut, resolved: ResolvedShortcuts, byId: ReadonlyMap<string, MenuShortcut>, overridden: boolean) {
+  const others = resolved.conflictsOf(item.id).flatMap((id) => byId.get(id)?.title ?? []);
+  const combo = resolved.bindings.get(item.id)?.[0] ?? NO_SHORTCUT;
+  const mouse = resolved.mouse.get(item.id);
+  const path = item.path.length > 1 ? item.path.slice(1).join(" › ") : undefined;
+  const kind: ShortcutRowKind = others.length ? "conflict" : path ? "path" : "plain";
+  const keys = formatShortcut(combo) || (item.remappable ? "None" : "—");
+  const mouseKeys = mouse ? formatShortcut(mouse) : null;
+  const description = others.length ? conflictMessage(others) : (path ?? null);
+  const shape = JSON.stringify([item.title, kind, description, keys, mouseKeys, overridden, item.remappable]);
+  const parts: ShortcutRowParts = { id: item.id, shape, kind, title: item.title, description, keys, mouse: mouseKeys, remappable: item.remappable, overridden };
+  return { others, combo, mouse, path, parts };
+}
+
+const ShortcutRow = memo(function ShortcutRow({ item, overridden, recording, resolved, byId, onRecord, onHeight }: {
+  item: MenuShortcut;
+  overridden: boolean;
+  recording: boolean;
+  resolved: ResolvedShortcuts;
+  byId: ReadonlyMap<string, MenuShortcut>;
+  onRecord: (item: MenuShortcut) => Promise<void>;
+  onHeight: (row: ShortcutRowParts, width: number, height: number) => void;
+}) {
+  const { others, combo, mouse, path, parts } = shortcutRowLook(item, resolved, byId, overridden);
+  return (
+    <Row
+      icon={null}
+      title={item.title}
+      description={others.length ? <ShortcutConflict titles={others} /> : path}
+      onLayout={recording ? undefined : ({ nativeEvent: { layout } }: LayoutChangeEvent) => onHeight(parts, layout.width, layout.height)}
+    >
+      {overridden && <Button variant="icon" icon="arrow.uturn.backward" size="m" onPress={() => setShortcutOverride(item.id, null)} tooltip="Reset to Default" />}
+      <ShortcutField
+        combo={combo}
+        mouse={mouse}
+        onClearMouse={() => setMouseShortcut(item.id, null)}
+        remappable={item.remappable}
+        recording={recording}
+        onRecord={() => void onRecord(item)}
+        onClear={() => clearShortcut(item)}
+      />
+    </Row>
+  );
+});
 
 const ORDER_NOW: Record<Settings["tabSwitcherOrder"], string> = { recent: "Goes to your recent tabs", inOrder: "Steps through your tabs in order" };
 const VIEW_NOW: Record<Settings["tabSwitcherView"], string> = { thumbnails: ", with page previews.", compactList: ", with a compact list.", none: "." };

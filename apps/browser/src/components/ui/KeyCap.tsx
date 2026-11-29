@@ -3,7 +3,7 @@ import { Text } from "./Text";
 import { useTheme } from "./theme";
 import { font, radius, space, weight, withAlpha } from "./tokens";
 
-const KEY_CAP = { height: 24, minWidth: 38, editingRing: 1.5, editingFill: 0.2 } as const;
+export const KEY_CAP = { height: 24, minWidth: 38, editingRing: 1.5, editingFill: 0.2 } as const;
 
 export function KeyCap({ keys, editing = false, empty = false, hovered = false, scale = 1 }: { keys: string[]; editing?: boolean; empty?: boolean; hovered?: boolean; scale?: number }) {
   const theme = useTheme();

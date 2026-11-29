@@ -64,7 +64,7 @@ export function LookStep() {
   }, [active]);
   useEffect(() => {
     if (id !== "lookMore") return;
-    void Promise.all([appIcons(56), currentAppIcon()]).then(
+    void Promise.all([appIcons(), currentAppIcon()]).then(
       ([list, current]) => setIcons({ list, current }),
       () => {},
     );

@@ -19,9 +19,13 @@ export type ShortcutState = { settings: { shortcuts: ShortcutOverrides; mouseSho
 type MenuBar = { listed: ReadonlySet<string>; fixed: readonly ShortcutSource[] };
 
 const useMenuBar = create<{ bar: MenuBar | undefined; revision: number }>()(() => ({ bar: undefined, revision: 0 }));
+let offeredJson: string | null = null;
 let resolvedFor: { overrides: ShortcutOverrides; mouse: ShortcutOverrides | undefined; profiles: readonly string[]; menuBar: MenuBar | undefined; resolved: ResolvedShortcuts } | undefined;
 
 export function setMenuBarShortcuts(offered: readonly MenuShortcut[]) {
+  const json = JSON.stringify(offered);
+  if (json === offeredJson && useMenuBar.getState().bar) return;
+  offeredJson = json;
   const items = offered.filter((item) => !UNAVAILABLE_COMMANDS.has(item.id));
   const fixed = items.flatMap((item): ShortcutSource[] =>
     item.remappable ? [] : [{ id: item.id, fixed: true, keys: [{ key: item.key, modifiers: item.modifiers }] }],

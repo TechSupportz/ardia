@@ -114,6 +114,19 @@ type NativeFrame = { image: string; symbol?: string; symbolOffset?: number; offs
 
 export type ShareAnchor = [number, number, number, number];
 
+export type TextMeasureSpec = {
+  text: string;
+  fontSize: number;
+  fontWeight?: string;
+  fontFamily?: string;
+  lineHeight?: number;
+  letterSpacing?: number;
+  width?: number;
+  maxLines?: number;
+};
+
+export type TextSize = [width: number, height: number];
+
 export type IntroMusicCues = {
   icon: number;
   letters: number;

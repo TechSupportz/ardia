@@ -4,7 +4,7 @@ import MachO
 import ExpoModulesCore
 
 public class AppModule: Module, AppNative {
-  static var apiVersion: Int { 101 }
+  static var apiVersion: Int { 102 }
 
   static func interfaceScale() -> Double { Double(InterfaceScale.scale) }
 
@@ -27,7 +27,9 @@ public class AppModule: Module, AppNative {
 
   static func addToDock() -> Bool { DockTile.add() }
 
-  static func appIcons(_ size: Double) -> [[String: Any]] { AppIcons.variants.map { ["id": $0.id, "name": $0.name, "flat": $0.flat, "preview": AppIcons.preview($0.id, size: size) as Any] } }
+  static func appIcons() -> [[String: Any]] {
+    AppIcons.variants.map { ["id": $0.id, "name": $0.name, "flat": $0.flat, "preview": AppIcons.assetName($0.id) + ".png"] }
+  }
 
   static func appIcon() -> String { AppIcons.current }
 
@@ -97,6 +99,8 @@ public class AppModule: Module, AppNative {
 
   static func launchConfig() -> [String: Any] { LaunchConfig.shared.snapshot }
 
+  static func measureTexts(_ specsJson: String) -> [[Double]]? { TextMeasure.measure(specsJson) }
+
   public func definition() -> ModuleDefinition {
     Name(Self.moduleName)
     Self.apiVersionConstant
@@ -137,6 +141,7 @@ public class AppModule: Module, AppNative {
     Self.setIntroMusicMutedFunction
     Self.stopIntroMusicFunction
     Self.launchConfigFunction
+    Self.measureTextsFunction
   }
 
   private static func infoString(_ key: String) -> String? {

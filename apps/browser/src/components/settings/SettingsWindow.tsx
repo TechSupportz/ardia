@@ -1,11 +1,11 @@
 import { Button, ListRow, NativeFormContext, space, Symbol, Text, VisualEffect, WindowDragRegion } from "../ui";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ScrollView, StyleSheet, View } from "react-native";
 import { useProfile } from "../../state/browser/hooks";
 import { usePluginTitle } from "../../state/plugins/hooks";
 import { trackSettingsSection } from "../../state/telemetry/track";
 import { preparePane, usePaneLoaded } from "../../state/settings/paneData";
-import { dropReveal, revealTargetShown, revealWanted, runReveal, settingsSearchHost, useSettingsSearch } from "../../state/settings/searchState";
+import { currentSettingsSearch, dropReveal, revealTargetShown, revealWanted, runReveal, settingsSearchHost, useSettingsSearch } from "../../state/settings/searchState";
 import { anchorView } from "./anchors";
 import { findSetting, resolveSettingId, PANES, paneTitle } from "./settingsIndex";
 import { SettingsPaneContext, UnshownSettingsProvider } from "./Form";
@@ -21,7 +21,7 @@ import { ShortcutsPane } from "./panes/Shortcuts";
 import { TabsPane } from "./panes/Tabs";
 import { useSettingsSheet } from "../../state/settings/sheet";
 import { SettingsConsentSheet } from "../plugins/SettingsConsentSheet";
-import { claimSettingsOpenAt, forgetSettingsScroll, goToSettingsPane, SETTINGS_WINDOW_ID, settingsScrollFor, settingsBack, settingsForward, settingsPageKey, settingsPlaceKey, useSettingsNav, type SettingsPane, type SettingsPlace } from "../../state/settings/settingsWindows";
+import { claimSettingsOpenAt, currentSettingsNav, forgetSettingsScroll, goToSettingsPane, onTargetedSettingsOpen, SETTINGS_WINDOW_ID, settingsScrollFor, settingsBack, settingsForward, settingsPageKey, settingsPlaceKey, useSettingsNav, type SettingsPane, type SettingsPlace } from "../../state/settings/settingsWindows";
 import { closeProfileIconPickerIn } from "../../state/profiles/iconPicker";
 import { ProfileIconPicker } from "../profiles/ProfileIconPicker";
 import { showCreateProfileSheets } from "../profiles/CreateProfile";
@@ -40,6 +40,8 @@ import { noteSettingsScroll } from "../../state/settings/growingRows";
 import { revealScrollTarget, settingsLayoutKey, settingsScroller, type ScrollMove } from "../../state/settings/paneScroll";
 import { noteSettingsScrollRestore } from "../../state/telemetry/usage";
 import { consentToken } from "../../state/telemetry/choice";
+import { AfterSettingsLayout, SettingsContentContext } from "./Deferred";
+import { noteSettingsReach, noteSettingsViewport } from "../../state/settings/settingsReach";
 
 const SIDEBAR = settingsLayout.sidebarWidth;
 const TOOLBAR = pageToolbar.window.height;
@@ -52,6 +54,12 @@ const PREFETCH_DELAY_MS = 150;
 let layoutGenerations = 0;
 
 type ShownPane = SettingsPlace & { visit: number };
+type SidebarSelection = {
+  pane: SettingsPane;
+  profileId: string | null;
+  from: ReturnType<typeof currentSettingsNav>;
+  sequence: number;
+};
 
 function useShownPane(openedAt: number | null): ShownPane | null {
   const nav = useSettingsNav();
@@ -120,22 +128,27 @@ function PaneScrollView({
       scrollEventThrottle={16}
       onScroll={({ nativeEvent: { contentOffset, layoutMeasurement, contentSize } }) => {
         scrollMemory.scrolled(contentOffset.y, contentSize.height - layoutMeasurement.height, contentSize.height, { layout, generation });
-        noteSettingsScroll(contentOffset.y, layoutMeasurement.height, contentSize.height);
+        if (shown?.visit === currentSettingsNav().visit) {
+          noteSettingsScroll(contentOffset.y, layoutMeasurement.height, contentSize.height);
+          noteSettingsReach(shown.visit, contentOffset.y, layoutMeasurement.height);
+        }
       }}
       onLayout={(e) => {
         viewport.current = e.nativeEvent.layout.height;
+        noteSettingsViewport(e.nativeEvent.layout.height, e.nativeEvent.layout.width);
         scrollMemory.resized(e.nativeEvent.layout.height);
       }}
       contentContainerStyle={PANE_SCROLL}>
       <View
-        key={page}
         ref={content}
         collapsable={false}
         style={PANE_COLUMN}>
         {shown ? (
           <NativeFormContext.Provider value>
             <SettingsPaneContext.Provider value={shown.pane}>
-              <Pane {...shown} />
+              <SettingsContentContext.Provider value={content}>
+                <Pane key={page} {...shown} />
+              </SettingsContentContext.Provider>
             </SettingsPaneContext.Provider>
           </NativeFormContext.Provider>
         ) : null}
@@ -149,6 +162,36 @@ export function SettingsWindow() {
   const look = useSettingsColors();
   useWindowChrome();
   const nav = useSettingsNav();
+  const query = useSettingsSearch((s) => s.query);
+  const [pendingSidebar, setPendingSidebar] = useState<SidebarSelection | null>(null);
+  const sequence = useRef(0);
+  const sidebarSelection = pendingSidebar?.from === nav && !query.trim() ? pendingSidebar : null;
+  if (pendingSidebar && !sidebarSelection) setPendingSidebar(null);
+
+  useEffect(() => onTargetedSettingsOpen(() => {
+    sequence.current++;
+    setPendingSidebar(null);
+  }), []);
+
+  const selectSidebarPane = (pane: SettingsPane) => {
+    const from = currentSettingsNav();
+    const profileId = settingsProfileFor(pane, from);
+    const next = ++sequence.current;
+    if (from.pane === pane) {
+      setPendingSidebar(null);
+      goToSettingsPane(pane, profileId);
+      return;
+    }
+    setPendingSidebar({ pane, profileId, from, sequence: next });
+  };
+
+  const finishSidebarSelection = () => {
+    if (!sidebarSelection || sequence.current !== sidebarSelection.sequence ||
+        currentSettingsNav() !== sidebarSelection.from || currentSettingsSearch().query.trim()) return;
+    goToSettingsPane(sidebarSelection.pane, sidebarSelection.profileId);
+    setPendingSidebar(null);
+  };
+
   const [openedAt] = useState(claimSettingsOpenAt);
   const shown = useShownPane(openedAt);
   usePrefetchAllPanes(shown?.pane ?? null);
@@ -180,7 +223,6 @@ export function SettingsWindow() {
   useEffect(() => closeProfileIconPickerIn(SETTINGS_WINDOW_ID), [key]);
   const content = useRef<View>(null);
   const viewport = useRef(0);
-  const query = useSettingsSearch((s) => s.query);
   const reveal = useSettingsSearch((s) => s.reveal);
   const revealPane = reveal ? (findSetting(reveal.id)?.pane ?? null) : null;
   const switched = useRef(key);
@@ -230,10 +272,11 @@ export function SettingsWindow() {
         ) : (
           <ScrollView style={{ flex: 1 }} contentContainerStyle={SIDEBAR_LIST}>
             {PANES.map((p) => (
-              <SidebarItem key={p.id} title={p.title} icon={p.icon} tint={paneTints[p.tint]} selected={nav.pane === p.id} onPress={() => goToSettingsPane(p.id, settingsProfileFor(p.id, nav))} />
+              <SidebarItem key={p.id} title={p.title} icon={p.icon} tint={paneTints[p.tint]} selected={(sidebarSelection?.pane ?? nav.pane) === p.id} onPress={() => selectSidebarPane(p.id)} />
             ))}
           </ScrollView>
         )}
+        {sidebarSelection && <AfterSettingsLayout key={sidebarSelection.sequence} onReady={finishSidebarSelection} />}
       </View>
       <View style={{ width: StyleSheet.hairlineWidth * 2, backgroundColor: look.sidebarDivider }} />
       <View style={{ flex: 1 }}>
@@ -270,7 +313,7 @@ const SIDEBAR_LIST = { paddingHorizontal: space.ml, paddingBottom: space.l, gap:
 const WINDOW_TITLE = { marginLeft: space.m } as const;
 const PANE_SCROLL = { alignItems: "center", paddingBottom: settingsLayout.paneBottom } as const;
 const PANE_COLUMN = { width: "100%", maxWidth: settingsLayout.paneMaxWidth, paddingHorizontal: space.xxxl } as const;
-const PANE_VIEWS: Record<SettingsPane, (place: SettingsPlace) => ReactNode> = {
+const PANE_VIEWS: Record<SettingsPane, (place: ShownPane) => ReactNode> = {
   general: (place) => <GeneralPane {...place} />,
   profiles: (place) => <ProfilesPane {...place} />,
   tabs: (place) => <TabsPane {...place} />,
@@ -281,9 +324,9 @@ const PANE_VIEWS: Record<SettingsPane, (place: SettingsPlace) => ReactNode> = {
   advanced: (place) => <AdvancedPane {...place} />,
 };
 
-function Pane(place: SettingsPlace): ReactNode {
+const Pane = memo(function Pane(place: ShownPane): ReactNode {
   return PANE_VIEWS[place.pane](place);
-}
+});
 
 function SidebarItem({ title, icon, tint, selected, onPress }: { title: string; icon: string; tint: string; selected: boolean; onPress: () => void }) {
   return (

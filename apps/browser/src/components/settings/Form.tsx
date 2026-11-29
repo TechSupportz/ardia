@@ -1,5 +1,5 @@
 import { Children, createContext, isValidElement, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Animated, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
+import { Animated, StyleSheet, View, type LayoutChangeEvent, type StyleProp, type ViewStyle } from "react-native";
 import { useSettingsSearch } from "../../state/settings/searchState";
 import { useSync } from "../../state/sync/engine";
 import { useCalendar } from "../../state/live/calendar";
@@ -129,6 +129,7 @@ export function Row({
   children,
   icon,
   onPress,
+  onLayout,
   anchor,
 }: {
   title?: ReactNode;
@@ -136,11 +137,12 @@ export function Row({
   children?: ReactNode;
   icon?: ReactNode;
   onPress?: () => void;
+  onLayout?: (event: LayoutChangeEvent) => void;
   anchor?: SettingId;
 }) {
   const entry = anchor ? setting(anchor) : undefined;
   const row = (
-    <PlainRow title={title ?? entry?.title} description={description === undefined ? (entry?.explained ? entry.description : undefined) : description} icon={icon} onPress={onPress}>
+    <PlainRow title={title ?? entry?.title} description={description === undefined ? (entry?.explained ? entry.description : undefined) : description} icon={icon} onPress={onPress} onLayout={onLayout}>
       {children}
     </PlainRow>
   );

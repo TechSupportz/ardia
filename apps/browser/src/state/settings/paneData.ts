@@ -20,7 +20,7 @@ import { getDownloadSettings, setDownloadSettings, type DownloadSettings } from 
 import { getExternalAppAllowances, getPreloadPages, getSiteSettingsOrigins, getZoomLevels, setPreloadPages } from "../../platform/siteSettings";
 import { getPasswordAutofill, setPasswordAutofill } from "../../platform/passwords";
 import { orWarn } from "../../lib/fallback";
-import { menuShortcuts } from "../../platform/commands";
+import { menuShortcuts, type MenuShortcut } from "../../platform/commands";
 import { setMenuBarShortcuts } from "../commands/commandShortcuts";
 import { UNAVAILABLE_COMMANDS } from "../commands/commandCatalog";
 import { currentSettings } from "../browser/current";
@@ -40,13 +40,12 @@ import { askedValue, rememberAsked } from "./autofillAsked";
 export { passwordAutofill };
 
 export const APP_ICON_SIZE = 56;
-
 export const loginItem = resource("loginItem", () => launchAtLoginStatus().catch(() => "notRegistered"));
 export const defaultBrowser = resource("defaultBrowser", () => isDefaultBrowser().catch(() => false));
 export const updater = resource("updater", (): Promise<UpdaterState> => updaterState().catch(() => ({ available: false })));
 export const syncFolder = resource("syncFolder", (folder: string | null) => folderInfo(folder).catch(() => null));
 export const appIconChoices = resource("appIcons", () =>
-  Promise.all([appIcons(APP_ICON_SIZE), currentAppIcon()]).then(([icons, current]) => ({ icons, current }), () => ({ icons: [], current: null })),
+  Promise.all([appIcons(), currentAppIcon()]).then(([icons, current]) => ({ icons, current }), () => ({ icons: [], current: null })),
 );
 export const contentBlocker = resource("contentBlocker", () => getContentBlocker().catch(() => null));
 export const siteOrigins = resource("siteOrigins", (profile: string) => getSiteSettingsOrigins(profile).catch((): string[] => []));
@@ -61,9 +60,16 @@ export const autofillEnabled = resource("autofillEnabled", (profile: string) =>
 export const autofillToggleAsked = resource("autofillToggleAsked", (profile: string, toggle: AutofillToggle) => Promise.resolve(askedValue(profile, toggle)));
 export const downloadSettings = resource("downloadSettings", (profile: string) => getDownloadSettings(profile).catch(() => null));
 export const extensionList = resource("extensions", (profile: string) => refreshExtensions(profile, consentToken()));
+let lastShortcutItems: { json: string; items: MenuShortcut[] } | null = null;
+const steadyShortcutItems = (items: MenuShortcut[]) => {
+  const json = JSON.stringify(items);
+  if (lastShortcutItems?.json === json) return lastShortcutItems.items;
+  lastShortcutItems = { json, items };
+  return items;
+};
 export const shortcutItems = resource("menuShortcuts", () =>
   menuShortcuts().then(
-    (items) => (setMenuBarShortcuts(items), items.filter((item) => !UNAVAILABLE_COMMANDS.has(item.id))),
+    (items) => (setMenuBarShortcuts(items), steadyShortcutItems(items.filter((item) => !UNAVAILABLE_COMMANDS.has(item.id)))),
     () => [],
   ),
 );

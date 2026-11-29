@@ -48,6 +48,8 @@ const stopOf = (s: SettingsStop): SettingsStop =>
 
 export const useSettingsNav = create<Nav>()(() => ({ pane: "general", profileId: null, detail: null, scroll: 0, visit: newSettingsVisit(), shownProfile: null, back: [], forward: [] }));
 
+export const currentSettingsNav = () => useSettingsNav.getState();
+
 export function goToSettingsPane(pane: SettingsPane, profileId: string | null = null, detail: string | null = null) {
   const current = useSettingsNav.getState();
   if (current.pane === pane && current.profileId === profileId && current.detail === detail) return;
@@ -121,7 +123,10 @@ const openListeners = new Set<(pane: SettingsPane, profileId: string | null) => 
 let pendingOpenAt: number | null = null;
 const OPEN_CLAIM_MS = 5_000;
 
-export const onTargetedSettingsOpen = (listener: (consent: ConsentToken | null, reveal: string | null) => void) => void targetedOpenListeners.add(listener);
+export function onTargetedSettingsOpen(listener: (consent: ConsentToken | null, reveal: string | null) => void) {
+  targetedOpenListeners.add(listener);
+  return () => void targetedOpenListeners.delete(listener);
+}
 export const onSettingsOpen = (listener: (pane: SettingsPane, profileId: string | null) => void) => void openListeners.add(listener);
 export function claimSettingsOpenAt(): number | null {
   const at = pendingOpenAt;

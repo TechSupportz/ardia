@@ -481,7 +481,7 @@ protocol AppNative {
   static func shareVia(_ service: String, _ url: String, _ title: String?, _ windowId: String?)
   static func isInDock() -> Bool
   static func addToDock() -> Bool
-  static func appIcons(_ size: Double) -> [[String: Any]]
+  static func appIcons() -> [[String: Any]]
   static func appIcon() -> String
   static func setAppIcon(_ id: String)
   static func appIconOnBundle(_ promise: Promise)
@@ -494,6 +494,7 @@ protocol AppNative {
   static func setIntroMusicMuted(_ muted: Bool)
   static func stopIntroMusic(_ fade: Double)
   static func launchConfig() -> [String: Any]
+  static func measureTexts(_ specsJson: String) -> [[Double]]?
 }
 
 extension AppNative {
@@ -540,7 +541,7 @@ extension AppNative {
   }
 
   static var appIconsFunction: AnyDefinition {
-    AsyncFunction("appIcons") { (size: Double) -> [[String: Any]] in Self.appIcons(size) }.runOnQueue(.main)
+    AsyncFunction("appIcons") { () -> [[String: Any]] in Self.appIcons() }.runOnQueue(.main)
   }
 
   static var appIconFunction: AnyDefinition {
@@ -589,6 +590,10 @@ extension AppNative {
 
   static var launchConfigFunction: AnyDefinition {
     Function("launchConfig") { () -> [String: Any] in Self.launchConfig() }
+  }
+
+  static var measureTextsFunction: AnyDefinition {
+    Function("measureTexts") { (specsJson: String) -> [[Double]]? in Self.measureTexts(specsJson) }
   }
 }
 

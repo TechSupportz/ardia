@@ -46,6 +46,7 @@ export const reachesNativeHostUnchecked = (resolved: unknown) => typeof resolved
 
 export function resolveHostModule(host: ArdiaHost, name: string, method: string): unknown {
   if (name === "ArdiaApp" && method === "launchConfig") return () => hostLaunchConfig(host);
+  if (name === "ArdiaApp" && method === "measureTexts") return () => null;
   if (name === "ArdiaSharedFolders" && method === "location" && hostSupports(SHARED_FOLDER_LOCATION, host)) {
     return () => host.bootstrap.nativeModules?.ArdiaSharedFolders?.location ?? NO_SHARED_LOCATION;
   }

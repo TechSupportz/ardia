@@ -99,6 +99,11 @@ const FORM_SWITCH = { width: 32, height: 18, knob: 15, inset: 1.5 } as const;
 const NATIVE_FORM_SWITCH = { width: 26, height: 15, knob: 13, inset: 1 } as const;
 const SWITCH_HIT_SLOP = 6;
 
+export function ToggleShell() {
+  const look = useNativeForm() ? NATIVE_FORM_SWITCH : FORM_SWITCH;
+  return <View style={{ width: look.width, height: look.height }} />;
+}
+
 export function Toggle({
   value,
   onChange,

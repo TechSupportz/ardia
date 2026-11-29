@@ -146,9 +146,11 @@ function KeyField({ combo, remappable, recording, tooltip, onRecord, onClear }: 
   );
 }
 
-const FIXED_KEYS = { minWidth: 110, alignItems: "flex-end" } as const;
+export const SHORTCUT_FIELD_MIN_WIDTH = 110;
+
+const FIXED_KEYS = { minWidth: SHORTCUT_FIELD_MIN_WIDTH, alignItems: "flex-end" } as const;
 const FIELDS = { flexDirection: "row", alignItems: "center", gap: space.s } as const;
-const KEY_FIELD = { minWidth: 110, justifyContent: "center" } as const;
+const KEY_FIELD = { minWidth: SHORTCUT_FIELD_MIN_WIDTH, justifyContent: "center" } as const;
 const CLEAR = { position: "absolute", right: space.xs } as const;
 const CLEAR_GLYPH = { width: 14, height: 14 } as const;
 const HIDDEN = { opacity: 0 } as const;

@@ -23,6 +23,7 @@ import { useResource } from "../../../state/settings/resources";
 import { useSidebarHighContrast } from "../../../state/sidebar/textLook";
 import { perLook } from "../../ui/tokens";
 import { PLATFORM_FEATURES } from "../../../lib/platformFeatures";
+import { DeferredPreviews } from "../Deferred";
 import type { SettingsPlace } from "../../../state/settings/settingsWindows";
 
 const ADDRESS_BAR_IN_MENU = PLATFORM_FEATURES.menuBar ? "Also in View › Show Address Bar in Sidebar." : "";
@@ -92,14 +93,16 @@ const FULL_SCREEN_PATCH: Record<FullScreenFrame, Pick<Settings, "pageFrameZeroIn
   tabsHidden: { pageFrameZeroInFullScreen: false, pageFrameZeroWhenTabsHidden: true },
 };
 
-export function AppearancePane(_place: SettingsPlace) {
+export function AppearancePane({ visit }: SettingsPlace & { visit: number }) {
   return (
     <View>
       <LookSection />
       <WindowButtonsPicker />
       <SizeAndTextSection />
       <SwitchingTabsSection />
-      <ToolbarSection />
+      <DeferredPreviews visit={visit}>
+        <ToolbarSection />
+      </DeferredPreviews>
       <PageFrameSection />
     </View>
   );

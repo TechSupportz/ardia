@@ -1,5 +1,6 @@
 import type { ComponentProps, PropsWithChildren } from "react";
 
+export const Platform = { OS: "macos" } as const;
 export const View = ({ children }: PropsWithChildren) => children ?? null;
 export const Text = () => null;
 export const Image = () => null;

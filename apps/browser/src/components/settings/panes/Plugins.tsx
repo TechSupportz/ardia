@@ -25,7 +25,8 @@ import {
 } from "../../../state/plugins/actions";
 import { usePluginActive, usePluginListing, usePluginNeedsReview, usePluginProcess, usePluginPrograms, usePluginRecord, usePluginUnsaved, usePluginValues } from "../../../state/plugins/hooks";
 import { goToSettingsPane, SETTINGS_WINDOW_ID, type SettingsPlace } from "../../../state/settings/settingsWindows";
-import { Button, PopUp, Symbol, TextField, Toggle } from "../../ui";
+import { Button, PopUp, Symbol, TextField, Toggle, ToggleShell } from "../../ui";
+import { ShowMore, useLiveRows } from "../Deferred";
 import { Group, Row, SectionHeader } from "../Form";
 import { useTheme } from "../../ui/theme";
 import { PaneSubPage } from "./PaneSubPage";
@@ -36,9 +37,9 @@ import { useNeverChosenCount } from "../../../state/site/passwordManager";
 import { PasswordManagerDetails } from "./PasswordManagerPlugin";
 import { autoUpdateNote } from "../../../state/plugins/officialView";
 
-export function PluginsPane({ detail }: SettingsPlace) {
+export function PluginsPane({ detail, visit }: SettingsPlace & { visit: number }) {
   if (!PLATFORM_FEATURES.plugins) return <UnavailablePage />;
-  return detail ? <PluginPage name={detail} /> : <PluginList />;
+  return detail ? <PluginPage name={detail} /> : <PluginList visit={visit} />;
 }
 
 function UnavailablePage() {
@@ -52,8 +53,11 @@ function UnavailablePage() {
   );
 }
 
-function PluginList() {
+const LIVE_PLUGINS_BATCH = 12;
+
+function PluginList({ visit }: { visit: number }) {
   const order = usePluginsBelowOfficial();
+  const live = useLiveRows(visit, order.length, LIVE_PLUGINS_BATCH);
   const [how, setHow] = useState(false);
   return (
     <View>
@@ -61,7 +65,7 @@ function PluginList() {
       <SectionHeader anchor="plugins.plugins" action={<Button title={`Show in ${PLATFORM_TERMS.fileManager}`} onPress={showPluginsFolder} />} />
       <Group of="plugins.plugins">
         {order.length ? (
-          order.map((name) => <PluginRow key={name} name={name} />)
+          order.map((name, index) => live.edgeAt(index, <PluginRow key={name} name={name} live={index < live.count} onMore={live.moreAt(index)} />, name))
         ) : (
           <Row title="None yet" description={how ? `Put a plugin's folder in ${pluginsFolderPath()}, or run ardia plugins install <folder>.` : undefined}>
             {how ? null : <Button variant="text" look="link" pad="none" title="How to add one" onPress={() => setHow(true)} />}
@@ -113,7 +117,7 @@ function setOn(name: string, on: boolean): Promise<unknown> | void {
   else return disablePlugin(name);
 }
 
-function PluginRow({ name }: { name: string }) {
+function PluginRow({ name, live, onMore }: { name: string; live: boolean; onMore?: () => void }) {
   const theme = useTheme();
   const listing = usePluginListing(name);
   const record = usePluginRecord(name);
@@ -126,10 +130,14 @@ function PluginRow({ name }: { name: string }) {
     <Row
       title={m ? `${m.title}${m.version ? ` ${m.version}` : ""}` : name}
       description={[originText(listing, active), m && fullControlLine(m) ? FULL_CONTROL_SUMMARY : null, statusOf(m, listing?.problems ?? [], active, review, process, unsaved)].filter(Boolean).join(" · ")}
-      icon={<Symbol name={m?.icon ?? m?.page?.icon ?? "puzzlepiece"} size={14} color={theme.icon} style={ICON} />}
+      icon={live ? <Symbol name={m?.icon ?? m?.page?.icon ?? "puzzlepiece"} size={14} color={theme.icon} style={ICON} /> : <View style={ICON} />}
       onPress={() => goToSettingsPane("plugins", null, name)}
     >
-      <Toggle value={active} disabled={!m} asksFirst={!active} accessibilityLabel={`Turn on ${m?.title ?? name}`} onChange={(on) => setOn(name, on || (record.enabled && review))} />
+      {live ? <Toggle value={active} disabled={!m} asksFirst={!active} accessibilityLabel={`Turn on ${m?.title ?? name}`} onChange={(on) => setOn(name, on || (record.enabled && review))} /> : (
+        <ShowMore label="Show More Plugins" onPress={onMore}>
+          <ToggleShell />
+        </ShowMore>
+      )}
     </Row>
   );
 }

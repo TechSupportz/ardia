@@ -1,6 +1,6 @@
 import { Symbol } from "./Symbol";
 import type { ReactNode } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
 import { Divider } from "./Divider";
 import { useTheme } from "./theme";
 import { lineHeight, radius, space, font as typeScale } from "./tokens";
@@ -8,12 +8,13 @@ import { useHover } from "./useHover";
 import { HoverFill } from "./HoverFill";
 import { useNativeForm } from "./nativeForm";
 
-export function Row({ title, description, children, icon, onPress }: { title?: ReactNode; description?: ReactNode; children?: ReactNode; icon?: ReactNode; onPress?: () => void }) {
+export function Row({ title, description, children, icon, onPress, onLayout }: { title?: ReactNode; description?: ReactNode; children?: ReactNode; icon?: ReactNode; onPress?: () => void; onLayout?: (event: LayoutChangeEvent) => void }) {
   const theme = useTheme();
   const { hovered, hoverProps } = useHover();
   const native = useNativeForm();
   const body = (
     <View
+      onLayout={onLayout}
       style={{
         minHeight: native ? NATIVE_ROW_HEIGHT : 40,
         paddingHorizontal: space.l,
@@ -47,7 +48,7 @@ export function Row({ title, description, children, icon, onPress }: { title?: R
   );
 }
 
-const NATIVE_ROW_HEIGHT = 34;
+export const NATIVE_ROW_HEIGHT = 34;
 
 export function Group({ children }: { children: ReactNode }) {
   const theme = useTheme();

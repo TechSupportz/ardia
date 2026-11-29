@@ -2919,6 +2919,16 @@
     "apps/phone/src/lib/pageScrollScripts.test.ts#fixed and sticky elements inside open shadow roots"
    ],
    "detected": false
+  },
+  {
+   "id": "native-text-measure:measureTexts",
+   "source": "extension",
+   "guard": "Extension command titles reach native text measurement only as a JSON string: at most 256 KiB, nesting depth 2, 512 specs, 4096 UTF-16 units per text and 65536 in all, known keys only, finite numbers in range, integral maxLines, whitelisted font weights, no NUL; a present null or a wrong type rejects the whole call with null, and an unknown font family falls back to the system font without asking React Native to log it",
+   "checks": [
+    "packages/shell/ios/TextMeasure.swift#measure",
+    "apps/browser/src/platform/app.ts#measureTexts"
+   ],
+   "detected": false
   }
  ]
 }

@@ -4,7 +4,7 @@ export const shell = defineModuleDomain({
   kind: "module",
   package: "packages/shell",
   imports: {
-    "../app": ["AppIcon", "CleanedTitle", "CleanedUrl", "CrashReport", "DiagnosticsSample", "HardwareInfo", "IntroMusicCues", "LaunchConfig", "ShareAnchor", "SystemInfo"],
+    "../app": ["AppIcon", "CleanedTitle", "CleanedUrl", "CrashReport", "DiagnosticsSample", "HardwareInfo", "IntroMusicCues", "LaunchConfig", "ShareAnchor", "SystemInfo", "TextSize"],
     "../automation": ["ControlApprovals", "ControlPeerAnswer", "ControlPeerAsk", "ControlPeerOutcome", "ControlRequest", "ControlSocketStatus", "FileArmClaim", "FileArmResult", "FileArmRow", "FileArmSpec", "NativeDevtoolsEndpoint", "PlacedDownload"],
     "../cli": ["CliInstallResult"],
     "../commands": ["CommandEvent"],
@@ -164,7 +164,7 @@ export const shell = defineModuleDomain({
         shareVia: { args: [["service", "string"], ["url", "CleanedUrl", "String"], ["title", "CleanedTitle | null", "String?"], ["windowId", "string | null", "String?"]], result: "void", async: true, queue: "main", mac: "custom", desktop: "custom", windows: "absent" },
         isInDock: { args: [], result: "boolean", async: true, queue: "main", mac: "custom", desktop: "custom", windows: "custom" },
         addToDock: { args: [], result: "boolean", async: true, queue: "main", mac: "custom", desktop: "custom", windows: "absent" },
-        appIcons: { args: [["size", "number"]], result: "AppIcon[]", swiftResult: "[[String: Any]]", async: true, queue: "main", mac: "custom", desktop: "custom", windows: "custom" },
+        appIcons: { args: [], result: "AppIcon[]", swiftResult: "[[String: Any]]", async: true, queue: "main", mac: "custom", desktop: "custom", windows: "custom" },
         appIcon: { args: [], result: "string", async: true, queue: "main", mac: "custom", desktop: "custom", windows: "custom" },
         setAppIcon: { args: [["id", "string"]], result: "void", async: true, queue: "main", mac: "custom", desktop: "custom", windows: "absent" },
         appIconOnBundle: { args: [], result: "string", async: true, promise: true, queue: "main", mac: "custom", desktop: "custom", windows: "absent" },
@@ -177,6 +177,7 @@ export const shell = defineModuleDomain({
         setIntroMusicMuted: { args: [["muted", "boolean"]], result: "void", async: true, queue: "main", mac: "custom", desktop: "custom", windows: "custom" },
         stopIntroMusic: { args: [["fade", "number"]], result: "void", async: true, queue: "main", mac: "custom", desktop: "custom", windows: "custom" },
         launchConfig: { args: [], result: "LaunchConfig", swiftResult: "[String: Any]", async: false, mac: "custom", desktop: "custom", windows: "custom" },
+        measureTexts: { args: [["specsJson", "string"]], result: "TextSize[] | null", swiftResult: "[[Double]]?", async: false, mac: "custom", desktop: "custom", windows: "absent" },
       },
       constants: {
         apiVersion: { type: "number", swift: "Int", optional: true, mac: "custom", desktop: "custom", windows: "absent" },

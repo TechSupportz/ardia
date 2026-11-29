@@ -1,4 +1,4 @@
-import type { AppIcon, CleanedTitle, CleanedUrl, CrashReport, DiagnosticsSample, HardwareInfo, IntroMusicCues, LaunchConfig, ShareAnchor, SystemInfo } from "../app";
+import type { AppIcon, CleanedTitle, CleanedUrl, CrashReport, DiagnosticsSample, HardwareInfo, IntroMusicCues, LaunchConfig, ShareAnchor, SystemInfo, TextSize } from "../app";
 import type { ControlApprovals, ControlPeerAnswer, ControlPeerAsk, ControlPeerOutcome, ControlRequest, ControlSocketStatus, FileArmClaim, FileArmResult, FileArmRow, FileArmSpec, NativeDevtoolsEndpoint, PlacedDownload } from "../automation";
 import type { CliInstallResult } from "../cli";
 import type { CommandEvent } from "../commands";
@@ -153,7 +153,7 @@ export type AppNative = {
   shareVia(service: string, url: CleanedUrl, title: CleanedTitle | null, windowId: string | null): Promise<void>;
   isInDock(): Promise<boolean>;
   addToDock(): Promise<boolean>;
-  appIcons(size: number): Promise<AppIcon[]>;
+  appIcons(): Promise<AppIcon[]>;
   appIcon(): Promise<string>;
   setAppIcon(id: string): Promise<void>;
   appIconOnBundle(): Promise<string>;
@@ -166,6 +166,7 @@ export type AppNative = {
   setIntroMusicMuted(muted: boolean): Promise<void>;
   stopIntroMusic(fade: number): Promise<void>;
   launchConfig(): LaunchConfig;
+  measureTexts(specsJson: string): TextSize[] | null;
 };
 
 export type UpdaterNative = {

@@ -1,4 +1,4 @@
-import { Box, Button, capsule, ContextMenuArea, SlidingThumb, space, Text, useHover, useSlidingThumb } from "../../ui";
+import { Box, Button, capsule, ContextMenuArea, space, Text, useHover } from "../../ui";
 import { hapticTick } from "../../../state/app/system";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Animated, PanResponder, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent } from "react-native";
@@ -41,8 +41,7 @@ export function ProfileBar({ selectedId }: { selectedId: string }) {
   const theme = useTheme();
   const order = useProfileOrder();
   const offsets = useRef(new Map<string, Animated.Value>()).current;
-  const thumb = useSlidingThumb(selectedId);
-  const slots = thumb.slots;
+  const slots = useRef(new Map<string, { x: number; width: number }>()).current;
   const scroller = useRef<ScrollView>(null);
   const view = useRef({ x: savedStripX, width: 0 });
   const restored = useRef(false);
@@ -148,7 +147,6 @@ export function ProfileBar({ selectedId }: { selectedId: string }) {
           contentContainerStyle={TRAY_SCROLL}
         >
           <View style={TRAY_CONTENT}>
-            <SlidingThumb x={thumb.x} width={thumb.width} shift={offsetOf(selectedId)} style={[THUMB, { backgroundColor: theme.formAccent }]} />
             {order.map((id) => (
               <ProfilePill
                 key={id}
@@ -157,8 +155,8 @@ export function ProfileBar({ selectedId }: { selectedId: string }) {
                 offset={offsetOf(id)}
                 lifted={dragging === id}
                 controller={controller}
-                onLayout={(e) => {
-                  thumb.measure(id, e);
+                onLayout={({ nativeEvent: { layout: { x, width } } }) => {
+                  slots.set(id, { x, width });
                   if (id === selectedRef.current) revealSelected(false);
                 }}
               />
@@ -203,7 +201,7 @@ function ProfilePill({
     }),
   ).current;
   if (!profile) return null;
-  const fill = selected ? undefined : lifted ? hex(theme.panel) : hovered ? theme.rowHover : undefined;
+  const fill = selected ? theme.formAccent : lifted ? hex(theme.panel) : hovered ? theme.rowHover : undefined;
 
   return (
     <Animated.View
@@ -241,6 +239,5 @@ const BAR = { marginTop: space.xxl } as const;
 const TRAY = { flex: 1, borderRadius: capsule(PILL_HEIGHT + TRAY_PAD * 2), borderWidth: StyleSheet.hairlineWidth * 2, overflow: "hidden" } as const;
 const TRAY_SCROLL = { padding: TRAY_PAD } as const;
 const TRAY_CONTENT = { flexDirection: "row", gap: PILL_GAP } as const;
-const THUMB = { borderRadius: capsule(PILL_HEIGHT) } as const;
 const PILL = { height: PILL_HEIGHT, borderRadius: capsule(PILL_HEIGHT), flexDirection: "row", alignItems: "center", gap: space.s, paddingLeft: space.xs, paddingRight: space.m } as const;
 const PILL_NAME = { maxWidth: PILL_NAME_MAX } as const;

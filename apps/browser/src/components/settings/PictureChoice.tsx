@@ -4,6 +4,7 @@ import { Box, Symbol, Text, useHover, useTheme } from "../ui";
 import { SelectableCard } from "./SelectableCard";
 import { pictureChoice } from "./tokens";
 import { buttonMotion, usePressScaleMotion } from "../ui/motion";
+import { usePreviewsDeferred } from "./Deferred";
 
 const CHECK = { width: 14, height: 14 } as const;
 const LABELS = { alignItems: "center" } as const;
@@ -33,6 +34,7 @@ export function PictureChoice({
   const pressMotion = usePressScaleMotion(true, buttonMotion.controlPressScale);
   const scaleStyle = pressMotion.scale ? { transform: [{ scale: pressMotion.scale }] } : undefined;
   const icon = size === "icon";
+  const deferred = usePreviewsDeferred();
   return (
     <View {...hoverProps} style={icon ? { width: pictureChoice.iconWidth } : { flex: 1 }}>
       <Pressable onPress={onPress} onPressIn={pressMotion.onPressIn} onPressOut={pressMotion.onPressOut} tooltip={tooltip} accessibilityRole="radio" accessibilityState={{ selected }} accessibilityLabel={accessibilityLabel ?? title} accessibilityHint={caption}>
@@ -45,7 +47,7 @@ export function PictureChoice({
               radius={icon ? "sheet" : "panel"}
               style={icon ? { width: pictureChoice.icon, height: pictureChoice.icon, alignItems: "center", justifyContent: "center" } : { width: "100%", height: pictureChoice[size], flexDirection: "row" }}
             >
-              {children}
+              {deferred ? null : children}
             </SelectableCard>
           </Animated.View>
           <Box gap="xxs" style={LABELS}>

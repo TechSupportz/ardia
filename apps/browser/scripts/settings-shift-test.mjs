@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { PNG } from "pngjs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -21,7 +22,7 @@ if (flags.help || (!positionals[0] && !flags.attach)) {
   process.exit(flags.help ? 0 : 2);
 }
 
-const PANES = (flags.panes ?? "general,profiles,sync,tabs,appearance,privacy,passwords,autofill,extensions,search,engines,shortcuts,liveFolders,calendar,advanced").split(",");
+const PANES = (flags.panes ?? "general,profiles,tabs,appearance,automations,shortcuts,advanced,plugins").split(",");
 const SETTLE_MS = 1200;
 
 const scratch = flags.attach ? null : mkdtempSync(join(tmpdir(), "ac-settings-shift-"));
@@ -76,12 +77,13 @@ const firstFrameOf = (pane, deadline) => nextFrame().then(() => {
 const switchTo = (pane, from, idleMs) => `${PROBE}
 ac.openSettings(${JSON.stringify(from)});
 return new Promise((r) => setTimeout(r, ${idleMs})).then(() => {
+  const pictures = ${pane === "shortcuts"} ? Promise.race([globalThis.expo.modules.ArdiaDev.devSnapshotBurst("settings", ${JSON.stringify(join(data, "shortcuts-first-paint"))}, [215, 100, 605, 540], 1000), new Promise((_, reject) => setTimeout(() => reject(new Error("Native snapshot deadline exceeded")), 3000))]) : Promise.resolve([]);
   const asked = Date.now();
   ac.openSettings(${JSON.stringify(pane)});
   return firstFrameOf(${JSON.stringify(pane)}, Date.now() + 3000).then((fiber) => {
     const shownAfter = Date.now() - asked;
     return capture(fiber).then((first) =>
-      new Promise((r) => setTimeout(r, ${SETTLE_MS})).then(() => capture(findPane())).then((settled) => ({ shownAfter, first, settled })),
+      new Promise((r) => setTimeout(r, ${SETTLE_MS})).then(() => capture(findPane())).then((settled) => pictures.then((pictures) => ({ shownAfter, first, settled, pictures }))),
     );
   });
 });`;
@@ -160,6 +162,24 @@ try {
     const source = pane === from ? (pane === "general" ? "tabs" : "general") : from;
     await rep.check(`${pane}${i === 0 ? " (right after opening)" : ""}`, async () => {
       const result = await ac(switchTo(pane, source, i === 0 ? 0 : 500));
+      if (pane === "shortcuts" && result.first.frames.length > 450) {
+        throw new Error(`Shortcuts mounted ${result.first.frames.length} native views before scrolling; expected at most 450 for the initial viewport`);
+      }
+      if (pane === "shortcuts") {
+        if (!result.pictures.length) throw new Error("No native first-paint snapshots captured");
+        for (const [file] of result.pictures) {
+          const image = PNG.sync.read(readFileSync(join(data, "shortcuts-first-paint", file)));
+          let sum = 0;
+          let squares = 0;
+          const pixels = image.width * image.height;
+          for (let at = 0; at < image.data.length; at += 4) {
+            const value = (image.data[at] + image.data[at + 1] + image.data[at + 2]) / 3;
+            sum += value;
+            squares += value * value;
+          }
+          if (squares / pixels - (sum / pixels) ** 2 < 0.25) throw new Error(`Empty Settings content during switch: ${file}`);
+        }
+      }
       const problems = compare(result);
       if (problems.length) throw new Error([`${problems.length} changes after the first frame (shown ${result.shownAfter} ms after the click)`, ...problems.slice(0, 15)].join("\n"));
       return `${result.first.frames.length} views, ${result.first.switches.length} switches, shown after ${result.shownAfter} ms, nothing changed`;
@@ -167,7 +187,7 @@ try {
     from = pane;
   }
 
-  for (const [query, id, downs] of [["cookies", "privacy.blockCookieBanners", 0], ["dark", "appearance.theme", 0], ["licenses", "advanced.licenses", 0], ["password", "passwords.importPasswords", 1]]) {
+  for (const [query, id, downs] of [["cookies", "general.blockCookieBanners", 0], ["dark", "appearance.theme", 0], ["licenses", "general.version", 0], ["passwords", "profiles.passwords", 0]]) {
     await rep.check(`search "${query}"${downs ? ` ↓×${downs}` : ""} opens ${id}`, async () => {
       const out = await ac(SEARCH(query, id, downs));
       const [, y, , h] = out.frame;
