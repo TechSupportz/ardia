@@ -11,6 +11,7 @@
 #include "base/timer/timer.h"
 #include "chrome/browser/ui/views/overlay/back_to_tab_button.h"
 #include "chrome/browser/ui/views/overlay/close_image_button.h"
+#include "chrome/browser/ui/views/overlay/minimize_button.h"
 #include "chrome/browser/ui/views/overlay/overlay_controls_fade_animation.h"
 #include "chrome/browser/ui/views/overlay/playback_image_button.h"
 #include "services/media_session/public/cpp/media_position.h"
@@ -23,6 +24,7 @@ class Canvas;
 
 inline constexpr int kArdiaPipButtonMargin = 12;
 inline constexpr int kArdiaPipButtonSize = 28;
+inline constexpr int kArdiaPipButtonGap = 8;
 
 void SetArdiaPipButtonDrawnNatively(views::View* button, bool natively);
 
@@ -52,6 +54,22 @@ class ArdiaCloseButton : public CloseImageButton {
   ArdiaCloseButton(const ArdiaCloseButton&) = delete;
   ArdiaCloseButton& operator=(const ArdiaCloseButton&) = delete;
   ~ArdiaCloseButton() override;
+
+  void Place(const gfx::Size& window_size);
+
+ protected:
+  void OnPaintBackground(gfx::Canvas* canvas) override;
+  void PaintButtonContents(gfx::Canvas* canvas) override;
+};
+
+class ArdiaMinimiseButton : public OverlayWindowMinimizeButton {
+  METADATA_HEADER(ArdiaMinimiseButton, OverlayWindowMinimizeButton)
+
+ public:
+  explicit ArdiaMinimiseButton(PressedCallback callback);
+  ArdiaMinimiseButton(const ArdiaMinimiseButton&) = delete;
+  ArdiaMinimiseButton& operator=(const ArdiaMinimiseButton&) = delete;
+  ~ArdiaMinimiseButton() override;
 
   void Place(const gfx::Size& window_size);
 

@@ -20,6 +20,7 @@ export {
   type PictureInPictureStandIn,
   type PictureInPictureActivation,
   type PictureInPictureUnstash,
+  type PictureInPictureButton,
   type PictureInPictureRelease,
   type FullScreenTransition,
 } from "@ardia/ardiacore";

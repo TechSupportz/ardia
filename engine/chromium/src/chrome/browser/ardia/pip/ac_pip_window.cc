@@ -94,6 +94,11 @@ void ArdiaVideoOverlayWindow::SetUpViews() {
       std::make_unique<ArdiaCloseButton>(base::BindRepeating(
           &ArdiaVideoOverlayWindow::OnCloseButtonPressed,
           base::Unretained(this))));
+  minimize_button_ = ReplaceView(
+      minimize_button_,
+      std::make_unique<ArdiaMinimiseButton>(base::BindRepeating(
+          &ArdiaVideoOverlayWindow::OnMinimiseButtonPressed,
+          base::Unretained(this))));
   auto play_pause = std::make_unique<ArdiaPlaybackButton>(
       base::BindRepeating(&VideoOverlayWindowViews::TogglePlayPause,
                           base::Unretained(this)));
@@ -102,6 +107,7 @@ void ArdiaVideoOverlayWindow::SetUpViews() {
       ReplaceView(play_pause_controls_view_, std::move(play_pause));
   for (views::Button* button :
        {static_cast<views::Button*>(back_to_tab_button_.get()),
+        static_cast<views::Button*>(minimize_button_.get()),
         static_cast<views::Button*>(close_controls_view_.get())}) {
     ac_button_state_subscriptions_.push_back(
         button->AddStateChangedCallback(base::BindRepeating(
@@ -128,11 +134,12 @@ void ArdiaVideoOverlayWindow::OnUpdateControlsBounds() {
 
   title_view_->SetBoundsRect({0, 0, size.width(), kMargin + kButton});
   favicon_view_->SetVisible(false);
-  constexpr int kOriginX = kMargin + kButton + 8;
+  constexpr int kOriginX = kMargin + ArdiaCloseButton::kWidth +
+                           kArdiaPipButtonGap + kButton + kArdiaPipButtonGap;
   origin_->SetBoundsRect({kOriginX, kMargin - 1,
                           std::max(0, size.width() - 2 * kOriginX), kButton});
 
-  minimize_button_->SetVisible(false);
+  static_cast<ArdiaMinimiseButton*>(minimize_button_.get())->Place(size);
   static_cast<ArdiaBackToTabButton*>(back_to_tab_button_.get())
       ->Place(size);
   static_cast<ArdiaCloseButton*>(close_controls_view_.get())->Place(size);
@@ -203,7 +210,7 @@ void ArdiaVideoOverlayWindow::UpdateControlsVisibility(
 }
 
 void ArdiaVideoOverlayWindow::PresentNativeControls() {
-  if (!back_to_tab_button_ || !close_controls_view_) {
+  if (!back_to_tab_button_ || !minimize_button_ || !close_controls_view_) {
     return;
   }
   auto present = [](const char* name, views::Button* button) {
@@ -224,10 +231,14 @@ void ArdiaVideoOverlayWindow::PresentNativeControls() {
         state == views::Button::STATE_PRESSED, opacity};
   };
   views::Button* back = back_to_tab_button_;
+  views::Button* minimise = minimize_button_;
   views::Button* close = close_controls_view_;
   const bool natively = PresentArdiaPictureInPictureControls(
-      GetNativeWindow(), {present("backToTab", back), present("close", close)});
+      GetNativeWindow(), {present("backToTab", back),
+                          present("minimise", minimise),
+                          present("close", close)});
   SetArdiaPipButtonDrawnNatively(back, natively);
+  SetArdiaPipButtonDrawnNatively(minimise, natively);
   SetArdiaPipButtonDrawnNatively(close, natively);
 }
 
@@ -347,6 +358,14 @@ void ArdiaVideoOverlayWindow::FinishHide() {
 
 void ArdiaVideoOverlayWindow::OnCloseButtonPressed() {
   ac_hide_fade_ = kCloseFade;
+  NoteArdiaPictureInPictureButtonPressed(GetNativeWindow(), "close");
+  PictureInPictureWindowManager::GetInstance()->ExitPictureInPictureViaWindowUi(
+      PictureInPictureWindowManager::UiBehavior::kCloseWindowAndPauseVideo);
+}
+
+void ArdiaVideoOverlayWindow::OnMinimiseButtonPressed() {
+  ac_hide_fade_ = kCloseFade;
+  NoteArdiaPictureInPictureButtonPressed(GetNativeWindow(), "minimise");
   PictureInPictureWindowManager::GetInstance()->ExitPictureInPictureViaWindowUi(
       PictureInPictureWindowManager::UiBehavior::kCloseWindowOnly);
 }
@@ -355,7 +374,8 @@ void ArdiaVideoOverlayWindow::HideIdleControlsUnlessPointerOnControl() {
   const gfx::Point pointer = display::Screen::Get()->GetCursorScreenPoint() -
                              GetBounds().OffsetFromOrigin();
   const views::View* controls[] = {
-      back_to_tab_button_.get(),        close_controls_view_.get(),
+      back_to_tab_button_.get(),        minimize_button_.get(),
+      close_controls_view_.get(),
       play_pause_controls_view_.get(),  replay_10_seconds_button_.get(),
       forward_10_seconds_button_.get(), ac_progress_bar_.get()};
   for (const views::View* control : controls) {

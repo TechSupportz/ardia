@@ -45,6 +45,7 @@ class ArdiaVideoOverlayWindow : public VideoOverlayWindowViews {
   void SetUpViews() override;
 
   void OnCloseButtonPressed();
+  void OnMinimiseButtonPressed();
   void HideIdleControlsUnlessPointerOnControl();
   void MaybeSaveBounds();
   void SavePendingBounds();

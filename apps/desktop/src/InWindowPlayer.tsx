@@ -22,7 +22,7 @@ import {
   type SpringAxis,
 } from "./pipGeometry.ts";
 import { consentEpoch } from "../../browser/src/state/telemetry/client";
-import { notePictureInPictureClickSkip } from "../../browser/src/state/telemetry/pictureInPictureCounts";
+import { notePictureInPictureButton, notePictureInPictureClickSkip } from "../../browser/src/state/telemetry/pictureInPictureCounts";
 import { clickSkip, positionAt, savePlayerFrame, sendPlayerCommand, sendPlayerViewport, SKIP_SECONDS, usePipPlayer, type PlayerState } from "./pipPlayer.ts";
 
 const CONTROLS_IDLE_MS = 2500;
@@ -194,6 +194,7 @@ function PlayerFrame({ state, rect, area, hole, fade, onRect, interacting }: {
   const [cursor, setCursor] = useState("default");
   const [, tick] = useState(0);
   const gesture = useRef<Gesture | null>(null);
+  const buttonPress = useRef<{ name: string; epoch: string } | null>(null);
   const idle = useRef<ReturnType<typeof setTimeout> | null>(null);
   const spring = useRef<number | null>(null);
   const overControl = useRef(false);
@@ -340,7 +341,7 @@ function PlayerFrame({ state, rect, area, hole, fade, onRect, interacting }: {
     command("seekTo", { seconds: (Math.min(1, Math.max(0, (event.clientX - bar.x) / bar.width))) * duration });
   };
 
-  const button = (name: string, label: string, action: () => void, glyph: ReactElement, style: CSSProperties) => (
+  const button = (name: string, label: string, action: (pressEpoch: string) => void, glyph: ReactElement, style: CSSProperties) => (
     <button
       type="button"
       className={`ardia-pip-button ${name}`}
@@ -350,12 +351,15 @@ function PlayerFrame({ state, rect, area, hole, fade, onRect, interacting }: {
       onPointerDown={(event) => {
         event.preventDefault();
         event.stopPropagation();
+        buttonPress.current = { name, epoch: consentEpoch() };
       }}
       onPointerEnter={() => (overControl.current = true)}
       onPointerLeave={() => (overControl.current = false)}
       onClick={(event) => {
         event.stopPropagation();
-        action();
+        const pressed = buttonPress.current;
+        buttonPress.current = null;
+        action(event.detail > 0 && pressed?.name === name ? pressed.epoch : consentEpoch());
         wake();
       }}
     >
@@ -389,9 +393,16 @@ function PlayerFrame({ state, rect, area, hole, fade, onRect, interacting }: {
       <div className={`ardia-pip-controls${controls && fade === null ? " shown" : ""}`}>
         <div className="ardia-pip-scrim" />
         {button("back", "Back to tab", () => command("backToTab"), <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden><path d="M10.5 18.5V10.5H18.5M10.5 10.5L19 19" /></svg>, { left: 12, top: 12, width: 28, height: 28 })}
-        {button("popout", "Pop out", () => command("popOut"), <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden><path d="M12.5 9.5H9.5V18.5H18.5V15.5M14.5 13.5L19 9M15 9H19V13" /></svg>, { right: 49, top: 12, width: 28, height: 28 })}
-        {button("close", "Close", () => command("close"), <svg width="29" height="28" viewBox="0 0 29 28" aria-hidden><path d="M9.5 9.5L19 19M19 9.5L9.5 19" /></svg>, { right: 12, top: 12, width: 29, height: 28 })}
-        {state.origin && <div className="ardia-pip-origin" style={{ left: 48, right: 85 }}>{state.origin}</div>}
+        {button("popout", "Pop out", () => command("popOut"), <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden><path d="M12.5 9.5H9.5V18.5H18.5V15.5M14.5 13.5L19 9M15 9H19V13" /></svg>, { right: 85, top: 12, width: 28, height: 28 })}
+        {button("minimise", "Minimise", (pressEpoch) => {
+          notePictureInPictureButton({ button: "minimise", epoch: pressEpoch });
+          command("minimise");
+        }, <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden><path d="M9.85 14.5H18.65" /></svg>, { right: 49, top: 12, width: 28, height: 28 })}
+        {button("close", "Close", (pressEpoch) => {
+          notePictureInPictureButton({ button: "close", epoch: pressEpoch });
+          command("close");
+        }, <svg width="29" height="28" viewBox="0 0 29 28" aria-hidden><path d="M9.5 9.5L19 19M19 9.5L9.5 19" /></svg>, { right: 12, top: 12, width: 29, height: 28 })}
+        {state.origin && <div className="ardia-pip-origin" style={{ left: 48, right: 121 }}>{state.origin}</div>}
         {state.playPause &&
           button("playpause", state.playing ? "Pause" : "Play", () => command("togglePlayPause"),
             state.playing

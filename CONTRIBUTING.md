@@ -101,7 +101,8 @@ the values already measured from Dia.
 Parity covers behaviour too. Most bugs the owner reports are UX that any browser user expects without thinking:
 
 - Dismissing something never pauses playback, opens a window, or drags you to another tab. Closing the mini player
-  must not bring the browser forward.
+  must not bring the browser forward. The one exception is the Picture in Picture window: Close pauses the video, and
+  Minimise hides the window and keeps it playing (#4831).
 - Going back to the source ends the temporary view. Open the tab whose video is in picture-in-picture and PiP stops.
 - Clicking outside a popover or a focused field closes it.
 - Nothing reopens right after you close it.

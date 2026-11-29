@@ -129,6 +129,36 @@ void ArdiaCloseButton::PaintButtonContents(gfx::Canvas* canvas) {
 BEGIN_METADATA(ArdiaCloseButton)
 END_METADATA
 
+ArdiaMinimiseButton::ArdiaMinimiseButton(PressedCallback callback)
+    : OverlayWindowMinimizeButton(std::move(callback)) {
+  SetSize(gfx::Size(kArdiaPipButtonSize, kArdiaPipButtonSize));
+  TurnOffInkDrop(this);
+}
+
+ArdiaMinimiseButton::~ArdiaMinimiseButton() = default;
+
+void ArdiaMinimiseButton::Place(const gfx::Size& window_size) {
+  views::View::SetPosition(gfx::Point(
+      window_size.width() - kArdiaPipButtonMargin - ArdiaCloseButton::kWidth -
+          kArdiaPipButtonGap - kArdiaPipButtonSize,
+      kArdiaPipButtonMargin));
+}
+
+void ArdiaMinimiseButton::OnPaintBackground(gfx::Canvas* canvas) {
+  PaintCornerButtonBackground(*this, canvas);
+}
+
+void ArdiaMinimiseButton::PaintButtonContents(gfx::Canvas* canvas) {
+  if (DrawnNatively(*this)) {
+    return;
+  }
+  canvas->DrawLine(gfx::PointF(9.85f, 14.5f), gfx::PointF(18.65f, 14.5f),
+                   GlyphFlags());
+}
+
+BEGIN_METADATA(ArdiaMinimiseButton)
+END_METADATA
+
 ArdiaPlaybackButton::ArdiaPlaybackButton(PressedCallback callback)
     : PlaybackImageButton(std::move(callback)) {
   TurnOffInkDrop(this);

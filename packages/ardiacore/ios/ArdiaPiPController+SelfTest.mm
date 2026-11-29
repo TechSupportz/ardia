@@ -7,6 +7,13 @@
 
 using namespace ardia_pip;
 
+static NSPoint CornerButtonCenter(NSString *button, NSSize window) {
+  const CGFloat y = window.height - kButtonMargin - kButtonSize / 2;
+  if ([button isEqual:@"close"]) return NSMakePoint(window.width - kButtonMargin - kCloseButtonWidth / 2, y);
+  if ([button isEqual:@"minimise"]) return NSMakePoint(window.width - kButtonMargin - kCloseButtonWidth - kButtonGap - kButtonSize / 2, y);
+  return NSMakePoint(kButtonMargin + kButtonSize / 2, y);
+}
+
 @implementation ArdiaPiPController (SelfTest)
 
 - (NSString *)snapshot:(NSString *)name {
@@ -167,8 +174,7 @@ using namespace ardia_pip;
 - (void)runButtonSelfTest:(NSString *)button {
   NSWindow *window = _window;
   NSString *dir = ArdiaLaunchConfig.shared.dataDirectory ?: @"/tmp";
-  CGFloat center = kButtonMargin + kButtonSize / 2;
-  NSPoint point = NSMakePoint([button isEqual:@"close"] ? NSWidth(window.frame) - center : center, NSHeight(window.frame) - center);
+  NSPoint point = CornerButtonCenter(button, window.frame.size);
   auto event = [=](NSEventType type) {
     return [NSEvent mouseEventWithType:type location:point modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
                           windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:type == NSEventTypeLeftMouseDown];
@@ -203,11 +209,9 @@ using namespace ardia_pip;
   NSWindow *window = _window;
   NSString *dir = ArdiaLaunchConfig.shared.dataDirectory ?: @"/tmp";
   NSString *where = [ArdiaLaunchConfig.shared testValue:@"pipHover"];
-  CGFloat center = kButtonMargin + kButtonSize / 2;
   NSSize size = window.frame.size;
-  NSPoint point = [where isEqual:@"close"]  ? NSMakePoint(size.width - center, size.height - center)
-                  : [where isEqual:@"back"] ? NSMakePoint(center, size.height - center)
-                                            : NSMakePoint(size.width / 2, size.height * 0.7);
+  NSPoint point = [@[ @"close", @"minimise", @"back" ] containsObject:where] ? CornerButtonCenter(where, size)
+                                                                            : NSMakePoint(size.width / 2, size.height * 0.7);
   __weak NSWindow *weakWindow = window;
   NSTimer *timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
     NSWindow *strongWindow = weakWindow;

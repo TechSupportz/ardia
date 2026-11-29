@@ -33,6 +33,7 @@ import type {
   PictureInPictureStandIn,
   PictureInPictureActivation,
   PictureInPictureUnstash,
+  PictureInPictureButton,
   PictureInPictureRelease,
   ProtectedMediaRequest,
   ScrollState,
@@ -74,6 +75,7 @@ type NativeEvents = {
   onPictureInPictureSkip: PictureInPictureSkip;
   onPictureInPictureStandIn: PictureInPictureStandIn;
   onPictureInPictureUnstashed: PictureInPictureUnstash;
+  onPictureInPictureButton: { button?: unknown; epoch?: unknown } | null;
   onPictureInPictureReleased: PictureInPictureRelease;
   onPictureInPictureActivated: PictureInPictureActivation;
   onMediaFault: MediaFault;
@@ -137,6 +139,7 @@ const PAGE_EVENTS = {
   onPictureInPictureSkip: "pictureInPictureSkip",
   onPictureInPictureStandIn: "pictureInPictureStandIn",
   onPictureInPictureUnstashed: "pictureInPictureUnstashed",
+  onPictureInPictureButton: "pictureInPictureButton",
   onPictureInPictureReleased: "pictureInPictureReleased",
   onPictureInPictureActivated: "pictureInPictureActivated",
   onMediaFault: "mediaFault",
@@ -167,7 +170,7 @@ export type PageEventName = (typeof PAGE_EVENTS)[Handlers];
 export const pageEventOf = (handler: Handlers): PageEventName => PAGE_EVENTS[handler];
 const HANDLER_OF_PAGE_EVENT = new Map<string, Handlers>(Object.entries(PAGE_EVENTS).map(([handler, name]) => [name, handler as Handlers]));
 
-const unwrap: { [K in Handlers]: (e: NativeEvents[K]) => Parameters<NonNullable<WebViewProps[K]>> } = {
+const unwrap: { [K in Handlers]: (e: NativeEvents[K]) => Parameters<NonNullable<WebViewProps[K]>> | null } = {
   onNavigationChange: (e) => [{ ...e, url: toAppUrl(e.url), ...(e.committedUrl === undefined ? {} : { committedUrl: toAppUrl(e.committedUrl) }) }],
   onProgress: (e) => [e.progress],
   onFavicon: (e) => [e.url, e.urls],
@@ -197,6 +200,7 @@ const unwrap: { [K in Handlers]: (e: NativeEvents[K]) => Parameters<NonNullable<
   onPictureInPictureSkip: (e) => [{ seconds: e.seconds, epoch: e.epoch }],
   onPictureInPictureStandIn: (e) => [{ pinch: !!e.pinch, timedOut: !!e.timedOut, unfocused: !!e.unfocused, fromOtherApp: !!e.fromOtherApp, epoch: e.epoch }],
   onPictureInPictureUnstashed: (e) => [{ epoch: e.epoch }],
+  onPictureInPictureButton: (e) => ((e?.button === "close" || e?.button === "minimise") && typeof e.epoch === "string" ? [{ button: e.button, epoch: e.epoch }] : null),
   onPictureInPictureReleased: (e) => [{ outcome: e.outcome, epoch: e.epoch }],
   onPictureInPictureActivated: (e) => [{ move: !!e.move, activated: !!e.activated, epoch: e.epoch }],
   onMediaFault: (e) => [e],
@@ -243,5 +247,6 @@ export const isPageEventProp = (key: string): key is Handlers => key in unwrap;
 export function deliverPageEvent(props: WebViewProps, { name, data }: PageEvent) {
   const handler = HANDLER_OF_PAGE_EVENT.get(name);
   const listener = handler && (props[handler] as ((...args: unknown[]) => void) | undefined);
-  if (listener) listener(...(unwrap[handler] as (data: unknown) => unknown[])(data));
+  const args = listener ? (unwrap[handler] as (data: unknown) => unknown[] | null)(data) : null;
+  if (listener && args) listener(...args);
 }

@@ -399,12 +399,14 @@ html.embed body {
 
 .ardia-pip-button.back,
 .ardia-pip-button.popout,
+.ardia-pip-button.minimise,
 .ardia-pip-button.close {
   background: rgba(255, 255, 255, 0.09);
 }
 
 .ardia-pip-button.back:hover,
 .ardia-pip-button.popout:hover,
+.ardia-pip-button.minimise:hover,
 .ardia-pip-button.close:hover {
   background: rgba(255, 255, 255, 0.13);
 }

@@ -1,4 +1,4 @@
-import type { PictureInPictureActivation, PictureInPictureDrag, PictureInPictureRelease, PictureInPictureResize, PictureInPictureSkip, PictureInPictureStandIn, PictureInPictureUnstash } from "../../platform/media";
+import type { PictureInPictureActivation, PictureInPictureButton, PictureInPictureDrag, PictureInPictureRelease, PictureInPictureResize, PictureInPictureSkip, PictureInPictureStandIn, PictureInPictureUnstash } from "../../platform/media";
 import type { PageEngine } from "../engines/engines";
 import { counted, type ConsentToken } from "./client";
 import { nativeConsent } from "./nativeConsent";
@@ -12,6 +12,8 @@ const clickSkips = { back: 0, ahead: 0 };
 const noResizes = () => ({ started: 0, withoutCursor: 0 });
 let resizes = noResizes();
 let handleUnstashes = 0;
+const noButtons = () => ({ close: 0, minimise: 0 });
+let buttons = noButtons();
 const releaseFields = { corner: "pip_releases_to_corner", flickTuck: "pip_releases_flicked_into_tuck", tuck: "pip_releases_tucked", pullOut: "pip_releases_pulled_out_of_tuck", cornerPull: "pip_releases_pulled_into_corner", placed: "pip_releases_placed" } as const;
 const noReleases = () => ({ pip_releases_to_corner: 0, pip_releases_flicked_into_tuck: 0, pip_releases_tucked: 0, pip_releases_pulled_out_of_tuck: 0, pip_releases_pulled_into_corner: 0, pip_releases_placed: 0 });
 let releases = noReleases();
@@ -70,6 +72,14 @@ export function notePictureInPictureHandleUnstash(unstash: PictureInPictureUnsta
   );
 }
 
+export function notePictureInPictureButton(press: PictureInPictureButton) {
+  if (press.button !== "close" && press.button !== "minimise") return;
+  counted(
+    nativeConsent(press),
+    () => buttons[press.button]++,
+  );
+}
+
 export function notePictureInPictureReleased(release: PictureInPictureRelease) {
   const field = releaseFields[release.outcome];
   if (!field) return;
@@ -113,8 +123,20 @@ export function notePictureInPictureHandBack(again: boolean, consent: ConsentTok
   );
 }
 
+export const pictureInPictureCountHandlers = {
+  onPictureInPictureDragged: notePictureInPictureDragged,
+  onPictureInPictureResized: notePictureInPictureResized,
+  onPictureInPictureSkip: notePictureInPictureClickSkip,
+  onPictureInPictureUnstashed: notePictureInPictureHandleUnstash,
+  onPictureInPictureButton: notePictureInPictureButton,
+  onPictureInPictureReleased: notePictureInPictureReleased,
+  onPictureInPictureStandIn: notePictureInPictureStandIn,
+  onPictureInPictureActivated: notePictureInPictureActivated,
+};
+
 export function takePictureInPictureCounts() {
-  const taken = { nothingPlaying, backToTab: { ...backToTab }, backToTabFromOtherApp, drags, resizes, clickSkips: { ...clickSkips }, handleUnstashes, releases, standIns, activations, handBacks };
+  const taken = { nothingPlaying, backToTab: { ...backToTab }, backToTabFromOtherApp, drags, resizes, clickSkips: { ...clickSkips }, handleUnstashes, buttons, releases, standIns, activations, handBacks };
+  buttons = noButtons();
   releases = noReleases();
   standIns = noStandIns();
   activations = noActivations();

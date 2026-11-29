@@ -29,4 +29,7 @@ bool PresentArdiaPictureInPictureControls(
     gfx::NativeWindow window,
     const std::vector<ArdiaPipNativeControl>& controls);
 
+void NoteArdiaPictureInPictureButtonPressed(gfx::NativeWindow window,
+                                            const char* name);
+
 #endif

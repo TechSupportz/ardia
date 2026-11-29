@@ -177,3 +177,29 @@ test("the ways a moved Picture in Picture window was let go are counted by outco
   usage.sessionEnding();
   assert.equal((await releasesSent()).length, before + 1);
 });
+
+test("Close and Minimise presses on a Picture in Picture window are counted apart, sent with the usage counts, then start again from zero", async () => {
+  client.loadChoice();
+  client.setSharing(true, "onboarding");
+  const pressesSent = async () => {
+    await client.saveQueueNow();
+    const saved = JSON.parse(stub.docs.get("telemetry-queue.json") ?? '{"events":[]}');
+    return saved.events
+      .filter((e) => e.event === "usage_counts" && (e.properties.pip_close_presses || e.properties.pip_minimise_presses))
+      .map((e) => [e.properties.pip_close_presses, e.properties.pip_minimise_presses]);
+  };
+  const before = (await pressesSent()).length;
+
+  pipCounts.notePictureInPictureButton({ button: "close", epoch: client.consentEpoch() });
+  pipCounts.notePictureInPictureButton({ button: "minimise", epoch: client.consentEpoch() });
+  pipCounts.notePictureInPictureButton({ button: "minimise", epoch: client.consentEpoch() });
+  pipCounts.notePictureInPictureButton({ button: "toString", epoch: client.consentEpoch() });
+  pipCounts.notePictureInPictureButton({ button: "close", epoch: "an epoch from before" });
+  usage.sessionEnding();
+  const sent = await pressesSent();
+  assert.equal(sent.length, before + 1);
+  assert.deepEqual(sent.at(-1), [1, 2]);
+
+  usage.sessionEnding();
+  assert.equal((await pressesSent()).length, before + 1);
+});

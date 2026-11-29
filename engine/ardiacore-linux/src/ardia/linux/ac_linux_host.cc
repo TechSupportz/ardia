@@ -6999,6 +6999,8 @@ void ShellHostView::PlayerCall(const std::string& method, const base::DictValue&
     player->BackToTab();
   } else if (action == "close") {
     player->CloseFromPlayer();
+  } else if (action == "minimise") {
+    player->MinimiseFromPlayer();
   } else if (action == "popOut") {
     std::optional<gfx::Rect> screen;
     if (player_view_ && ui::OzonePlatform::GetInstance()->GetPlatformProperties().supports_global_screen_coordinates) {

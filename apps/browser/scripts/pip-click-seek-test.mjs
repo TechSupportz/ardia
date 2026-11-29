@@ -332,12 +332,12 @@ if (ok) {
 
   const button = join(data, "pip-button-selftest.json");
   rmSync(button, { force: true });
-  await r.check("Chrome's close button still closes", async () => {
-    if ((await pip("close")) !== "started") throw new Error("no button self-test");
-    const result = await until("the close click", async () => (existsSync(button) ? JSON.parse(readFileSync(button, "utf8")) : null), 10000);
+  await r.check("the minimise button closes the window and the video keeps playing", async () => {
+    if ((await pip("minimise")) !== "started") throw new Error("no button self-test");
+    const result = await until("the minimise click", async () => (existsSync(button) ? JSON.parse(readFileSync(button, "utf8")) : null), 10000);
     if (!result.closed) throw new Error(`still open: ${JSON.stringify(result)}`);
     const s = await sample();
-    if (s.pip || s.paused) throw new Error(`the page after close: ${JSON.stringify(s)}`);
+    if (s.pip || s.paused) throw new Error(`the page after minimise: ${JSON.stringify(s)}`);
     return result;
   });
 }

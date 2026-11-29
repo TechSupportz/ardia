@@ -218,7 +218,7 @@ Launch with `scripts/agent/ac launch <app> --data <dir> [--instance K=V] [--test
   `ArdiaPageCover`; 0 is 0.2.30's behaviour), `fullScreenProbe:<ms>` then `fullScreenProbe` (per display frame, what
   an in-process render of the window, all AppKit's transition shows, has in the page's place: an 8 × 6 colour grid,
   uniformity, covers; acceptance `fullscreen-transition-picture`).
-- **`pipSelfTest`**: on the first PiP window, `close` / `backToTab` click Chrome's buttons (`pip-button-selftest.json`:
+- **`pipSelfTest`**: on the first PiP window, `close` / `minimise` / `backToTab` click Chrome's buttons (`pip-button-selftest.json`:
   closed, the prevents-activation tag, app activations), `hover` holds the controls up (`pip-hover.json`, `pipHover`),
   `style` runs the style self-test (`pip-selftest.json`), all in the data dir.
   `tabs.devPictureInPictureAction` also takes `alpha:<0–1>` (WindowServer alpha, so a hidden run's PiP window can be

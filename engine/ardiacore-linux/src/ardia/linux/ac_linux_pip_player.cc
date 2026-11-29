@@ -515,13 +515,23 @@ void Player::BackToTab() {
 }
 
 void Player::CloseFromPlayer() {
+  ExitFromPlayer(true);
+}
+
+void Player::MinimiseFromPlayer() {
+  ExitFromPlayer(false);
+}
+
+void Player::ExitFromPlayer(bool pause_video) {
   if (mode_ != Mode::kInWindow || !CurrentPictureInPicture()) {
     return;
   }
   hide_fade_ = kCloseFade;
   ClearIntent(source());
   PictureInPictureWindowManager::GetInstance()->ExitPictureInPictureViaWindowUi(
-      PictureInPictureWindowManager::UiBehavior::kCloseWindowOnly);
+      pause_video
+          ? PictureInPictureWindowManager::UiBehavior::kCloseWindowAndPauseVideo
+          : PictureInPictureWindowManager::UiBehavior::kCloseWindowOnly);
 }
 
 void Player::PopOut(std::optional<gfx::Rect> screen_bounds) {

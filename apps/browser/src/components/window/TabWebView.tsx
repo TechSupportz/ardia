@@ -4,7 +4,7 @@ import type { PageEngine } from "../../state/engines/engines";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { StyleSheet } from "react-native";
 import { focus, switchToTab } from "../../state/browser/actions";
-import { notePictureInPictureActivated, notePictureInPictureBackToTab, notePictureInPictureClickSkip, notePictureInPictureDragged, notePictureInPictureHandleUnstash, notePictureInPictureReleased, notePictureInPictureResized, notePictureInPictureStandIn } from "../../state/telemetry/pictureInPictureCounts";
+import { notePictureInPictureBackToTab, pictureInPictureCountHandlers } from "../../state/telemetry/pictureInPictureCounts";
 import { noteRendererResponsive, noteRendererUnresponsive } from "../../state/telemetry/freezes";
 import { notePageFullScreenTransition } from "../../state/telemetry/windowPlacementCounts";
 import { noteFavicon } from "../../state/favicons/favicons";
@@ -303,13 +303,7 @@ function EngineWebView({ tabId, visible, selected = true, warm, peekOf, engine, 
       onNowPlaying={(state) => setNowPlaying(tabId, state)}
       onPictureInPicture={(state) => setPictureInPictureState(tabId, state)}
       onAutoPictureInPictureKept={noteAutoPictureInPictureKept}
-      onPictureInPictureDragged={notePictureInPictureDragged}
-      onPictureInPictureResized={notePictureInPictureResized}
-      onPictureInPictureSkip={notePictureInPictureClickSkip}
-      onPictureInPictureUnstashed={notePictureInPictureHandleUnstash}
-      onPictureInPictureReleased={notePictureInPictureReleased}
-      onPictureInPictureStandIn={notePictureInPictureStandIn}
-      onPictureInPictureActivated={notePictureInPictureActivated}
+      {...pictureInPictureCountHandlers}
       onMediaFault={noteWebKitMediaFault}
       onDisplayMediaRequest={(request) => requestDisplayMedia(tabId, request)}
       onOpenWindow={onOpenWindow}

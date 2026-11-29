@@ -224,7 +224,7 @@ cross-builds. Don't spin up Boat VMs.
   close" isn't enough. When the owner asks for Arc's layout, keep Dia's styling unless told otherwise.
 - **Parity means UI and UX.** Match what Dia does, not only how it looks: what each click does, what it
   remembers (positions, sizes), its animations and their timing in frames, and what keeps running.
-  Obvious UX holds everywhere: dismissing something never pauses playback or drags you to another tab;
+  Obvious UX holds everywhere: dismissing something never pauses playback or drags you to another tab (a Picture in Picture window's Close button is the one exception: it pauses, and its Minimise button keeps playing, #4831);
   going back to the source ends a temporary view (the mini player); nothing reopens right after you close it.
   Never close an interaction bug as "works" or "the reference does the same" from reading code or from synthetic
   input alone. Drive the same gesture with real input in both apps (the `cua-driver` skill on an unlocked Mac) and

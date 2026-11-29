@@ -16,6 +16,10 @@
     (NSArray<NSDictionary<NSString*, id>*>*)controls;
 @end
 
+@protocol ArdiaPictureInPictureButtonListener <NSObject>
+- (void)ardiaPictureInPictureButtonPressed:(NSString*)name;
+@end
+
 namespace {
 
 NSURL* BoundsFile() {
@@ -125,4 +129,14 @@ bool PresentArdiaPictureInPictureControls(
   }
   [presenter presentArdiaPictureInPictureControls:list];
   return true;
+}
+
+void NoteArdiaPictureInPictureButtonPressed(gfx::NativeWindow window,
+                                            const char* name) {
+  SEL pressed = @selector(ardiaPictureInPictureButtonPressed:);
+  id<ArdiaPictureInPictureButtonListener> listener =
+      objc_getAssociatedObject(window.GetNativeNSWindow(), pressed);
+  if ([listener respondsToSelector:pressed]) {
+    [listener ardiaPictureInPictureButtonPressed:@(name)];
+  }
 }

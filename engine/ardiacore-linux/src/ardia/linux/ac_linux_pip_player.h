@@ -116,11 +116,13 @@ class Player : public content::VideoOverlayWindow {
   void SeekBy(base::TimeDelta delta);
   void BackToTab();
   void CloseFromPlayer();
+  void MinimiseFromPlayer();
   void PopOut(std::optional<gfx::Rect> screen_bounds);
   void PresenterGone(Presenter* presenter);
   base::WeakPtr<Player> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
 
  private:
+  void ExitFromPlayer(bool pause_video);
   enum class Mode { kIdle, kInWindow, kWindow, kDeclined };
 
   void EnterInWindow(Presenter* presenter);

@@ -270,6 +270,9 @@ bool PresentArdiaPictureInPictureControls(
   return false;
 }
 
+void NoteArdiaPictureInPictureButtonPressed(gfx::NativeWindow window,
+                                            const char* name) {}
+
 void PrepareArdiaPictureInPicture(views::Widget* widget,
                                   views::Widget::InitParams* params) {
   if (ui::OzonePlatform::GetInstance()

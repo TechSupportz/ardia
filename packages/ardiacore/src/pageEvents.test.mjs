@@ -112,3 +112,19 @@ test("a Picture in Picture pinch reaches its handler with whether the window was
     { pinch: true, timedOut: false, unfocused: true, fromOtherApp: false, epoch: "e4" },
   ]);
 });
+
+test("a Picture in Picture Close or Minimise press reaches its handler, and a malformed one is dropped before it", async () => {
+  const { deliverPageEvent } = await import("./pageEvents.ts");
+  const seen = [];
+  const props = { onPictureInPictureButton: (press) => seen.push(press) };
+  deliverPageEvent(props, { name: "pictureInPictureButton", data: { button: "close", epoch: "e1" } });
+  deliverPageEvent(props, { name: "pictureInPictureButton", data: { button: "minimise", epoch: "e2", extra: "dropped" } });
+  deliverPageEvent(props, { name: "pictureInPictureButton", data: null });
+  deliverPageEvent(props, { name: "pictureInPictureButton", data: { button: ["close"], epoch: "e3" } });
+  deliverPageEvent(props, { name: "pictureInPictureButton", data: { button: "toString", epoch: "e4" } });
+  deliverPageEvent(props, { name: "pictureInPictureButton", data: { button: "close" } });
+  assert.deepEqual(seen, [
+    { button: "close", epoch: "e1" },
+    { button: "minimise", epoch: "e2" },
+  ]);
+});

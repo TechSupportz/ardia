@@ -16,7 +16,7 @@ namespace ardia_pip {
 
 constexpr CGFloat kPeek = 28;
 constexpr CGFloat kReturnMargin = 16;
-constexpr CGFloat kButtonMargin = 12, kButtonSize = 28;
+constexpr CGFloat kButtonMargin = 12, kButtonSize = 28, kButtonGap = 8, kCloseButtonWidth = 29;
 constexpr CFTimeInterval kCornerBendDuration = 0.2;
 constexpr CGFloat kRimAlpha = 0.17;
 
@@ -117,6 +117,7 @@ typedef NS_ENUM(NSInteger, ArdiaPiPEdge) { ArdiaPiPEdgeNone = 0, ArdiaPiPEdgeLef
 - (void)detach;
 - (void)toggleKeepOnTop:(id)sender;
 - (void)backToTabFromMenu:(id)sender;
+- (void)ardiaPictureInPictureButtonPressed:(NSString *)name;
 - (void)windowMoved;
 - (void)fitCorners:(BOOL)animated;
 - (void)bendCornersTo:(CGFloat)radius animated:(BOOL)animated;

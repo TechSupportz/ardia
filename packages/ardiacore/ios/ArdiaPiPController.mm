@@ -166,6 +166,7 @@ NSString *CornerName(int corner) {
     [root addSubview:_overlay];
     _resizeCursor = [[ArdiaPiPResizeCursor alloc] initWithWindow:window view:_overlay];
     objc_setAssociatedObject(window, kControllerKey, self, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(window, @selector(ardiaPictureInPictureButtonPressed:), self, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     _observers = [NSMutableArray array];
@@ -216,6 +217,7 @@ NSString *CornerName(int corner) {
   [_resizeCursor detach];
   [_overlay removeFromSuperview];
   objc_setAssociatedObject(_window, kControllerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  objc_setAssociatedObject(_window, @selector(ardiaPictureInPictureButtonPressed:), nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   RefreshPinchesFromOtherApps();
 }
 
@@ -292,6 +294,11 @@ NSString *CornerName(int corner) {
 }
 
 - (void)backToTabFromMenu:(id)sender { [self backToTab]; }
+
+- (void)ardiaPictureInPictureButtonPressed:(NSString *)name {
+  if (![@[ @"close", @"minimise" ] containsObject:name]) return;
+  [self.view emit:@"pictureInPictureButton" payload:[ArdiaConsentStamp.begin onto:@{@"button" : name}]];
+}
 
 - (void)backToTab {
   ArdiaWebView *view = self.view;

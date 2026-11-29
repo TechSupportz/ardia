@@ -3842,10 +3842,10 @@ try {
       await until("auto PiP once the window was out of sight", async () => (await opened(tab.id, leftAt))[0] ?? null, 8000);
       await until("Chrome's PiP window, styled", async () => (await pipWindows())?.find((w) => w.video && w.styled) ?? null, 5000);
       const closedAt = await mark(tab.id);
-      await engine("tabs.devPictureInPictureAction", { action: "close" });
-      const closed = await until("closed with Chrome's close button", async () => (await since(tab.id, "pictureInPicture", closedAt)).find((x) => !x.payload.active) ?? null, 8000);
+      await engine("tabs.devPictureInPictureAction", { action: "minimise" });
+      const closed = await until("closed with the minimise button", async () => (await since(tab.id, "pictureInPicture", closedAt)).find((x) => !x.payload.active) ?? null, 8000);
       if (closed.payload.closedBy !== "chrome") throw new Error(`not closed as the user does: ${JSON.stringify(closed.payload)}`);
-      if ((await live(tab.id))?.playingAudio !== true) throw new Error("closing the Picture in Picture window paused the video");
+      if ((await live(tab.id))?.playingAudio !== true) throw new Error("minimising the Picture in Picture window paused the video");
       for (let round = 0; round < 2; round++) {
         await glimpse();
         const again = await opened(tab.id, closedAt);
@@ -4073,14 +4073,19 @@ try {
           await appActive(true);
         }
       };
-      const closed = await clickButton("close");
       const time = async () => (await cdp(t, "Runtime.evaluate", { expression: "({ paused: v.paused, time: v.currentTime, pip: !!document.pictureInPictureElement })", returnByValue: true })).result.value;
+      const minimised = await clickButton("minimise");
       const before = await time();
       await sleep(1000);
       const after = await time();
-      if (!closed.closed || after.pip || after.paused || after.time === before.time) throw new Error(`close: ${JSON.stringify({ closed, before, after })}`);
-      if (!closed.preventsActivation || closed.activations !== 0 || closed.appActive || closed.raised.length)
-        throw new Error(`the close click activated or raised something: ${JSON.stringify(closed)}`);
+      if (!minimised.closed || after.pip || after.paused || after.time === before.time) throw new Error(`minimise: ${JSON.stringify({ minimised, before, after })}`);
+      const closed = await clickButton("close");
+      const stopped = await time();
+      if (!closed.closed || stopped.pip || !stopped.paused) throw new Error(`close: ${JSON.stringify({ closed, stopped })}`);
+      await cdp(t, "Runtime.evaluate", { expression: "v.play()", awaitPromise: true, userGesture: true });
+      for (const [name, clicked] of [["minimise", minimised], ["close", closed]])
+        if (!clicked.preventsActivation || clicked.activations !== 0 || clicked.appActive || clicked.raised.length)
+          throw new Error(`the ${name} click activated or raised something: ${JSON.stringify(clicked)}`);
       const requests = (await eventsOf(tab.id)).filter((x) => x.name === "activateRequest").length;
       const back = await clickButton("backToTab");
       const backRequests = (await eventsOf(tab.id)).filter((x) => x.name === "activateRequest").length - requests;

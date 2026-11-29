@@ -1009,14 +1009,17 @@ to these numbers (`chrome/browser/ardia/pip/` (`engine/chromium`)); a same-crop 
 - **Corner buttons**: back to tab **28 × 28** and close **29 × 28**, both **12** from the top and their side, radius
   ~**6**, white **9 %** (about 13 % under the pointer). Back to tab is a **↖** of 1 pt white lines: two 8 pt arms and the
   diagonal, its corner 10.5 pt into the button. Close is a **×** of 1 pt lines in a 9.5 pt square, 9.5 pt in.
+  Ours adds **minimise** (Dia has none; #4831): **28 × 28**, **8** left of close, a 1 pt **−** 8.8 pt wide at the
+  same height as the ×'s centre. Minimise hides the window and the video keeps playing; close hides it and pauses.
 - **Origin** (`www.youtube.com`): SF **13 pt regular**, white, centred on the window, no pill and no favicon; x-height
   7 pt, baseline **30** from the top (level with the buttons' centre, 26).
 - **Play/pause**: no circle. Pause is two white capsules **7 × 42**, **10** apart (24 wide), centred (0.5 pt below
-  the middle). No skip ±10 s, time, volume, captions or minimize.
+  the middle). No skip ±10 s, time, volume, captions or minimize (ours has ±10 s and minimise).
 - **Progress bar**: a **5 pt** capsule from x 12 to width − 12, its bottom **9** above the window's; played part white,
   the rest white ~**27 %**.
-- **Close (×)**: the window fades out in ~**100 ms**, ease-out (70, 35, 20, 7, 4, 0 % at ~40 fps); the video keeps
-  playing in its tab, which stays in the background.
+- **Close (×)**: the window fades out in ~**100 ms**, ease-out (70, 35, 20, 7, 4, 0 % at ~40 fps); in Dia the video
+  keeps playing in its tab, which stays in the background. Ours pauses it on close and keeps it playing on minimise
+  (#4831), with the same fade.
 - **Back to tab**: the tab shows at once, and the PiP window fades out over it in ~**70 ms** (84, 40, 11, 0 % at 60 fps)
   while the page swaps YouTube's "Playing in picture-in-picture" placeholder for the video (YouTube's own ~220 ms fade).
 
