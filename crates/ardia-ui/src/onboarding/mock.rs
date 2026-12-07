@@ -1090,6 +1090,7 @@ impl MockWindow {
             site_color: shape.site_color,
             frame: shape.frame,
             accent,
+            other_appearance_accent: shown_accent(inputs, !dark),
             system_dark: inputs.system_dark,
         };
         for layer in &self.layers {
@@ -1264,6 +1265,7 @@ pub struct SceneOpts {
     pub site_color: bool,
     pub frame: f32,
     pub accent: RgbaColor,
+    pub other_appearance_accent: RgbaColor,
     pub system_dark: bool,
 }
 
@@ -3452,7 +3454,7 @@ fn mini_ardia_with_highlight(
 
 fn appearance(k: Kit, t: &Tracker, opts: &SceneOpts, mode: Option<bool>) -> AnyElement {
     let dark = k.look.dark;
-    let flip = MockLook::new(!dark, opts.accent);
+    let flip = MockLook::new(!dark, opts.other_appearance_accent);
     let turn = 700.0;
     let back = 2000.0;
     let s = k.g.s;

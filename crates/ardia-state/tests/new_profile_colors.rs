@@ -51,3 +51,25 @@ fn an_upgraded_plum_personal_profile_does_not_hand_plum_to_the_next_profile() {
     });
     assert_ne!(create(&mut w, "Work"), ProfileColor::Plum);
 }
+
+#[test]
+fn green_is_offered_before_a_colour_repeats() {
+    let mut w = World::new();
+    w.open();
+    let first = w.state.profile_order[0].clone();
+    w.act(Action::UpdateProfile {
+        profile: first,
+        patch: ProfilePatch {
+            color: Some(ProfileColor::Neutral),
+            ..ProfilePatch::default()
+        },
+    });
+    for color in ProfileColor::NEW_PROFILE_CYCLE {
+        w.act(Action::CreateProfile {
+            name: color.key().into(),
+            color: Some(color),
+            icon: None,
+        });
+    }
+    assert_eq!(create(&mut w, "Ninth"), ProfileColor::Green);
+}

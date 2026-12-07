@@ -190,6 +190,47 @@ fn renaming_the_selected_sidebar_row_types_in_its_title_ink(cx: &mut TestAppCont
     );
 }
 
+#[gpui::test]
+fn a_rename_left_open_when_the_selection_moves_drops_the_selected_row_ink(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| seed(host, "dark", "dark"));
+    let other = browser.active();
+    let tab = browser.new_tab(cx, "https://example.org/");
+    let selector: &'static str = Box::leak(format!("tab-row:{}", tab.as_str()).into_boxed_str());
+    let row = browser.bounds(cx, selector).expect("the row");
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: row.center(),
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    visual.run_until_parked();
+    let typed = |cx: &mut TestAppContext| {
+        browser
+            .handle
+            .read_with(cx, |view, app| {
+                (
+                    view.rename_input.read(app).style().text,
+                    view.look().ink().p.text_selected,
+                    view.look().ink().p.text,
+                )
+            })
+            .expect("open")
+    };
+    let (before, selected, _) = typed(cx);
+    assert_eq!(
+        before, selected,
+        "renaming the selected row types in its title ink"
+    );
+    browser.act(cx, Action::ActivateTab { tab: other });
+    let (after, _, plain) = typed(cx);
+    assert_eq!(
+        after, plain,
+        "once another tab is selected the field types in the sidebar ink"
+    );
+}
+
 fn painted_text_colors(
     browser: &Browser,
     cx: &mut TestAppContext,

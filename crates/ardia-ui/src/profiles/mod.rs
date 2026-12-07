@@ -82,6 +82,7 @@ pub const PROFILE_SYMBOLS: &[PickerSymbol] = &[
 pub fn unused_profile_color(state: &BrowserState) -> ProfileColor {
     ProfileColor::NEW_PROFILE_CYCLE
         .into_iter()
+        .chain([ProfileColor::Green])
         .find(|color| {
             !state
                 .profiles
@@ -262,6 +263,18 @@ mod tests {
     fn badge_edge_starts_at_twenty_two_points() {
         assert_eq!(badge_edge(21.0), 0.0);
         assert_eq!(badge_edge(26.0), 0.5);
+    }
+
+    #[test]
+    fn the_creation_sheet_offers_green_before_repeating_a_colour() {
+        use std::sync::Arc;
+        let mut state = BrowserState::default();
+        for color in ProfileColor::NEW_PROFILE_CYCLE {
+            let id = ProfileId::new(color.key());
+            let profile = Profile::new(id.clone(), color.key(), color, Default::default());
+            Arc::make_mut(&mut state.profiles).insert(id, Arc::new(profile));
+        }
+        assert_eq!(unused_profile_color(&state), ProfileColor::Green);
     }
 
     #[test]

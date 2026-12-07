@@ -733,6 +733,10 @@ impl BrowserWindowView {
             .update(cx, |input, cx| input.set_style(find_style, cx));
         self.replace_input
             .update(cx, |input, cx| input.set_style(find_style, cx));
+        self.sync_rename_style(cx);
+    }
+
+    fn sync_rename_style(&mut self, cx: &mut Context<Self>) {
         if let Some(target) = &self.ui.rename {
             let style = self.rename_style(target);
             self.rename_input
@@ -984,6 +988,13 @@ impl BrowserWindowView {
         self.state = next;
         self.applied_revision = self.applied_revision.max(revision);
         self.forget_viewport_focus_if_active_changed();
+        let active_now = self
+            .state
+            .active_tab(self.window_id.as_str())
+            .map(|tab| &tab.id);
+        if previous_page.as_ref().map(|(id, _)| id) != active_now {
+            self.sync_rename_style(cx);
+        }
         if changed {
             self.fresh_tab = self
                 .fresh_tab
