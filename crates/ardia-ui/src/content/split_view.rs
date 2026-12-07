@@ -1216,14 +1216,15 @@ pub fn card_fill(
     let Some(split) = split else {
         return card.bg(fill);
     };
-    let radius = c.layout.frame.radius;
     let toolbar = c.layout.toolbar.max(0.0);
     let page_h = (rect.h - toolbar).max(0.0);
     let panes = card_panes(
         pane_rects(split, rect.w, page_h, c.layout.frame.split_gap),
         toolbar,
     );
+    let area = [rect.w, rect.h];
     card.children(panes.into_iter().map(|(tab, pane)| {
+        let corners = c.layout.pane_corners(pane, area);
         div()
             .id(SharedString::from(format!("pane-card:{tab}")))
             .absolute()
@@ -1231,7 +1232,11 @@ pub fn card_fill(
             .top(px(pane.y))
             .w(px(pane.w))
             .h(px(pane.h))
-            .rounded(px(radius))
+            .rounded_tl(px(corners.top_left))
+            .rounded_tr(px(corners.top_right))
+            .rounded_br(px(corners.bottom_right))
+            .rounded_bl(px(corners.bottom_left))
+            .map(|this| c.layout.page_corner_curve(this))
             .bg(fill)
     }))
 }
@@ -1414,6 +1419,12 @@ pub fn split_view(
         .children(panes.into_iter().map(|(tab, rect, content)| {
             let emit = c.emit.clone();
             let focus = tab.clone();
+            let square_top = rect.y <= 0.5 && toolbar > 0.0;
+            let corners = crate::content::web_slot::SlotCorners::new(
+                if square_top { 0.0 } else { radius },
+                radius,
+            )
+            .within(c.layout.pane_corners(rect, [page.w, page.h]));
             div()
                 .id(SharedString::from(format!("pane:{tab}")))
                 .group(PANE_GROUP)
@@ -1422,10 +1433,8 @@ pub fn split_view(
                 .top(px(rect.y))
                 .w(px(rect.w))
                 .h(px(rect.h))
-                .rounded_b(px(radius))
-                .when(rect.y > 0.5 || toolbar <= 0.0, |this| {
-                    this.rounded_t(px(radius))
-                })
+                .map(|this| corners.round(this))
+                .map(|this| c.layout.page_corner_curve(this))
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     emit.send(
@@ -1450,19 +1459,27 @@ pub fn split_view(
                 pane.w + 2.0 * outset,
                 pane.h + 2.0 * outset,
             );
-            let corners = focus_ring_corners(
-                Rect::new(
-                    page.x + ring_box.x,
-                    page.y + ring_box.y,
-                    ring_box.w,
-                    ring_box.h,
-                ),
-                window_size,
-                c.layout.window_edge_radius,
-                framed,
-                radius,
-                outset,
-            );
+            let corners = if !framed && radius > 0.0 {
+                crate::window::layout::outer_corners(
+                    Rect::new(ring_box.x, ring_box.y + toolbar, ring_box.w, ring_box.h),
+                    [page.w, page.h + toolbar],
+                    radius,
+                )
+            } else {
+                focus_ring_corners(
+                    Rect::new(
+                        page.x + ring_box.x,
+                        page.y + ring_box.y,
+                        ring_box.w,
+                        ring_box.h,
+                    ),
+                    window_size,
+                    c.layout.window_edge_radius,
+                    framed,
+                    radius,
+                    outset,
+                )
+            };
             this.child(
                 div()
                     .id("split-focus-ring")
@@ -1476,6 +1493,7 @@ pub fn split_view(
                     .rounded_tr(px(corners.top_right))
                     .rounded_bl(px(corners.bottom_left))
                     .rounded_br(px(corners.bottom_right))
+                    .map(|this| c.layout.page_corner_curve(this))
                     .border(px(ring_width))
                     .border_color(ring),
             )

@@ -1560,6 +1560,7 @@ mod tests {
             field_hidden: false,
             window_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
             window_edge_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
+            rounded_page_corners: false,
         }
     }
 

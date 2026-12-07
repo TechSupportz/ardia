@@ -1206,13 +1206,14 @@ fn status_bubble(c: &Chrome, page: Rect, text: &str, at_top: bool, opacity: f32)
         .into_any_element()
 }
 
-fn pane_corners(div: gpui::Div, c: &Chrome) -> gpui::Div {
-    let corner = px(c.layout.frame.radius);
-    if c.layout.toolbar > 0.0 {
-        div.rounded_bl(corner).rounded_br(corner)
-    } else {
-        div.rounded(corner)
-    }
+fn pane_corners(div: gpui::Div, c: &Chrome, pane: Rect) -> gpui::Div {
+    let page = c.layout.page();
+    let radius = c.layout.frame.radius;
+    let top = if c.layout.toolbar > 0.0 { 0.0 } else { radius };
+    let within_page = Rect::new(pane.x - page.x, pane.y - page.y, pane.w, pane.h);
+    let corners = crate::content::web_slot::SlotCorners::new(top, radius)
+        .within(c.layout.pane_corners(within_page, [page.w, page.h]));
+    c.layout.page_corner_curve(corners.round(div))
 }
 
 fn crashed_page(c: &Chrome, page: Rect, tab: &TabId) -> AnyElement {
@@ -1232,6 +1233,7 @@ fn crashed_page(c: &Chrome, page: Rect, tab: &TabId) -> AnyElement {
             .justify_center()
             .p(px(space::XXXL)),
         c,
+        page,
     )
     .debug_selector(|| "sad-tab".into())
     .child(
@@ -2390,6 +2392,7 @@ mod tests {
             field_hidden: false,
             window_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
             window_edge_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
+            rounded_page_corners: false,
         })
     }
 

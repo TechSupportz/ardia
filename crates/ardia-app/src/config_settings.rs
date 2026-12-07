@@ -124,6 +124,7 @@ pub const DESCRIBED: &[(&str, &str)] = &[
     ("compactToolbar", "must be true or false"),
     ("addressBarButtons", "must be hover or always"),
     ("borderlessMode", "must be true or false"),
+    ("pageCornersRounded", "must be true or false"),
     ("tabCornerRadius", "must be a number from 0 to 20 or null"),
     ("minimalismMode", "must be true or false"),
     ("minimalismPinnedIcons", "must be letters or logos"),

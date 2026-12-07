@@ -533,19 +533,39 @@ fn device_frame(bounds: Bounds<Pixels>, scale: f32) -> Option<Rect> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SlotCorners {
-    pub top: f32,
-    pub bottom: f32,
-}
+pub struct SlotCorners(pub gpui::Corners<f32>);
 
 impl SlotCorners {
+    pub const fn new(top: f32, bottom: f32) -> Self {
+        SlotCorners(gpui::Corners {
+            top_left: top,
+            top_right: top,
+            bottom_right: bottom,
+            bottom_left: bottom,
+        })
+    }
+
+    pub fn within(self, limit: gpui::Corners<f32>) -> Self {
+        let mine = self.0;
+        SlotCorners(gpui::Corners {
+            top_left: mine.top_left.min(limit.top_left),
+            top_right: mine.top_right.min(limit.top_right),
+            bottom_right: mine.bottom_right.min(limit.bottom_right),
+            bottom_left: mine.bottom_left.min(limit.bottom_left),
+        })
+    }
+
     pub fn native(&self) -> gpui::Corners<gpui::Pixels> {
-        gpui::Corners {
-            top_left: px(self.top),
-            top_right: px(self.top),
-            bottom_right: px(self.bottom),
-            bottom_left: px(self.bottom),
-        }
+        self.0.map(|radius| px(*radius))
+    }
+
+    pub fn round<E: Styled>(&self, element: E) -> E {
+        let c = self.0;
+        element
+            .rounded_tl(px(c.top_left))
+            .rounded_tr(px(c.top_right))
+            .rounded_br(px(c.bottom_right))
+            .rounded_bl(px(c.bottom_left))
     }
 }
 
@@ -558,8 +578,7 @@ pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
         .debug_selector(|| "web-placeholder".into())
         .size_full()
         .relative()
-        .rounded_t(px(corners.top))
-        .rounded_b(px(corners.bottom))
+        .map(|this| c.layout.page_corner_curve(corners.round(this)))
         .bg(p.card)
         .overflow_hidden()
         .flex()
@@ -661,8 +680,7 @@ pub(crate) fn web_slot(
     {
         return div()
             .size_full()
-            .rounded_t(px(corners.top))
-            .rounded_b(px(corners.bottom))
+            .map(|this| c.layout.page_corner_curve(corners.round(this)))
             .overflow_hidden()
             .child(internal)
             .into_any_element();
@@ -689,8 +707,7 @@ pub(crate) fn web_slot(
         return div()
             .size_full()
             .relative()
-            .rounded_t(px(corners.top))
-            .rounded_b(px(corners.bottom))
+            .map(|this| c.layout.page_corner_curve(corners.round(this)))
             .overflow_hidden()
             .child(
                 div()
@@ -720,8 +737,7 @@ pub(crate) fn web_slot(
     div()
         .size_full()
         .flex()
-        .rounded_t(px(corners.top))
-        .rounded_b(px(corners.bottom))
+        .map(|this| c.layout.page_corner_curve(corners.round(this)))
         .overflow_hidden()
         .child(
             div()

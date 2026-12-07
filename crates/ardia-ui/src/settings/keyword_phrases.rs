@@ -1510,6 +1510,21 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "appearance.pageCornersRounded",
+        &[
+            "rounded corners",
+            "round corners",
+            "corner radius",
+            "square corners",
+            "page corners",
+            "squircle",
+            "borderless",
+            "edge to edge",
+            "no frame",
+            "split view",
+        ],
+    ),
+    (
         "appearance.fullScreenFrame",
         &[
             "fullscreen",

@@ -276,6 +276,7 @@ pub fn collapsed_bar(
                 .w_full()
                 .h(px(height + if peek { 0.0 } else { trail }))
                 .rounded_t(px(c.layout.frame.radius))
+                .map(|this| c.layout.page_corner_curve(this))
                 .when_some(ink.fill, |this, fill| this.bg(fill))
                 .child(
                     div()
@@ -377,7 +378,8 @@ pub fn collapsed_bar(
                     .when_else(
                         peek,
                         |this| {
-                            this.rounded_t(px(c.layout.frame.radius))
+                            c.layout
+                                .page_corner_curve(this.rounded_t(px(c.layout.frame.radius)))
                                 .bg(ink.fill.unwrap_or_else(|| c.p.card.alpha(1.0)))
                                 .occlude()
                                 .on_hover(move |hovered, window, _| {

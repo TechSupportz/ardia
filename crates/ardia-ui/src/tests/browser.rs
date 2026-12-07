@@ -1076,19 +1076,24 @@ fn the_native_page_corner_nests_in_the_window_corner_at_every_page_frame(cx: &mu
         current: 0.0,
         windowed: 16.0,
     });
-    for (window_corner, page_frame, radius, edge) in [
-        (same(16.0), 0u8, 0.0, 16.0),
-        (same(16.0), 1, 15.0, 16.0),
-        (same(16.0), 4, 12.0, 16.0),
-        (same(16.0), 9, 7.0, 16.0),
-        (same(16.0), 12, 4.0, 16.0),
-        (same(26.0), 9, 17.0, 26.0),
-        (same(26.0), 12, 14.0, 26.0),
-        (full_screen, 9, 7.0, 0.0),
-        (full_screen, 0, 0.0, 0.0),
-        (None, 9, 7.0, 16.0),
+    for (window_corner, page_frame, rounded, radius, edge) in [
+        (same(16.0), 0u8, false, 0.0, 16.0),
+        (same(16.0), 0, true, 16.0, 16.0),
+        (same(26.0), 0, true, 26.0, 26.0),
+        (same(16.0), 1, true, 15.0, 16.0),
+        (same(16.0), 4, true, 12.0, 16.0),
+        (same(16.0), 9, true, 7.0, 16.0),
+        (same(16.0), 9, false, 7.0, 16.0),
+        (same(16.0), 12, true, 4.0, 16.0),
+        (same(26.0), 9, true, 17.0, 26.0),
+        (same(26.0), 12, true, 14.0, 26.0),
+        (full_screen, 9, true, 7.0, 0.0),
+        (full_screen, 0, true, 0.0, 0.0),
+        (full_screen, 0, false, 0.0, 0.0),
+        (None, 9, true, 7.0, 16.0),
     ] {
         b.host.set_window_corner(window_corner);
+        b.set(cx, "pageCornersRounded", rounded);
         b.set(cx, "pageFrame", page_frame);
         b.redraw(cx);
         let (inset, laid, laid_edge, corners) = b.read(cx, |v, cx| {
@@ -1102,7 +1107,7 @@ fn the_native_page_corner_nests_in_the_window_corner_at_every_page_frame(cx: &mu
                 corners,
             )
         });
-        let case = format!("window {window_corner:?} frame {page_frame}");
+        let case = format!("window {window_corner:?} frame {page_frame} rounded {rounded}");
         assert_eq!(inset, f32::from(page_frame), "{case}");
         assert_eq!(laid, radius, "{case}");
         assert_eq!(laid_edge, edge, "{case}");
