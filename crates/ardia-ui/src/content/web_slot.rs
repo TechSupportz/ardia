@@ -18,6 +18,9 @@ use crate::primitives::controls::spinner;
 use crate::primitives::{favicon::render_favicon, tokens::space};
 use crate::window::chrome::{Chrome, tab_title};
 
+mod slot_corners;
+pub use slot_corners::SlotCorners;
+
 #[derive(Default)]
 struct Measured {
     frames: Vec<(TabId, Rect)>,
@@ -801,23 +804,6 @@ fn device_frame(bounds: Bounds<Pixels>, scale: f32) -> Option<Rect> {
     (frame.is_valid() && frame.width > 0.0 && frame.height > 0.0).then_some(frame)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SlotCorners {
-    pub top: f32,
-    pub bottom: f32,
-}
-
-impl SlotCorners {
-    pub fn native(&self) -> gpui::Corners<gpui::Pixels> {
-        gpui::Corners {
-            top_left: px(self.top),
-            top_right: px(self.top),
-            bottom_right: px(self.bottom),
-            bottom_left: px(self.bottom),
-        }
-    }
-}
-
 pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
     let p: &Palette = c.p;
     let url = SharedString::from(display_url(&tab.url));
@@ -827,8 +813,7 @@ pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
         .debug_selector(|| "web-placeholder".into())
         .size_full()
         .relative()
-        .rounded_t(px(corners.top))
-        .rounded_b(px(corners.bottom))
+        .map(|this| c.layout.page_corner_curve(corners.round(this)))
         .bg(p.card)
         .overflow_hidden()
         .flex()
@@ -929,8 +914,7 @@ pub(crate) fn web_slot(
     {
         return div()
             .size_full()
-            .rounded_t(px(corners.top))
-            .rounded_b(px(corners.bottom))
+            .map(|this| c.layout.page_corner_curve(corners.round(this)))
             .overflow_hidden()
             .child(internal)
             .into_any_element();
@@ -950,8 +934,7 @@ pub(crate) fn web_slot(
     };
     let frame = div()
         .size_full()
-        .rounded_t(px(corners.top))
-        .rounded_b(px(corners.bottom))
+        .map(|this| c.layout.page_corner_curve(corners.round(this)))
         .overflow_hidden();
     if let (Some(devtools), Some(layout)) = (&devtools, devtools_layout)
         && layout.devtools.width > 0.0

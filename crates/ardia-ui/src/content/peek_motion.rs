@@ -1,15 +1,16 @@
-use ardia_state::settings::PeekButtons;
-
 use crate::content::peek_genie::GenieMesh;
-use crate::content::peek_overlay::peek_geometry;
 use crate::window::layout::Rect;
 
 mod driver;
+mod stage;
 mod warp;
 
-pub use driver::{DriveInput, PeekDriver, stage_input};
+pub use driver::{DriveInput, PeekDriver};
+pub use stage::{StageInput, concentric_with_card, stage_geometry, stage_input};
 pub use warp::{Warp, WarpReach};
 
+pub const SOURCE_WIDTH: f32 = 28.0;
+pub const SOURCE_HEIGHT: f32 = 18.0;
 pub const OPEN_AT: f64 = 0.3;
 pub const CLOSE_AT: f64 = -0.25;
 pub const SPREAD_TO_TAB: f64 = 0.4;
@@ -23,8 +24,6 @@ pub const PROMOTE_RESPONSE: f64 = 0.22;
 pub const SETTLE_RESPONSE: f64 = 0.2;
 pub const START_SCALE: f64 = 0.12;
 pub const SMALLEST_SCALE: f64 = 0.5;
-pub const SOURCE_WIDTH: f32 = 28.0;
-pub const SOURCE_HEIGHT: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PeekSpring {
@@ -169,56 +168,6 @@ impl StageGeometry {
         let mut moved = *other;
         moved.page = self.page;
         moved == *self
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct StageInput {
-    pub width: f32,
-    pub height: f32,
-    pub page_top: f32,
-    pub inset: f32,
-    pub radius: f32,
-    pub buttons: PeekButtons,
-    pub from: Option<[f32; 2]>,
-    pub at_tab_size: bool,
-}
-
-fn clamp_low_first(v: f32, lo: f32, hi: f32) -> f32 {
-    v.min(hi.max(lo)).max(lo)
-}
-
-pub fn concentric_with_card(radius: f32, inset: f32) -> f32 {
-    radius
-        .max(0.0)
-        .max(crate::little_ardia::small_chrome::SMALL_WINDOW_RADIUS - inset.max(0.0))
-}
-
-pub fn stage_geometry(o: StageInput) -> StageGeometry {
-    let fitted = peek_geometry(o.width, o.height, o.page_top, o.inset, o.buttons);
-    let tab = Rect::new(0.0, o.page_top, o.width, (o.height - o.page_top).max(1.0));
-    let card = fitted.card;
-    let at = o
-        .from
-        .unwrap_or([card.x + card.w / 2.0, card.y + card.h / 2.0]);
-    let source = Rect::new(
-        clamp_low_first(at[0] - SOURCE_WIDTH / 2.0, 0.0, o.width - SOURCE_WIDTH),
-        clamp_low_first(at[1] - SOURCE_HEIGHT / 2.0, 0.0, o.height - SOURCE_HEIGHT),
-        SOURCE_WIDTH,
-        SOURCE_HEIGHT,
-    );
-    StageGeometry {
-        width: o.width,
-        height: o.height,
-        page: if o.at_tab_size { tab } else { fitted.rest },
-        tab,
-        rest: fitted.rest,
-        card,
-        source,
-        rest_radius: o.radius,
-        rest_bottom_radius: concentric_with_card(o.radius, o.inset),
-        tab_top_radius: if o.page_top > 0.0 { 0.0 } else { o.radius },
-        tab_bottom_radius: o.radius,
     }
 }
 
@@ -805,6 +754,7 @@ mod tests {
     use super::*;
     use crate::content::peek_genie::{self, GENIE_COLUMNS};
     use ardia_state::TabId;
+    use ardia_state::settings::PeekButtons;
 
     fn stage() -> StageGeometry {
         stage_geometry(StageInput {
@@ -813,6 +763,7 @@ mod tests {
             page_top: 40.0,
             inset: 9.0,
             radius: 10.0,
+            tab_radius: 10.0,
             buttons: PeekButtons::Top,
             from: Some([200.0, 150.0]),
             at_tab_size: false,
@@ -826,6 +777,44 @@ mod tests {
             m.advance(t);
         }
         t
+    }
+
+    #[test]
+    fn a_peek_at_no_frame_stays_round_whatever_rounded_page_corners_says() {
+        let small = crate::little_ardia::small_chrome::SMALL_WINDOW_RADIUS;
+        for rounded in [false, true] {
+            let frame = ardia_theme::layout::PageFrame::concentric(0.0, 16.0);
+            let frame = if rounded {
+                frame.rounded_edge_to_edge(16.0)
+            } else {
+                frame
+            };
+            let g = stage_geometry(stage_input(
+                Rect::new(0.0, 0.0, 1200.0, 800.0),
+                Rect::new(0.0, 0.0, 1200.0, 800.0),
+                &frame,
+                PeekButtons::Top,
+                None,
+            ));
+            assert_eq!(g.rest_radius, 0.0, "rounded {rounded}");
+            assert_eq!(g.rest_bottom_radius, small, "rounded {rounded}");
+            assert_eq!(g.tab_bottom_radius, frame.radius, "rounded {rounded}");
+            assert_eq!(g.tab_top_radius, frame.radius, "rounded {rounded}");
+            let rest = PeekFrame::at_rest(&g);
+            assert_eq!(rest.bottom_radius, rest.top_radius.max(small));
+        }
+        let framed = ardia_theme::layout::PageFrame::concentric(9.0, 16.0);
+        let g = stage_geometry(stage_input(
+            Rect::new(0.0, 0.0, 1200.0, 800.0),
+            Rect::new(0.0, 40.0, 1200.0, 760.0),
+            &framed.rounded_edge_to_edge(16.0),
+            PeekButtons::Top,
+            None,
+        ));
+        assert_eq!(
+            (g.rest_radius, g.tab_top_radius, g.tab_bottom_radius),
+            (7.0, 0.0, 7.0)
+        );
     }
 
     #[test]
@@ -969,6 +958,7 @@ mod tests {
                     page_top: 0.0,
                     inset: 9.0,
                     radius: 10.0,
+                    tab_radius: 10.0,
                     buttons: PeekButtons::Top,
                     from: None,
                     at_tab_size: false,
@@ -1305,6 +1295,7 @@ mod tests {
                     page_top: 40.0,
                     inset: 9.0,
                     radius: 10.0,
+                    tab_radius: 10.0,
                     buttons: PeekButtons::Top,
                     from: Some([x, y]),
                     at_tab_size: false,
@@ -1357,6 +1348,7 @@ mod tests {
                 page_top: 40.0,
                 inset: 9.0,
                 radius: 10.0,
+                tab_radius: 10.0,
                 buttons: PeekButtons::Top,
                 from: Some([200.0, 219.0]),
                 at_tab_size: false,
@@ -1415,6 +1407,7 @@ mod tests {
                 page_top: 40.0,
                 inset: 9.0,
                 radius: 10.0,
+                tab_radius: 10.0,
                 buttons: PeekButtons::Top,
                 from: Some([150.0, 120.0]),
                 at_tab_size: false,
@@ -1450,6 +1443,7 @@ mod tests {
                 page_top: 40.0,
                 inset: 9.0,
                 radius: 10.0,
+                tab_radius: 10.0,
                 buttons: PeekButtons::Top,
                 from: Some([150.0, 120.0]),
                 at_tab_size: false,
@@ -1525,6 +1519,7 @@ mod tests {
                             page_top: 40.0,
                             inset: 9.0,
                             radius: 10.0,
+                            tab_radius: 10.0,
                             buttons: PeekButtons::Top,
                             from: Some([900.0, 640.0]),
                             at_tab_size: false,

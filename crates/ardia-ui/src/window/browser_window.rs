@@ -4367,8 +4367,10 @@ impl BrowserWindowView {
                     ardia_theme::theme_look::hides("addressField")
                         || ardia_theme::theme_look::address_field_bottom(),
                 ),
-                window_radius: corner.windowed,
-                window_edge_radius: corner.current,
+                corners: crate::window::layout::PageCorners::of(
+                    corner,
+                    self.state.settings.page_corners_rounded && !self.state.minimalism_in(id),
+                ),
             },
             morph,
         );
@@ -4762,13 +4764,7 @@ impl BrowserWindowView {
         let held = self.settle_switch_hold(window);
         let mut out = HashMap::new();
         let background = self.look.page_background();
-        let radius = layout.frame.radius;
-        let top = if layout.toolbar > 0.0 { 0.0 } else { radius };
-        let corners = SlotCorners {
-            top,
-            bottom: radius,
-        }
-        .native();
+        let corners = layout.page_shape();
         let raster = Raster::new(window.scale_factor());
         let live_page = layout.page();
         let held_origin = held_page.unwrap_or(live_page);
@@ -4828,13 +4824,7 @@ impl BrowserWindowView {
             };
             let shape = if is_peek {
                 self.peek_motion.frame().map_or_else(
-                    || {
-                        SlotCorners {
-                            top: radius,
-                            bottom: radius,
-                        }
-                        .native()
-                    },
+                    || SlotCorners::uniform(layout.frame.framed_radius).native(),
                     |frame| {
                         crate::content::peek_overlay::peek_native_corners(
                             &frame,
@@ -4843,7 +4833,13 @@ impl BrowserWindowView {
                     },
                 )
             } else {
-                corners
+                split_held
+                    .as_ref()
+                    .and_then(|split| split.pane_rect(&tab.id))
+                    .map_or(corners, |pane| {
+                        corners.within(layout.pane_corners(pane, [live_page.w, live_page.h]))
+                    })
+                    .native()
             };
             let retiring_slot = retiring_slot(&tab.id);
             let retiring = self
@@ -4941,6 +4937,7 @@ impl BrowserWindowView {
         tab: &Arc<Tab>,
         rect: Rect,
         in_viewport: bool,
+        shape: SlotCorners,
     ) -> Option<AnyElement> {
         if let Some(pane) = self
             .split_empty
@@ -4979,7 +4976,7 @@ impl BrowserWindowView {
                 self.host.frozen_picture(&self.window_id)
             };
             return Some(crate::window::frozen_page::frozen_page(
-                chrome, &tab.id, picture,
+                chrome, &tab.id, picture, shape,
             ));
         }
         None
@@ -5057,10 +5054,12 @@ impl BrowserWindowView {
                     )
                 })
                 .unwrap_or(page);
-            let element = self.drawn_tab_body(chrome, tab, rect, true).or_else(|| {
-                crate::pages::InternalPage::of(&tab.url)
-                    .and_then(|internal| crate::pages::internal_page(chrome, tab, &internal))
-            });
+            let element = self
+                .drawn_tab_body(chrome, tab, rect, true, SlotCorners::new(0.0, 0.0))
+                .or_else(|| {
+                    crate::pages::InternalPage::of(&tab.url)
+                        .and_then(|internal| crate::pages::internal_page(chrome, tab, &internal))
+                });
             if let Some(element) = element {
                 drawn.insert(tab_id.clone(), element);
             }
@@ -5083,17 +5082,13 @@ impl BrowserWindowView {
         let page = chrome.layout.page();
         let held_origin = held_page.unwrap_or(page);
         let raster = Raster::new(window.scale_factor());
-        let radius = chrome.layout.frame.radius;
-        let corners = SlotCorners {
-            top: if chrome.layout.toolbar > 0.0 {
-                0.0
-            } else {
-                radius
-            },
-            bottom: radius,
-        };
-        let stock = |tab: &Arc<Tab>, rect: Rect, viewport: Rect| -> AnyElement {
-            if let Some(drawn) = self.drawn_tab_body(chrome, tab, rect, false) {
+        let corners = chrome.layout.page_shape();
+        let stock = |tab: &Arc<Tab>,
+                     rect: Rect,
+                     viewport: Rect,
+                     shape: SlotCorners|
+         -> AnyElement {
+            if let Some(drawn) = self.drawn_tab_body(chrome, tab, rect, false, shape) {
                 return drawn;
             }
             let (page_view, devtools) = natives.get(&tab.id).cloned().unwrap_or((None, None));
@@ -5106,7 +5101,7 @@ impl BrowserWindowView {
                        dt_layout,
                        slots| {
                 let has_page = page_view.is_some();
-                let element = web_slot(chrome, tab, page_view, devtools, dt_layout, corners, slots);
+                let element = web_slot(chrome, tab, page_view, devtools, dt_layout, shape, slots);
                 if !has_page {
                     return element;
                 }
@@ -5145,11 +5140,11 @@ impl BrowserWindowView {
                 .id("page")
                 .debug_selector(|| "page".into())
                 .place_at(page)
-                .child(stock(full, local, local))
+                .child(stock(full, local, local, corners))
                 .into_any_element();
         }
-        let slot = |tab: &Arc<Tab>, rect, viewport| {
-            crate::content::slots::pane(chrome, &tab.id, stock(tab, rect, viewport))
+        let slot = |tab: &Arc<Tab>, rect, viewport, shape| {
+            crate::content::slots::pane(chrome, &tab.id, stock(tab, rect, viewport, shape))
         };
         match self.state.split_of(active.id.as_str()) {
             Some(split) => {
@@ -5165,14 +5160,15 @@ impl BrowserWindowView {
                             .iter()
                             .find_map(|(view, rect)| (view == &id).then_some(*rect))
                             .unwrap_or(rect);
-                        Some((id, rect, slot(tab, rect, viewport)))
+                        let pane_corners =
+                            corners.within(chrome.layout.pane_corners(rect, [page.w, page.h]));
+                        Some((id, rect, slot(tab, rect, viewport, pane_corners)))
                     })
                     .collect();
                 split_view(
                     chrome,
                     split,
                     page,
-                    radius,
                     panes,
                     held.dividers,
                     self.pane_hover.as_ref(),
@@ -5221,7 +5217,7 @@ impl BrowserWindowView {
                         .top_0()
                         .w(px(held.w))
                         .h(px(held.h))
-                        .child(slot(active, held, held_native))
+                        .child(slot(active, held, held_native, corners))
                 })
                 .child(crate::content::split_view::page_drop_targets(
                     chrome,
@@ -6476,10 +6472,7 @@ impl BrowserWindowView {
                 |this, prompts| this.child(prompts),
             )
             .when_some(peek_tab.as_ref(), |this, tab| {
-                let peek_corners = SlotCorners {
-                    top: layout.frame.radius,
-                    bottom: layout.frame.radius,
-                };
+                let peek_corners = SlotCorners::uniform(layout.frame.framed_radius);
                 let live = match natives.get(&tab.id).and_then(|(page, _)| page.clone()) {
                     Some(view) => div().size_full().child(view).into_any_element(),
                     None => placeholder(&chrome, tab, peek_corners),

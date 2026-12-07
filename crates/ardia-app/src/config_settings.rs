@@ -151,6 +151,7 @@ pub const DESCRIBED: &[(&str, &str)] = &[
         "must be copyLink, bookmark, share or findOnPage",
     ),
     ("borderlessMode", "must be true or false"),
+    ("pageCornersRounded", "must be true or false"),
     ("tabCornerRadius", "must be a number from 0 to 20 or null"),
     ("minimalismMode", "must be true or false"),
     ("minimalismPinnedIcons", "must be letters or logos"),

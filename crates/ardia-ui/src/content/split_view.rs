@@ -1322,10 +1322,7 @@ fn focus_ring(c: &Chrome, frame: PaneFrame, area: Rect, pane: Rect) -> AnyElemen
         .top(px(ring_box.y))
         .w(px(ring_box.w))
         .h(px(ring_box.h))
-        .rounded_tl(px(corners.top_left))
-        .rounded_tr(px(corners.top_right))
-        .rounded_bl(px(corners.bottom_left))
-        .rounded_br(px(corners.bottom_right))
+        .map(|this| c.layout.round_corners(this, corners))
         .border(px(ring_width))
         .border_color(ring)
         .into_any_element()
@@ -1352,7 +1349,6 @@ pub fn card_fill(
     let Some(split) = split else {
         return card.bg(fill);
     };
-    let radius = c.layout.frame.radius;
     let toolbar = c.layout.toolbar.max(0.0);
     let page_h = (rect.h - toolbar).max(0.0);
     let panes = card_panes(
@@ -1363,7 +1359,9 @@ pub fn card_fill(
         ),
         toolbar,
     );
+    let area = [rect.w, rect.h];
     card.children(panes.into_iter().map(|(tab, pane)| {
+        let corners = c.layout.pane_corners(pane, area);
         div()
             .id(SharedString::from(format!("pane-card:{tab}")))
             .absolute()
@@ -1371,7 +1369,7 @@ pub fn card_fill(
             .top(px(pane.y))
             .w(px(pane.w))
             .h(px(pane.h))
-            .rounded(px(radius))
+            .map(|this| c.layout.round_corners(this, corners))
             .bg(fill)
     }))
 }
@@ -1510,7 +1508,6 @@ pub fn split_view(
     c: &Chrome,
     split: &SplitView,
     page: Rect,
-    radius: f32,
     panes: Vec<(TabId, Rect, AnyElement)>,
     dividers: Vec<Divider>,
     hovered: Option<&TabId>,
@@ -1532,6 +1529,7 @@ pub fn split_view(
         .children(panes.into_iter().map(|(tab, rect, content)| {
             let emit = c.emit.clone();
             let focus = tab.clone();
+            let corners = c.layout.split_pane_corners(rect, [page.w, page.h], toolbar);
             div()
                 .id(SharedString::from(format!("pane:{tab}")))
                 .debug_selector({
@@ -1544,10 +1542,7 @@ pub fn split_view(
                 .top(px(rect.y))
                 .w(px(rect.w))
                 .h(px(rect.h))
-                .rounded_b(px(radius))
-                .when(rect.y > 0.5 || toolbar <= 0.0, |this| {
-                    this.rounded_t(px(radius))
-                })
+                .map(|this| c.layout.round_corners(this, corners))
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     emit.send(

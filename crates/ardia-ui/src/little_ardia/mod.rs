@@ -1292,6 +1292,7 @@ impl LittleArdiaWindowView {
             address: crate::window::layout::AddressChrome::Field,
             window_radius,
             window_edge_radius: window_corner.current,
+            rounded_page_corners: false,
         });
         let layout = ChromeLayout {
             card,
@@ -1338,11 +1339,7 @@ impl LittleArdiaWindowView {
                     window,
                     cx,
                 );
-                let shape = SlotCorners {
-                    top: card_top_radius,
-                    bottom: card_bottom_radius,
-                }
-                .native();
+                let shape = SlotCorners::new(card_top_radius, card_bottom_radius).native();
                 let scale = crate::scale::current();
                 let dt_size = [card.w * scale, card.h * scale];
                 let dt_layout = devtools
@@ -1462,10 +1459,7 @@ impl LittleArdiaWindowView {
                 page,
                 devtools,
                 dt_layout,
-                SlotCorners {
-                    top: card_top_radius,
-                    bottom: card_bottom_radius,
-                },
+                SlotCorners::new(card_top_radius, card_bottom_radius),
                 page_slots.as_ref(),
             ),
             None => div().into_any_element(),

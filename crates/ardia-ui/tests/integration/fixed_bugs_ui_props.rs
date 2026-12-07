@@ -1,7 +1,6 @@
 use ardia_state::shortcuts::{Key, Modifiers, Platform, Shortcut};
 use ardia_ui::content::toolbar::{
-    band_corners, items_fitting, items_width, page_host_label, sidebar_field_row, split_url,
-    trailing_items,
+    items_fitting, items_width, page_host_label, sidebar_field_row, split_url, trailing_items,
 };
 use ardia_ui::keybindings::{default_shift_layer, keystroke_on, typed_keystroke_on};
 use ardia_ui::sidebar::dock_drag::{dock_drop_index, drag_range, shift_of};
@@ -91,8 +90,11 @@ proptest! {
         let trailing = trailing_items(casting, actions, slots);
         prop_assert_eq!(trailing.cast, casting);
         prop_assert!(trailing.count() <= slots.max(usize::from(casting)));
-        let (outer, inner) = band_corners(radius);
-        prop_assert!(outer.is_finite() && inner.is_finite() && outer >= 0.0 && inner >= 0.0);
+        let pane = ardia_ui::window::layout::Rect::new(0.0, 0.0, room_a, 40.0);
+        let corners = ardia_ui::window::layout::outer_corners(pane, [room_a + extra, 40.0], radius);
+        for corner in [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left] {
+            prop_assert!(corner.is_finite() && corner >= 0.0 && corner <= radius);
+        }
     }
 
     #[test]

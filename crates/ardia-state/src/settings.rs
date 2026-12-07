@@ -67,22 +67,8 @@ impl SelectedTabGlowSetting {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OnLaunch {
-    KeepWindowsAndTabs,
-    KeepTabsUnloaded,
-    StartFresh,
-}
-
-impl Settings {
-    pub const fn on_launch(&self) -> OnLaunch {
-        match (self.restore_session, self.restore_tabs_unloaded) {
-            (false, _) => OnLaunch::StartFresh,
-            (true, true) => OnLaunch::KeepTabsUnloaded,
-            (true, false) => OnLaunch::KeepWindowsAndTabs,
-        }
-    }
-}
+mod on_launch;
+pub use on_launch::OnLaunch;
 
 impl SleepUnusedTabsAfter {
     pub const fn hours(self) -> Option<u64> {
@@ -497,6 +483,7 @@ settings! {
     container_indicator: "containerIndicator" => ContainerIndicator = ContainerIndicator::Tint, any, true;
     page_frame: "pageFrame" => f64 = f64::from(PAGE_FRAME_DEFAULT), page_frame, true;
     borderless_mode: "borderlessMode" => bool = false, any, true;
+    page_corners_rounded: "pageCornersRounded" => bool = true, any, true;
     tab_corner_radius: "tabCornerRadius" => Option<f64> = None, tab_corners, true;
     minimalism_mode: "minimalismMode" => bool = false, any, true;
     minimalism_pinned_icons: "minimalismPinnedIcons" => MinimalismPinnedIcons = MinimalismPinnedIcons::Letters, any, true;
@@ -852,7 +839,7 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), SETTINGS.len());
         assert_eq!(Settings::from_value(Some(&Value::Object(fields))), defaults);
-        assert_eq!(SETTINGS.len(), 165);
+        assert_eq!(SETTINGS.len(), 166);
         assert_eq!(SETTINGS.iter().filter(|s| !s.config_file).count(), 20);
     }
 
@@ -1133,6 +1120,22 @@ mod tests {
         assert!(settings.custom_site_searches.is_empty());
         assert_eq!(settings.custom_search_engines.len(), 1);
         assert!(report.keys.iter().any(|k| k == "customSiteSearches"));
+    }
+
+    #[test]
+    fn rounded_page_corners_start_on_sync_and_drop_values_that_are_not_true_or_false() {
+        assert!(Settings::default().page_corners_rounded);
+        assert!(
+            Settings::info("pageCornersRounded")
+                .is_some_and(|info| info.synced && info.config_file)
+        );
+        let off = Settings::from_value(Some(&json!({"pageCornersRounded": false})));
+        assert!(!off.page_corners_rounded);
+        assert_eq!(off.to_value()["pageCornersRounded"], json!(false));
+        for junk in [json!("no"), json!(0), json!(null), json!({"on": false})] {
+            let settings = Settings::from_value(Some(&json!({"pageCornersRounded": junk})));
+            assert!(settings.page_corners_rounded, "{junk}");
+        }
     }
 
     #[test]

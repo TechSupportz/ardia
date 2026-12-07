@@ -162,6 +162,7 @@ pub enum When {
     CompactNewTabCommandBar,
     Minimalism,
     Framed,
+    Frameless,
     NewTabPage,
     RecentTabs,
     NeverCleansUp,
@@ -284,6 +285,7 @@ impl Row {
             | When::CompactNewTabCommandBar
             | When::Minimalism
             | When::Framed
+            | When::Frameless
             | When::NewTabPage
             | When::RecentTabs
             | When::NeverCleansUp
@@ -346,6 +348,10 @@ impl Row {
             }
             When::Minimalism => settings.minimalism_mode,
             When::Framed => !settings.minimalism_mode && !settings.borderless_mode,
+            When::Frameless => {
+                !settings.minimalism_mode
+                    && (settings.borderless_mode || settings.page_frame() == 0)
+            }
             When::NewTabPage => {
                 settings.new_tab_opens == NewTabOpens::Page && !settings.minimalism_mode
             }
@@ -1065,6 +1071,10 @@ pub const ROWS: &[Row] = &[
         .says("0 is borderless.")
         .keys("border borderless edge to edge margin inset padding rounded corners corner radius frame gap full bleed arc compact no borders frameless borderless mode")
         .when(When::StandardLayout, "Turn off Minimalism mode to use this"),
+    row("appearance.pageCornersRounded", Appearance, "Page frame", "Rounded page corners", Toggle("pageCornersRounded"))
+        .explains("Rounds the page when there's no frame.")
+        .keys("rounded corners round corners corner radius square corners page corners squircle borderless edge to edge no frame split view")
+        .when(When::Frameless, "Set Frame around the page to None"),
     row("appearance.fullScreenFrame", Appearance, "Page frame", "In full screen", Control::Custom(C::FullScreenFrame))
         .says("Keep the frame, or remove it.")
         .keys("fullscreen full screen borderless edge to edge zero none frame inset margin zero in full screen auto hide autohide sidebar tabs hidden")
@@ -1249,38 +1259,12 @@ pub const ROWS: &[Row] = &[
 ];
 
 mod addresses;
+mod aliases;
 pub use addresses::*;
+pub use aliases::*;
 
 pub fn rows_for(pane: Pane) -> impl Iterator<Item = &'static Row> {
     ROWS.iter().filter(move |row| row.pane == pane)
-}
-
-pub const SETTING_ALIASES: &[(&str, &str)] = &[
-    ("profiles.searchControlled", "general.searchControlled"),
-    ("profiles.searchEngine", "general.searchEngine"),
-    ("profiles.otherEngines", "general.otherEngines"),
-    ("profiles.siteSearch", "general.siteSearch"),
-    ("profiles.suggestWhileTyping", "general.suggestWhileTyping"),
-    (
-        "profiles.showSelectionSearch",
-        "general.showSelectionSearch",
-    ),
-    (
-        "tabs.hideToolbarWhileScrolling",
-        "appearance.hideToolbarWhileScrolling",
-    ),
-    ("advanced.showFullUrl", "appearance.showFullUrl"),
-    ("plugins.commandLine", "plugins.cli"),
-    ("appearance.ctrlTab", "tabs.ctrlTab"),
-    ("appearance.tabSwitcherView", "tabs.tabSwitcherView"),
-    ("appearance.afterClosingTab", "tabs.afterClosingTab"),
-];
-
-pub fn resolve_id(id: &str) -> &str {
-    SETTING_ALIASES
-        .iter()
-        .find(|(from, _)| *from == id)
-        .map_or(id, |(_, to)| *to)
 }
 
 pub fn address_bar_choice(settings: &Settings) -> (&'static str, &'static str) {
@@ -2187,6 +2171,41 @@ mod tests {
             }
         }
         crate::look::note_liquid_glass_available(true);
+    }
+
+    #[test]
+    fn rounded_page_corners_show_only_without_a_frame_and_search_finds_them_either_way() {
+        let corners = row("appearance.pageCornersRounded");
+        assert_eq!(corners.title, "Rounded page corners");
+        assert_eq!(
+            corners.description,
+            "Rounds the page when there's no frame."
+        );
+        assert_eq!(corners.needs, "Set Frame around the page to None");
+        let framed = Settings::default();
+        assert!(!corners.shown(&framed));
+        let borderless = Settings {
+            borderless_mode: true,
+            ..Settings::default()
+        };
+        assert!(corners.shown(&borderless));
+        let zero = Settings {
+            page_frame: 0.0,
+            ..Settings::default()
+        };
+        assert!(corners.shown(&zero));
+        for settings in [&framed, &borderless] {
+            assert!(has_hit(
+                "rounded page corners",
+                settings,
+                "appearance.pageCornersRounded"
+            ));
+            assert!(has_hit(
+                "squircle",
+                settings,
+                "appearance.pageCornersRounded"
+            ));
+        }
     }
 
     #[test]
