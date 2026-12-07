@@ -52,11 +52,7 @@ pub fn frozen_page(
         .overflow_hidden()
         .on_click(c.emit.click(Msg::Store(Action::ActivateTab { tab })))
         .children(still(picture, corners))
-        .child(
-            c.layout
-                .page_corner_curve(corners.round(div().absolute().inset_0()))
-                .bg(wash),
-        )
+        .child(corners.round(div().absolute().inset_0()).bg(wash))
         .into_any_element()
 }
 

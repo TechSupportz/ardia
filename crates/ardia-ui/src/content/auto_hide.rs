@@ -383,19 +383,22 @@ pub fn collapsed_bar(
                     .when_else(
                         peek,
                         |this| {
-                            c.layout
-                                .page_corner_curve(this.rounded_t(px(c.layout.frame.radius)))
-                                .bg(ink.fill.unwrap_or_else(|| c.p.card.alpha(1.0)))
-                                .occlude()
-                                .on_hover(move |hovered, window, _| {
-                                    with_motion(&leave, |m| {
-                                        if m.peek {
-                                            m.leave_at =
-                                                (!*hovered).then(crate::sidebar::motion_clock::now);
-                                        }
-                                    });
-                                    window.refresh();
-                                })
+                            this.child(crate::content::toolbar::top_rounded_fill(
+                                c.layout.frame.radius,
+                                c.layout.frame.radius,
+                                c.layout.frame.rounds_window_corner(),
+                                ink.fill.unwrap_or_else(|| c.p.card.alpha(1.0)),
+                            ))
+                            .occlude()
+                            .on_hover(move |hovered, window, _| {
+                                with_motion(&leave, |m| {
+                                    if m.peek {
+                                        m.leave_at =
+                                            (!*hovered).then(crate::sidebar::motion_clock::now);
+                                    }
+                                });
+                                window.refresh();
+                            })
                         },
                         |this| this.opacity(controls_fade(p)).overflow_hidden(),
                     )
