@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ardia_state::{Action, ProfileId, ProfilePatch};
-use ardia_theme::ProfileColor;
 use ardia_theme::profile_theme::{LookSource, ProfileTheme, ShownLook, ThemeMode, ink_on};
+use ardia_theme::{PresetDraft, ProfileColor};
 use gpui::{
     AnyElement, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*,
 };
@@ -47,7 +47,7 @@ impl ThemeTarget {
         Some(ThemeTarget {
             profile: profile_id.clone(),
             stored: profile.theme.clone(),
-            original: shared::preset_starting_theme(preset.spec().swatch),
+            original: ardia_theme::preset_starting_theme(preset.spec().swatch),
             preset,
             follows_app: state.settings.spaces_follow_appearance,
             app_dark: state.app_dark(system_dark),
@@ -64,28 +64,35 @@ impl ThemeTarget {
         }
     }
 
+    pub fn draft(&self) -> PresetDraft {
+        PresetDraft::new(
+            self.stored.as_deref(),
+            self.original.clone(),
+            self.app_dark,
+            self.source(),
+        )
+    }
+
     pub fn look(&self) -> ProfileTheme {
-        self.stored
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| self.original.clone())
+        self.draft().look
     }
 
     pub fn edits_dark(&self) -> bool {
-        self.stored
-            .as_deref()
-            .is_some_and(|stored| stored.requested_dark(self.app_dark, self.source()))
+        self.draft().edits_dark
     }
 
     pub fn editing(&self) -> ProfileTheme {
-        match self.stored.as_deref() {
-            Some(stored) if stored.dark.is_some() => stored.resolved(self.edits_dark()),
-            _ => self.look(),
-        }
+        self.draft().editing()
     }
 
     pub fn shown(&self) -> ShownLook {
         self.look().shown(self.app_dark, self.source())
+    }
+
+    fn shown_with(&self, edited: &ProfileTheme) -> ShownLook {
+        self.draft()
+            .whole(edited.clone())
+            .shown(self.app_dark, self.source())
     }
 
     pub fn detail(&self) -> String {
@@ -102,8 +109,8 @@ impl ThemeTarget {
         }
     }
 
-    pub fn kept(&self, next: ProfileTheme) -> Option<ProfileTheme> {
-        (!shared::is_untouched(&next, &self.original)).then_some(next)
+    pub fn kept(&self, edited: ProfileTheme) -> Option<ProfileTheme> {
+        self.draft().kept(edited)
     }
 }
 
@@ -267,6 +274,7 @@ fn modes(emit: &Emit, target: &ThemeTarget, p: &Palette) -> Option<AnyElement> {
         return None;
     }
     let base = target.look();
+    let original = target.original.clone();
     let app_dark = target.app_dark;
     let choices = [
         (ThemeMode::Auto, Icon::Sparkles, "Match Ardia"),
@@ -280,6 +288,7 @@ fn modes(emit: &Emit, target: &ThemeTarget, p: &Palette) -> Option<AnyElement> {
             .children(choices.into_iter().map(|(mode, icon, title)| {
                 let profile = target.profile.clone();
                 let emit = emit.clone();
+                let original = original.clone();
                 let current = base.mode == mode;
                 let next = ProfileTheme {
                     mode,
@@ -298,7 +307,9 @@ fn modes(emit: &Emit, target: &ThemeTarget, p: &Palette) -> Option<AnyElement> {
                         if shown.dark != shown.requested_dark {
                             ardia_telemetry::counts::count("theme_editor_appearance_fallbacks");
                         }
-                        emit.send(store_theme(&profile, Some(next.clone())), window, cx);
+                        let kept =
+                            (!ardia_theme::same_theme(&next, &original)).then(|| next.clone());
+                        emit.send(store_theme(&profile, kept), window, cx);
                     })
             }))
             .into_any_element(),
@@ -361,22 +372,6 @@ fn details(
         .into_any_element()
 }
 
-fn merged_into_stored(target: &ThemeTarget, edited: ProfileTheme) -> ProfileTheme {
-    match target.stored.as_deref() {
-        Some(stored) if stored.dark.is_some() => {
-            let mut next = stored.clone();
-            if target.edits_dark() {
-                next.dark = Some(edited.look);
-            } else {
-                next.look = edited.look;
-            }
-            next.mode = edited.mode;
-            next
-        }
-        _ => edited,
-    }
-}
-
 pub fn editor(
     emit: &Emit,
     host: &Arc<dyn UiHost>,
@@ -393,8 +388,7 @@ pub fn editor(
         let expected = std::cell::RefCell::new(target.stored.as_deref().cloned());
         let target = Rc::clone(&target);
         Rc::new(move |next, _settle, window, cx| {
-            let merged = merged_into_stored(&target, next);
-            let kept = target.kept(merged);
+            let kept = target.kept(next);
             let current_stored = host
                 .store()
                 .snapshot()
@@ -440,8 +434,7 @@ pub fn editor(
                 return;
             };
             let textured = shared::with_texture(&live_target.editing(), texture);
-            let merged = merged_into_stored(&live_target, textured);
-            let kept = live_target.kept(merged);
+            let kept = live_target.kept(textured);
             if live_target.stored.is_none() && kept.is_none() {
                 return;
             }
@@ -453,8 +446,7 @@ pub fn editor(
         let emit = emit.clone();
         let p = *p;
         Box::new(move |theme: &ProfileTheme| {
-            let live =
-                merged_into_stored(&target, theme.clone()).shown(target.app_dark, target.source());
+            let live = target.shown_with(theme);
             details(&emit, &target, &live, &p, import)
         })
     };
@@ -468,19 +460,13 @@ pub fn editor(
         host: Arc::clone(host),
         shown: {
             let target = target.clone();
-            Rc::new(move |theme| {
-                merged_into_stored(&target, theme.clone()).shown(target.app_dark, target.source())
-            })
+            Rc::new(move |theme| target.shown_with(theme))
         },
         id: "settings-theme".into(),
         subject: SharedString::from(target.profile.as_str().to_owned()),
-        editing_dark: target
-            .stored
-            .as_ref()
-            .and_then(|t| t.dark.as_ref())
-            .map(|_| target.edits_dark()),
+        editing_dark: target.draft().editing_dark(),
         theme: editing,
-        start: Some(target.original.clone()),
+        start: Some(target.draft().start()),
         selected,
         presets,
         p: *p,

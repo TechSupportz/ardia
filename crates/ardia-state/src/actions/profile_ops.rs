@@ -25,8 +25,17 @@ impl Tx<'_> {
         });
         let id = reusable.cloned().unwrap_or_else(|| self.ids.profile());
         let color = color.unwrap_or_else(|| {
-            ProfileColor::NEW_PROFILE_CYCLE
-                [self.s.profiles.len() % ProfileColor::NEW_PROFILE_CYCLE.len()]
+            let cycle = ProfileColor::NEW_PROFILE_CYCLE;
+            let from = self.s.profiles.len() % cycle.len();
+            let taken = |c: &ProfileColor| self.s.profiles.values().any(|p| p.color.preset() == *c);
+            cycle
+                .iter()
+                .cycle()
+                .skip(from)
+                .take(cycle.len())
+                .find(|c| !taken(c))
+                .copied()
+                .unwrap_or(cycle[from])
         });
         let mut profile = Profile::new(id.clone(), name, color, self.now);
         profile.icon = icon;

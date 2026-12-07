@@ -7,6 +7,7 @@ mod appearance;
 mod journal;
 use journal::{Article, NOTES, TRIP, page};
 mod pins;
+mod preset_tint;
 mod welcome;
 pub(super) use pins::{PinMotion, Pins};
 mod preview_frame;
@@ -21,10 +22,7 @@ use ardia_theme::layout::{CARD_INSET, DEFAULT_WINDOW_CORNER_RADIUS};
 use ardia_theme::motion::{duration, ease};
 use ardia_theme::tokens::illustration as art;
 use ardia_theme::tokens::{ShadowLevel, radius, site_toolbar_roles, space};
-use ardia_theme::{
-    BackdropTint, ColorRoles, NEUTRAL_FILL, ProfileColor, ProfileTheme, RgbaColor, Theme,
-    ThemeFamily, nearest_preset, profile_theme::tint_for_hue,
-};
+use ardia_theme::{ColorRoles, ProfileColor, ProfileTheme, RgbaColor};
 use gpui::{
     AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div,
     prelude::*,
@@ -336,17 +334,7 @@ fn opaque_card(card: RgbaColor, tint: [RgbaColor; 2]) -> RgbaColor {
 
 impl MockLook {
     pub fn new(dark: bool, accent: RgbaColor) -> MockLook {
-        let exact = ProfileColor::ALL
-            .into_iter()
-            .find(|color| color.spec().swatch.to_hex_rgb() == accent.to_hex_rgb());
-        let preset = exact.unwrap_or_else(|| nearest_preset(accent));
-        let theme = Theme::preset(ThemeFamily::Preset(preset), dark);
-        let (hue, tint) = if exact.is_some() || preset == ProfileColor::Neutral {
-            (theme.hue(), theme.backdrop.tint.opaque(dark, NEUTRAL_FILL))
-        } else {
-            let custom = BackdropTint::new(tint_for_hue(accent, false), false);
-            (custom.color, custom.opaque(dark, NEUTRAL_FILL))
-        };
+        let (theme, hue, tint) = preset_tint::preset_tint(dark, accent);
         let t = theme.roles;
         let card = opaque_card(t.card, tint);
         let (page, ink) = if dark {
@@ -3664,6 +3652,7 @@ fn links(k: Kit, phase: f32, opts: &SceneOpts, little: bool) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ardia_theme::{LookSource, Theme, ThemeFamily};
 
     #[test]
     fn a_grey_custom_colour_keeps_the_preview_glass_neutral() {
@@ -4137,8 +4126,9 @@ mod tests {
             .1
         };
         assert!(!frame(&mut mock, blue, Some(Arc::new(theme.clone())), now));
-        theme.look.intensity = 0.;
-        let edited = theme.look.opaque_tint(true);
+        let dark_half = theme.dark.as_mut().expect("presets keep a dark half");
+        dark_half.intensity = 0.;
+        let edited = dark_half.opaque_tint(true);
         assert!(!frame(
             &mut mock,
             blue,
@@ -4207,7 +4197,9 @@ mod tests {
         let mut mock = MockWindow::new();
         let before = mock.look(true, &inputs);
         Arc::make_mut(inputs.custom.as_mut().unwrap())
-            .look
+            .dark
+            .as_mut()
+            .unwrap()
             .intensity = 0.0;
         let after = mock.look(true, &inputs);
         assert_ne!(before.tint, after.tint);
@@ -4307,5 +4299,37 @@ mod tests {
         assert_eq!(look.card.a, 1.0);
         let dark = MockLook::new(true, plum);
         assert_eq!(dark.page, RgbaColor::hex(0x161718));
+    }
+
+    #[test]
+    fn a_dark_only_edit_shows_in_the_dark_preview_and_not_the_light_one() {
+        let green = ProfileColor::Green.spec().swatch;
+        let mut theme = ardia_theme::preset_starting_theme(green);
+        let red = ardia_theme::ThemeColor::from_rgba(RgbaColor::hex(0xCC2020));
+        if let Some(dark) = theme.dark.as_mut() {
+            dark.stops[0].color = red;
+        }
+        assert_eq!(
+            MockLook::new(false, green).with_custom(Some(&theme)).tint,
+            MockLook::new(false, green).tint
+        );
+        assert_ne!(
+            MockLook::new(true, green).with_custom(Some(&theme)).tint,
+            MockLook::new(true, green).tint
+        );
+    }
+
+    #[test]
+    fn the_previews_sidebar_draws_the_real_windows_tint_for_each_preset() {
+        for dark in [true, false] {
+            for color in ProfileColor::ALL {
+                let window = Theme::for_profile(color, None, dark, LookSource::Own, true);
+                assert_eq!(
+                    MockLook::new(dark, color.spec().swatch).tint,
+                    window.window_tint,
+                    "{color:?} dark={dark}"
+                );
+            }
+        }
     }
 }

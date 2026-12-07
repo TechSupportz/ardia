@@ -5,8 +5,7 @@ use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, ProfileId};
 use gpui::{
-    Bounds, Hsla, Modifiers, MouseButton, Pixels, Quad, TestAppContext, VisualTestContext,
-    WindowHandle,
+    Bounds, Hsla, Modifiers, Pixels, Quad, TestAppContext, VisualTestContext, WindowHandle,
 };
 
 use super::support::{Browser, FRAME, InWindow, OpenWindow};
@@ -196,30 +195,61 @@ fn delete_profile_wraps_inside_the_settings_palette_and_keeps_both_actions_visib
 }
 
 #[gpui::test]
-fn renaming_a_sidebar_row_types_in_the_sidebar_ink(cx: &mut TestAppContext) {
+fn renaming_the_selected_sidebar_row_types_in_its_title_ink(cx: &mut TestAppContext) {
     let browser = Browser::open_with(cx, |host| seed(host, "dark", "dark"));
     let tab = browser.new_tab(cx, "https://example.org/");
-    let selector: &'static str = Box::leak(format!("tab-row:{}", tab.as_str()).into_boxed_str());
-    let row = browser.drawn(cx, selector);
-    let mut visual = browser.visual(cx);
-    visual.simulate_click(row.center(), Modifiers::none());
-    visual.simulate_event(gpui::MouseDownEvent {
-        button: MouseButton::Left,
-        position: row.center(),
-        modifiers: Modifiers::none(),
-        click_count: 2,
-        first_mouse: false,
-    });
-    visual.run_until_parked();
+    browser.act(cx, Action::ActivateTab { tab: tab.clone() });
+    rename(&browser, cx, &tab);
     let (typed, label) = browser.handle.read_view(cx, |view, app| {
         (
             view.rename_input.read(app).style().text,
-            view.look().ink().p.text,
+            view.look().ink().p.text_selected,
         )
     });
     assert_eq!(
         typed, label,
-        "the name being edited uses the row's dark ink on the bright green, not the window's light text"
+        "the name being edited on the selected row uses the ink its title reads in on the dark pill"
+    );
+}
+
+fn rename(browser: &Browser, cx: &mut TestAppContext, tab: &ardia_state::TabId) {
+    super::support::send_and_park(
+        browser,
+        cx,
+        crate::msg::Msg::Rename(Some(crate::msg::RenameTarget::Tab(tab.clone()))),
+    );
+    assert!(
+        browser.bounds(cx, "rename-input").is_some(),
+        "the rename field is open"
+    );
+}
+
+#[gpui::test]
+fn a_rename_left_open_when_the_selection_moves_drops_the_selected_row_ink(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| seed(host, "dark", "dark"));
+    let other = browser.active();
+    let tab = browser.new_tab(cx, "https://example.org/");
+    browser.act(cx, Action::ActivateTab { tab: tab.clone() });
+    rename(&browser, cx, &tab);
+    let typed = |cx: &mut TestAppContext| {
+        browser.handle.read_view(cx, |view, app| {
+            (
+                view.rename_input.read(app).style().text,
+                view.look().ink().p.text_selected,
+                view.look().ink().p.text,
+            )
+        })
+    };
+    let (before, selected, _) = typed(cx);
+    assert_eq!(
+        before, selected,
+        "renaming the selected row types in its title ink"
+    );
+    browser.act(cx, Action::ActivateTab { tab: other });
+    let (after, _, plain) = typed(cx);
+    assert_eq!(
+        after, plain,
+        "once another tab is selected the field types in the sidebar ink"
     );
 }
 
@@ -256,7 +286,7 @@ fn cached_sidebar_rows_paint_with_the_sidebar_ink(cx: &mut TestAppContext) {
     let inactive: &'static str =
         Box::leak(format!("tab-row:{}", inactive.as_str()).into_boxed_str());
     let active: &'static str = Box::leak(format!("tab-row:{}", active.as_str()).into_boxed_str());
-    for selector in ["folder-title", inactive, active] {
+    for selector in ["folder-title", inactive] {
         let colors: Vec<_> = painted_text_colors(&browser, cx, selector)
             .into_iter()
             .filter(|color| color.a > 0.)
@@ -266,6 +296,17 @@ fn cached_sidebar_rows_paint_with_the_sidebar_ink(cx: &mut TestAppContext) {
             "{selector} paints with the dark sidebar ink: {colors:?}"
         );
     }
+    let selected_ink = browser.view(cx, |view| {
+        crate::primitives::theme_bridge::hsla(view.look().theme.row_selected_text)
+    });
+    let colors: Vec<_> = painted_text_colors(&browser, cx, active)
+        .into_iter()
+        .filter(|color| color.a > 0.)
+        .collect();
+    assert!(
+        !colors.is_empty() && colors.iter().all(|color| *color == selected_ink),
+        "{active} paints its title in the ink chosen for the dark selected pill: {colors:?} vs {selected_ink:?}"
+    );
 }
 
 #[gpui::test]

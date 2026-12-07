@@ -77,6 +77,7 @@ mod popup_focus;
 mod probes;
 #[cfg(test)]
 mod quiet_bar_tests;
+mod rename_style;
 mod side_panel_focus;
 mod store_draw;
 mod swipes;
@@ -796,11 +797,7 @@ impl BrowserWindowView {
             .update(cx, |input, cx| input.set_style(find_style, cx));
         self.replace_input
             .update(cx, |input, cx| input.set_style(find_style, cx));
-        if let Some(target) = &self.ui.rename {
-            let style = self.rename_style(target);
-            self.rename_input
-                .update(cx, |input, cx| input.set_style(style, cx));
-        }
+        self.sync_rename_style(cx);
     }
 
     fn find_style(&self) -> InputStyle {
@@ -809,21 +806,6 @@ impl BrowserWindowView {
             FieldSurface::PopoverField,
             crate::content::find_bar::find_font(),
         )
-    }
-
-    fn rename_style(&self, target: &RenameTarget) -> InputStyle {
-        let on_window_surface = matches!(target, RenameTarget::Tab(tab)
-            if self.state.effective_layout(self.window_id.as_str()) == EffectiveLayout::TopStrip
-                && self.state.active_tab(self.window_id.as_str()).is_some_and(|active| &active.id == tab));
-        let look = if on_window_surface {
-            &self.look
-        } else {
-            self.look.ink()
-        };
-        let size = look.points(crate::primitives::tokens::type_size::body());
-        let mut style = InputStyle::command(look, FieldSurface::Field, size);
-        style.text = look.p.text;
-        style
     }
 
     pub(crate) fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -1074,6 +1056,13 @@ impl BrowserWindowView {
         }
         self.applied_revision = self.applied_revision.max(revision);
         self.forget_viewport_focus_if_active_changed();
+        let active_now = self
+            .state
+            .active_tab(self.window_id.as_str())
+            .map(|tab| &tab.id);
+        if previous_page.as_ref().map(|(id, _)| id) != active_now {
+            self.sync_rename_style(cx);
+        }
         if changed {
             self.fresh_tab = self
                 .fresh_tab

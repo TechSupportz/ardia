@@ -1249,7 +1249,7 @@ fn with_top_tabs_and_no_calendar_tile_the_alert_sits_below_the_toolbar_in_the_pa
 fn switching_profiles_repaints_the_backdrop_and_the_tabs(cx: &mut TestAppContext) {
     cx.update(|cx| crate::platform::set(ardia_state::platform::Platform::Mac, cx));
     let b = H::open(cx);
-    b.create_profile(cx, "Work", ProfileColor::Green);
+    b.create_profile(cx, "Work", ProfileColor::Plum);
     let top = |cx: &mut TestAppContext| b.view(cx, |v| v.backdrop().target().expect("bg").top);
     let before = top(cx);
     b.keys(cx, "ctrl-2");

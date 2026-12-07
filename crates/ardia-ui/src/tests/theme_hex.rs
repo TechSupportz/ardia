@@ -103,8 +103,15 @@ fn settings_hex_field_shows_the_selected_stop_and_applies_typed_hex(cx: &mut Tes
         .preset()
         .spec()
         .swatch;
-    let preset = swatch.to_hex_rgb();
     let mut visual = open_settings_editor(&browser, cx);
+    let dark = browser.view(cx, |view| view.look().theme.dark());
+    let preset = ardia_theme::preset_starting_theme(swatch)
+        .resolved(dark)
+        .look
+        .stops[0]
+        .color
+        .to_rgba()
+        .to_hex_rgb();
 
     focus(&mut visual, SETTINGS_HEX);
     assert_eq!(
@@ -218,7 +225,7 @@ fn settings_hex_field_follows_the_colour_pad(cx: &mut TestAppContext) {
     let mut visual = open_settings_editor(&browser, cx);
     let pad = visual.debug_bounds("theme-pad").expect("the colour pad");
     visual.simulate_click(
-        point(pad.left() + pad.size.width * 0.2, pad.center().y),
+        point(pad.left() + pad.size.width * 0.8, pad.center().y),
         Modifiers::none(),
     );
     visual.run_until_parked();

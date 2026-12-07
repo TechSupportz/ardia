@@ -246,7 +246,7 @@ impl OnboardingWindowView {
             let draft = crate::theme_editor::LiveTheme::draft(id.as_str(), cx);
             let accent = draft.map_or_else(
                 || {
-                    profile.map_or(ardia_theme::ProfileColor::Plum.spec().swatch, |p| {
+                    profile.map_or(ardia_theme::ProfileColor::Green.spec().swatch, |p| {
                         ardia_theme::profile_accent(p.look())
                     })
                 },

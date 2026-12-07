@@ -11,6 +11,7 @@ pub mod layout;
 pub mod motion;
 pub mod plugin_overlay;
 pub mod plugin_style;
+pub mod preset_look;
 pub mod profile_theme;
 pub mod theme_file;
 mod theme_hue;
@@ -28,6 +29,10 @@ pub use icon_theme::{
 };
 pub use layout::{FrameRules, PageFrame, PeekFrame, SidebarTextSize};
 pub use motion::{CubicBezier, Spring};
+pub use preset_look::{
+    PRESET_DARK_KEEP, PRESET_LOOK, PresetDraft, is_untouched, preset_look, preset_starting_theme,
+    same_look, same_theme, with_edited_half,
+};
 pub use profile_theme::{
     Backdrop, BackdropTint, BlurFill, CustomBackdrop, FieldSurface, Glow, INACTIVE_FILL,
     LookSource, NEUTRAL_FILL, ProfileLook, ProfileTheme, SelectedTabGlow, ShownLook, Theme,

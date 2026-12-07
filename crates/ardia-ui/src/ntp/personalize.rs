@@ -313,56 +313,33 @@ fn write_theme(
     );
 }
 
-fn merged_personalize_theme(
-    stored: Option<&ardia_theme::ProfileTheme>,
-    edits_dark: bool,
-    edited: ardia_theme::ProfileTheme,
-) -> ardia_theme::ProfileTheme {
-    match stored {
-        Some(stored) if stored.dark.is_some() => {
-            let mut next = stored.clone();
-            if edits_dark {
-                next.dark = Some(edited.look);
-            } else {
-                next.look = edited.look;
-            }
-            next.mode = edited.mode;
-            next
-        }
-        _ => edited,
-    }
-}
-
 fn theme_editor(
     corner: &PersonalizeCorner,
     selected: usize,
     ui: gpui::Entity<PersonalizeUi>,
 ) -> AnyElement {
     use crate::theme_editor::{
-        ThemeEditor, is_untouched, preset_starting_theme, should_write_theme, with_texture,
+        ThemeEditor, preset_starting_theme, should_write_theme, with_texture,
     };
+    use ardia_theme::PresetDraft;
     use ardia_theme::profile_theme::LookSource;
     use std::rc::Rc;
-    let original = preset_starting_theme(corner.swatch);
     let source = if corner.follows_app {
         LookSource::App
     } else {
         LookSource::Own
     };
-    let edits_dark = corner
-        .stored
-        .as_ref()
-        .is_some_and(|stored| stored.requested_dark(corner.app_dark, source));
-    let (theme, editing_dark) = match corner.stored.as_ref() {
-        Some(stored) if stored.dark.is_some() => (stored.resolved(edits_dark), Some(edits_dark)),
-        Some(stored) => (stored.clone(), None),
-        None => (original.clone(), None),
-    };
+    let draft = PresetDraft::new(
+        corner.stored.as_ref(),
+        preset_starting_theme(corner.swatch),
+        corner.app_dark,
+        source,
+    );
+    let theme = draft.editing();
     let change_emit = corner.emit.clone();
     let change_profile = corner.profile.clone();
-    let change_stored = corner.stored.clone();
+    let change_draft = draft.clone();
     let change_expected = std::cell::RefCell::new(corner.stored.clone());
-    let change_original = original.clone();
     let change_host = std::sync::Arc::clone(&corner.host);
     let reset_emit = corner.emit.clone();
     let reset_profile = corner.profile.clone();
@@ -372,15 +349,12 @@ fn theme_editor(
     ThemeEditor {
         host: corner.host.clone(),
         shown: {
-            let stored = corner.stored.clone();
+            let draft = draft.clone();
             let app_dark = corner.app_dark;
-            Rc::new(move |theme| {
-                merged_personalize_theme(stored.as_ref(), edits_dark, theme.clone())
-                    .shown(app_dark, source)
-            })
+            Rc::new(move |theme| draft.whole(theme.clone()).shown(app_dark, source))
         },
         id: SharedString::from(format!("personalize-theme:{}", corner.window.as_str())),
-        editing_dark,
+        editing_dark: draft.editing_dark(),
         subject: SharedString::from(
             corner
                 .profile
@@ -388,7 +362,7 @@ fn theme_editor(
                 .map_or_else(String::new, |id| id.as_str().to_owned()),
         ),
         theme,
-        start: Some(original),
+        start: Some(draft.start()),
         selected,
         presets: crate::theme_editor::profile_presets(
             "personalize-color:",
@@ -399,8 +373,7 @@ fn theme_editor(
         native_form: false,
         p: corner.p,
         on_change: Rc::new(move |next, _, window, cx| {
-            let merged = merged_personalize_theme(change_stored.as_ref(), edits_dark, next);
-            let kept = (!is_untouched(&merged, &change_original)).then_some(merged);
+            let kept = change_draft.kept(next);
             let current_stored = change_profile.as_ref().and_then(|id| {
                 change_host
                     .store()
@@ -440,23 +413,19 @@ fn theme_editor(
                 return;
             };
             let stored = live_profile.theme.as_deref();
-            let original = preset_starting_theme(live_profile.color.preset().spec().swatch);
             let source = if state.settings.spaces_follow_appearance {
                 LookSource::App
             } else {
                 LookSource::Own
             };
             let system_dark = crate::look::system_dark(window.appearance());
-            let app_dark = state.app_dark(system_dark);
-            let edits_dark = stored.is_some_and(|s| s.requested_dark(app_dark, source));
-            let current = match stored {
-                Some(s) if s.dark.is_some() => s.resolved(edits_dark),
-                Some(s) => s.clone(),
-                None => original.clone(),
-            };
-            let next = with_texture(&current, texture);
-            let merged = merged_personalize_theme(stored, edits_dark, next);
-            let kept = (!is_untouched(&merged, &original)).then_some(merged);
+            let draft = PresetDraft::new(
+                stored,
+                preset_starting_theme(live_profile.color.preset().spec().swatch),
+                state.app_dark(system_dark),
+                source,
+            );
+            let kept = draft.kept(with_texture(&draft.editing(), texture));
             if stored.is_none() && kept.is_none() {
                 return;
             }
