@@ -1623,14 +1623,44 @@ impl gpui::RenderOnce for Band {
         if shown.1 {
             window.request_animation_frame();
         }
+        top_rounded_fill(self.top_left, self.top_right, self.continuous, shown.0)
+    }
+}
+
+pub fn top_rounded_fill(
+    top_left: f32,
+    top_right: f32,
+    continuous: bool,
+    background: impl Into<gpui::Fill>,
+) -> gpui::Div {
+    let overhang = 2.0 * top_left.max(top_right) * gpui::BorderStyle::CONTINUOUS_EXTENT;
+    div().absolute().inset_0().overflow_hidden().child(
         div()
             .absolute()
-            .inset_0()
-            .rounded_tl(px(self.top_left))
-            .rounded_tr(px(self.top_right))
-            .when(self.continuous, |this| this.continuous_corners())
-            .bg(shown.0)
-    }
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom(px(-overhang))
+            .rounded_tl(px(top_left))
+            .rounded_tr(px(top_right))
+            .when(continuous, |this| this.continuous_corners())
+            .bg(background),
+    )
+}
+
+pub fn card_top_fill(
+    layout: &crate::window::layout::ChromeLayout,
+    width: f32,
+    height: f32,
+    background: impl Into<gpui::Fill>,
+) -> gpui::Div {
+    let (top_left, top_right) = band_corners(layout, Rect::new(0.0, 0.0, width, height));
+    top_rounded_fill(
+        top_left,
+        top_right,
+        layout.frame.rounds_window_corner(),
+        background,
+    )
 }
 
 pub fn band_corners(layout: &crate::window::layout::ChromeLayout, bar: Rect) -> (f32, f32) {
@@ -1923,7 +1953,7 @@ fn pane_bar(c: &Chrome, pane: PaneBar, feed: &ToolbarFeed) -> AnyElement {
                 color: bar.ink.fill,
                 top_left,
                 top_right,
-                continuous: c.layout.frame.edge_to_edge(),
+                continuous: c.layout.frame.rounds_window_corner(),
             }
         })
         .child(Dimmed {

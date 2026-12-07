@@ -4666,6 +4666,7 @@ impl BrowserWindowView {
         tab: &Arc<Tab>,
         rect: Rect,
         in_viewport: bool,
+        shape: SlotCorners,
     ) -> Option<AnyElement> {
         if shows_empty_card(chrome.state, tab) {
             return Some(crate::window::page_overlays::new_tab_drop_area(
@@ -4709,7 +4710,7 @@ impl BrowserWindowView {
                 self.host.frozen_picture(&self.window_id)
             };
             return Some(crate::window::frozen_page::frozen_page(
-                chrome, &tab.id, picture,
+                chrome, &tab.id, picture, shape,
             ));
         }
         None
@@ -4787,10 +4788,12 @@ impl BrowserWindowView {
                     )
                 })
                 .unwrap_or(page);
-            let element = self.drawn_tab_body(chrome, tab, rect, true).or_else(|| {
-                crate::pages::InternalPage::of(&tab.url)
-                    .and_then(|internal| crate::pages::internal_page(chrome, tab, &internal))
-            });
+            let element = self
+                .drawn_tab_body(chrome, tab, rect, true, SlotCorners::new(0.0, 0.0))
+                .or_else(|| {
+                    crate::pages::InternalPage::of(&tab.url)
+                        .and_then(|internal| crate::pages::internal_page(chrome, tab, &internal))
+                });
             if let Some(element) = element {
                 drawn.insert(tab_id.clone(), element);
             }
@@ -4821,7 +4824,7 @@ impl BrowserWindowView {
             radius,
         );
         let slot = |tab: &Arc<Tab>, rect: Rect, viewport: Rect, shape: SlotCorners| {
-            if let Some(drawn) = self.drawn_tab_body(chrome, tab, rect, false) {
+            if let Some(drawn) = self.drawn_tab_body(chrome, tab, rect, false, shape) {
                 return drawn;
             }
             let (page_view, devtools) = natives.get(&tab.id).cloned().unwrap_or((None, None));

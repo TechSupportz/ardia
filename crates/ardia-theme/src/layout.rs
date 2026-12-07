@@ -120,6 +120,10 @@ impl PageFrame {
         self.inset <= 0.0
     }
 
+    pub fn rounds_window_corner(&self) -> bool {
+        self.edge_to_edge() && self.radius > 0.0
+    }
+
     pub fn rounded_edge_to_edge(mut self, drawn_window_radius: f32) -> Self {
         if self.edge_to_edge() {
             self.radius = drawn_window_radius.max(0.0);
@@ -609,6 +613,8 @@ mod tests {
         assert_eq!(rounded.framed_radius, 0.0);
         assert_eq!(rounded.split_gap, SPLIT_MIN_GAP);
         assert_eq!(rounded.peek, square.peek);
+        assert!(!square.rounds_window_corner());
+        assert!(rounded.rounds_window_corner());
         assert_eq!(
             PageFrame::concentric(0.0, 26.0)
                 .rounded_edge_to_edge(16.0)
@@ -621,6 +627,7 @@ mod tests {
             let framed = PageFrame::concentric(inset, 16.0);
             assert_eq!(framed.rounded_edge_to_edge(16.0), framed, "frame {inset}");
             assert_eq!(framed.framed_radius, framed.radius);
+            assert!(!framed.rounded_edge_to_edge(16.0).rounds_window_corner());
         }
     }
 

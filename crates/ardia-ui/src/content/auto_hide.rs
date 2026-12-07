@@ -275,9 +275,14 @@ pub fn collapsed_bar(
                 .top_0()
                 .w_full()
                 .h(px(height + if peek { 0.0 } else { trail }))
-                .rounded_t(px(c.layout.frame.radius))
-                .map(|this| c.layout.page_corner_curve(this))
-                .when_some(ink.fill, |this, fill| this.bg(fill))
+                .children(ink.fill.map(|fill| {
+                    crate::content::toolbar::top_rounded_fill(
+                        c.layout.frame.radius,
+                        c.layout.frame.radius,
+                        c.layout.frame.rounds_window_corner(),
+                        fill,
+                    )
+                }))
                 .child(
                     div()
                         .absolute()

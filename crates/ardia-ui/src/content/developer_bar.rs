@@ -358,15 +358,19 @@ pub fn developer_bar(c: &Chrome, tab: &Tab, width: f32) -> AnyElement {
         .top_0()
         .w(px(width))
         .h(px(HEIGHT))
-        .when_some(ink.fill, |this, fill| this.bg(fill))
+        .children(
+            ink.fill
+                .map(|fill| crate::content::toolbar::card_top_fill(c.layout, width, HEIGHT, fill)),
+        )
         .on_mouse_down(MouseButton::Left, |event, window, _| {
             crate::sidebar::header::titlebar_press(event, window)
         })
-        .child(div().absolute().inset_0().bg(gpui::pattern_slash(
-            ink.text.opacity(stripes),
-            1.0,
-            5.0,
-        )))
+        .child(crate::content::toolbar::card_top_fill(
+            c.layout,
+            width,
+            HEIGHT,
+            gpui::pattern_slash(ink.text.opacity(stripes), 1.0, 5.0),
+        ))
         .child(
             div()
                 .absolute()

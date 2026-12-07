@@ -5,6 +5,7 @@ use ardia_state::tabs::Tab;
 use ardia_state::{Action, TabId};
 use gpui::{AnyElement, Image, ObjectFit, div, img, prelude::*};
 
+use crate::content::web_slot::SlotCorners;
 use crate::msg::Msg;
 use crate::primitives::a11y::Accessible;
 use crate::scale::px;
@@ -18,10 +19,11 @@ pub fn is_frozen(tab: &Tab) -> bool {
     matches!(tab.page.kind, PageKind::Frozen { .. })
 }
 
-fn still(picture: Option<Arc<Image>>) -> Option<AnyElement> {
+fn still(picture: Option<Arc<Image>>, corners: SlotCorners) -> Option<AnyElement> {
     picture.map(|image| {
         let id = image.id;
-        img(image)
+        corners
+            .round(img(image))
             .absolute()
             .inset_0()
             .size_full()
@@ -31,7 +33,12 @@ fn still(picture: Option<Arc<Image>>) -> Option<AnyElement> {
     })
 }
 
-pub fn frozen_page(c: &Chrome, tab: &TabId, picture: Option<Arc<Image>>) -> AnyElement {
+pub fn frozen_page(
+    c: &Chrome,
+    tab: &TabId,
+    picture: Option<Arc<Image>>,
+    corners: SlotCorners,
+) -> AnyElement {
     let wash = window_colors(c.look.dark).frozen_wash;
     let tab = tab.clone();
     let selector = format!("frozen-page:{tab}");
@@ -44,8 +51,12 @@ pub fn frozen_page(c: &Chrome, tab: &TabId, picture: Option<Arc<Image>>) -> AnyE
         .size_full()
         .overflow_hidden()
         .on_click(c.emit.click(Msg::Store(Action::ActivateTab { tab })))
-        .children(still(picture))
-        .child(div().absolute().inset_0().bg(wash))
+        .children(still(picture, corners))
+        .child(
+            c.layout
+                .page_corner_curve(corners.round(div().absolute().inset_0()))
+                .bg(wash),
+        )
         .into_any_element()
 }
 
@@ -59,7 +70,7 @@ pub fn bridge_layer(c: &Chrome, page: Rect, picture: Arc<Image>) -> AnyElement {
         .h(px(page.h))
         .overflow_hidden()
         .debug_selector(|| "frozen-bridge".into())
-        .children(still(Some(picture)))
+        .children(still(Some(picture), SlotCorners::new(0.0, 0.0)))
         .child(div().absolute().inset_0().bg(wash))
         .into_any_element()
 }

@@ -317,7 +317,10 @@ pub fn page_bar(c: &Chrome, tab: &Tab, bar: &PageBarMatch, width: f32) -> AnyEle
         .w(px(width))
         .h(px(HEIGHT))
         .overflow_hidden()
-        .when_some(ink.fill, |this, fill| this.bg(fill))
+        .children(
+            ink.fill
+                .map(|fill| crate::content::toolbar::card_top_fill(c.layout, width, HEIGHT, fill)),
+        )
         .on_mouse_down(MouseButton::Left, |event, window, _| {
             crate::sidebar::header::titlebar_press(event, window)
         })

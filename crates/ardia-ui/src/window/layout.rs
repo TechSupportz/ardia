@@ -94,7 +94,7 @@ impl ChromeLayout {
     }
 
     pub fn page_corner_curve<E: gpui::Styled>(&self, element: E) -> E {
-        if self.frame.edge_to_edge() {
+        if self.frame.rounds_window_corner() {
             element.continuous_corners()
         } else {
             element
