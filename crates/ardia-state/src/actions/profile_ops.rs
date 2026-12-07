@@ -33,8 +33,9 @@ impl Tx<'_> {
                 .cycle()
                 .skip(from)
                 .take(cycle.len())
-                .find(|c| !taken(c))
                 .copied()
+                .chain([ProfileColor::Green])
+                .find(|c| !taken(c))
                 .unwrap_or(cycle[from])
         });
         let mut profile = Profile::new(id.clone(), name, color, self.now);
