@@ -285,16 +285,22 @@ fn net_error(domain: &str, code: i64, host: &str, url: &str) -> NetError {
     }
 }
 
-const SWATCHES: [(&str, (f64, f64, f64)); 8] = [
-    ("plum", (192.0, 122.0, 152.0)),
-    ("blue", (70.0, 145.0, 195.0)),
-    ("purple", (120.0, 115.0, 175.0)),
-    ("pink", (211.0, 123.0, 139.0)),
-    ("red", (193.0, 87.0, 92.0)),
-    ("orange", (216.0, 114.0, 73.0)),
-    ("yellow", (227.0, 172.0, 56.0)),
-    ("neutral", (142.0, 142.0, 147.0)),
+const TINTED_PAGES: [ardia_theme::ProfileColor; 8] = [
+    ardia_theme::ProfileColor::Plum,
+    ardia_theme::ProfileColor::Blue,
+    ardia_theme::ProfileColor::Purple,
+    ardia_theme::ProfileColor::Pink,
+    ardia_theme::ProfileColor::Red,
+    ardia_theme::ProfileColor::Orange,
+    ardia_theme::ProfileColor::Yellow,
+    ardia_theme::ProfileColor::Neutral,
 ];
+
+fn page_swatch(key: &str) -> Option<(f64, f64, f64)> {
+    let color = TINTED_PAGES.into_iter().find(|c| c.key() == key)?;
+    let [r, g, b, _] = color.spec().swatch.to_u8();
+    Some((f64::from(r), f64::from(g), f64::from(b)))
+}
 
 pub fn theme_variables(name: Option<&str>) -> String {
     let key = if name == Some("incognito") {
@@ -302,7 +308,7 @@ pub fn theme_variables(name: Option<&str>) -> String {
     } else {
         name.unwrap_or("")
     };
-    let Some(&(_, mut c)) = SWATCHES.iter().find(|(n, _)| *n == key) else {
+    let Some(mut c) = page_swatch(key) else {
         return String::new();
     };
     if key == "neutral" {

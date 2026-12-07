@@ -1532,7 +1532,7 @@ pub fn tabs_toggle_icon(state: &ardia_state::BrowserState, window: &str) -> Icon
 }
 
 pub fn field_load_color(c: &Chrome) -> Hsla {
-    if c.look.theme.custom.is_some()
+    if c.look.theme.shows_saved_theme()
         && let Some(color) = c.look.theme.power_up_color
     {
         return hsla(color);
@@ -1543,7 +1543,7 @@ pub fn field_load_color(c: &Chrome) -> Hsla {
     let preset = c
         .state
         .profile(c.window.profile_id.as_str())
-        .map_or(ardia_theme::ProfileColor::Plum, |profile| {
+        .map_or(ardia_theme::ProfileColor::Green, |profile| {
             profile.color.preset()
         });
     hsla(preset.spec().swatch)

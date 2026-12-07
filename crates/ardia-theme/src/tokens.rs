@@ -460,20 +460,20 @@ pub enum ProfileColor {
 
 impl ProfileColor {
     pub const ALL: [ProfileColor; 9] = [
-        ProfileColor::Plum,
+        ProfileColor::Green,
         ProfileColor::Blue,
         ProfileColor::Purple,
+        ProfileColor::Plum,
         ProfileColor::Pink,
         ProfileColor::Red,
         ProfileColor::Orange,
         ProfileColor::Yellow,
-        ProfileColor::Green,
         ProfileColor::Neutral,
     ];
 
     pub const NEW_PROFILE_CYCLE: [ProfileColor; 7] = [
         ProfileColor::Blue,
-        ProfileColor::Green,
+        ProfileColor::Plum,
         ProfileColor::Orange,
         ProfileColor::Purple,
         ProfileColor::Red,
@@ -705,7 +705,7 @@ const fn spec(
 const PLUM: ProfileColorSpec = ProfileColorSpec {
     color: ProfileColor::Plum,
     name: "Plum",
-    swatch: hex(0xC07A98),
+    swatch: hex(0xD175BD),
     palette: Some(AreaLightPalette::Pink),
     power_up: Some(hex(0xB5556B)),
     tint: Some(hex(0xB25B6B)),
@@ -714,43 +714,43 @@ const PLUM: ProfileColorSpec = ProfileColorSpec {
 const BLUE: ProfileColorSpec = spec(
     ProfileColor::Blue,
     "Blue",
-    0x4691C3,
+    0x62A2FF,
     Some(AreaLightPalette::Blue),
 );
 const PURPLE: ProfileColorSpec = spec(
     ProfileColor::Purple,
     "Purple",
-    0x7873AF,
+    0xAC8AFF,
     Some(AreaLightPalette::Purple),
 );
 const PINK: ProfileColorSpec = spec(
     ProfileColor::Pink,
     "Pink",
-    0xD37B8B,
+    0xFF70A6,
     Some(AreaLightPalette::Pink),
 );
 const RED: ProfileColorSpec = spec(
     ProfileColor::Red,
     "Red",
-    0xC1575C,
+    0xFF6E6E,
     Some(AreaLightPalette::Red),
 );
 const ORANGE: ProfileColorSpec = spec(
     ProfileColor::Orange,
     "Orange",
-    0xD87249,
+    0xFF8433,
     Some(AreaLightPalette::Orange),
 );
 const YELLOW: ProfileColorSpec = spec(
     ProfileColor::Yellow,
     "Yellow",
-    0xE3AC38,
+    0xF2B83B,
     Some(AreaLightPalette::Yellow),
 );
 const GREEN: ProfileColorSpec = spec(
     ProfileColor::Green,
     "Green",
-    0x3EB489,
+    0x4EC28E,
     Some(AreaLightPalette::Green),
 );
 const NEUTRAL: ProfileColorSpec = spec(ProfileColor::Neutral, "Neutral", 0x8E8E93, None);
@@ -802,8 +802,6 @@ pub const CARET_LIGHT: RgbaColor = hex(0x787D86);
 pub const QUIET_GLYPH_LIGHT: RgbaColor = hexa(0x0000007A);
 pub const POPOVER_MENU_MATERIAL_LIGHT: RgbaColor = rgba(246, 246, 246, 0.72);
 pub const POPOVER_MENU_MATERIAL_DARK: RgbaColor = rgba(40, 40, 42, 0.72);
-pub const ARC_SELECTED_FILL_DARK: RgbaColor = white(0.24);
-pub const ARC_SELECTED_FILL_LIGHT: RgbaColor = white(0.8);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CloseOnArt {
@@ -1139,7 +1137,7 @@ mod tests {
         );
         assert_eq!(
             ProfileColor::Blue.spec().power_up_color().to_hex(),
-            "#4691C3"
+            "#62A2FF"
         );
     }
 

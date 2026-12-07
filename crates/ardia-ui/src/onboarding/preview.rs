@@ -201,7 +201,7 @@ impl OnboardingWindowView {
         let profile = self.state.profile(self.profile().as_str()).cloned();
         let accent = profile
             .as_ref()
-            .map_or(ardia_theme::ProfileColor::Plum.spec().swatch, |p| {
+            .map_or(ardia_theme::ProfileColor::Green.spec().swatch, |p| {
                 ardia_theme::profile_accent(p.look())
             });
         let inputs = super::mock::MockInputs {
@@ -598,8 +598,11 @@ impl OnboardingWindowView {
         let profile = self.state.profile(self.profile().as_str()).cloned();
         let accent = profile
             .as_ref()
-            .map_or(ardia_theme::ProfileColor::Plum.spec().swatch, |p| {
-                ardia_theme::profile_accent(p.look())
+            .map_or(ardia_theme::ProfileColor::Green.spec().swatch, |p| {
+                p.theme.as_deref().map_or_else(
+                    || ardia_theme::profile_accent(p.look()),
+                    |theme| theme.resolved(dark).accent(),
+                )
             });
         let look = super::mock::MockLook::new(dark, accent);
         let started = *self.style_started.get_or_insert_with(Instant::now);

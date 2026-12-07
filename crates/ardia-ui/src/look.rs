@@ -436,7 +436,7 @@ impl Look {
         let key = LookKey::of(state, window, appearance);
         let theme = state.theme(window, key.system_dark, key.increase_contrast);
         if counted
-            && theme.custom.is_some()
+            && theme.shows_saved_theme()
             && theme.roles.go_button
                 != ardia_theme::theme_file::base_roles(theme.roles.dark).go_button
         {
@@ -648,9 +648,10 @@ mod tests {
             window.as_str(),
             WindowAppearance::Dark,
         );
-        assert!(
-            std::ptr::eq(plain.ink(), &plain),
-            "a preset colour has nothing to flip"
+        assert_eq!(
+            plain.ink().dark,
+            plain.dark,
+            "a preset colour keeps its appearance in the sidebar"
         );
         host.dispatch(Action::UpdateSettings {
             patch: SettingsPatch::new()
@@ -686,7 +687,6 @@ mod tests {
             ink.p.text,
             ink.p.text_tab,
             ink.p.text_secondary,
-            ink.p.text_selected,
             ink.p.icon,
             ink.p.mark,
             ink.p.divider,
@@ -707,8 +707,8 @@ mod tests {
             "an active chip goes back to the window palette"
         );
         assert!(
-            look.p.tab_selected_text.l > 0.9 && look.p.text_selected.l < 0.1,
-            "an active strip chip reads card-surface ink while a selected sidebar row keeps tinted ink"
+            look.p.tab_selected_text.l > 0.9 && ink.p.text_selected.l > 0.9,
+            "an active strip chip reads card-surface ink and a selected sidebar row reads white on its dark pill"
         );
     }
 

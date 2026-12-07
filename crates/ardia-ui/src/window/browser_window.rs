@@ -758,7 +758,18 @@ impl BrowserWindowView {
             self.look.ink()
         };
         let mut style = input_style(look, FieldSurface::Field, look.points(13.));
-        style.text = look.p.text;
+        let on_selected_row = !on_window_surface
+            && matches!(target, RenameTarget::Tab(tab)
+                if self.state.active_tab(self.window_id.as_str()).is_some_and(|active| &active.id == tab))
+            && !self.state.minimalism_in(self.window_id.as_str());
+        style.text = if on_selected_row {
+            look.p.text_selected
+        } else {
+            look.p.text
+        };
+        if on_selected_row {
+            style.caret = look.p.text_selected;
+        }
         style
     }
 

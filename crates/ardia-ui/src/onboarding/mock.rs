@@ -10,8 +10,8 @@ use ardia_state::settings::Settings;
 use ardia_theme::layout::{CARD_INSET, DEFAULT_WINDOW_CORNER_RADIUS};
 use ardia_theme::tokens::{radius, site_toolbar_roles, space};
 use ardia_theme::{
-    BackdropTint, ColorRoles, NEUTRAL_FILL, ProfileColor, ProfileTheme, RgbaColor, Theme,
-    ThemeFamily, nearest_preset, profile_theme::tint_for_hue,
+    BackdropTint, ColorRoles, LookSource, NEUTRAL_FILL, ProfileColor, ProfileTheme, RgbaColor,
+    Theme, ThemeFamily, nearest_preset, profile_theme::tint_for_hue,
 };
 use gpui::{
     AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div,
@@ -368,17 +368,34 @@ fn opaque_card(card: RgbaColor, tint: [RgbaColor; 2]) -> RgbaColor {
     )
 }
 
+pub fn shown_accent(inputs: &MockInputs, dark: bool) -> RgbaColor {
+    inputs
+        .custom
+        .as_deref()
+        .map_or(inputs.accent, |theme| theme.resolved(dark).accent())
+}
+
 impl MockLook {
     pub fn new(dark: bool, accent: RgbaColor) -> MockLook {
-        let exact = ProfileColor::ALL
-            .into_iter()
-            .find(|color| color.spec().swatch.to_hex_rgb() == accent.to_hex_rgb());
-        let preset = exact.unwrap_or_else(|| nearest_preset(accent));
-        let theme = Theme::preset(ThemeFamily::Preset(preset), dark);
-        let tint = if exact.is_some() {
-            theme.backdrop.tint.opaque(dark, NEUTRAL_FILL)
-        } else {
-            BackdropTint::new(tint_for_hue(accent, false), false).opaque(dark, NEUTRAL_FILL)
+        let shown = accent.to_hex_rgb();
+        let exact = ProfileColor::ALL.into_iter().find(|color| {
+            color.spec().swatch.to_hex_rgb() == shown
+                || ardia_theme::preset_look(*color)
+                    .resolved(dark)
+                    .accent()
+                    .to_hex_rgb()
+                    == shown
+        });
+        let (theme, tint) = match exact {
+            Some(preset) => {
+                let theme = Theme::for_profile(preset, None, dark, LookSource::Own, true);
+                let tint = theme.window_tint;
+                (theme, tint)
+            }
+            None => (
+                Theme::preset(ThemeFamily::Preset(nearest_preset(accent)), dark),
+                BackdropTint::new(tint_for_hue(accent, false), false).opaque(dark, NEUTRAL_FILL),
+            ),
         };
         let t = theme.roles;
         let card = opaque_card(t.card, tint);
@@ -1022,11 +1039,12 @@ impl MockWindow {
     ) -> (AnyElement, bool) {
         let shape = Shape::of(inputs.settings);
         let dark = shape.dark_mode.unwrap_or(inputs.system_dark);
-        self.aim(&shape, dark, inputs.accent, focus, now);
+        let accent = shown_accent(inputs, dark);
+        self.aim(&shape, dark, accent, focus, now);
         let inner_w = (width - INSET_X * 2.0).max(1.0);
         let inner_h = (height - INSET_TOP - INSET_BOTTOM).max(1.0);
         let g = Geo::of(inner_w, inner_h);
-        let look = self.look(dark, inputs.accent);
+        let look = self.look(dark, accent);
         let motion = Values {
             lay: self.lay.value(now),
             addr: self.addr.value(now),
@@ -1053,9 +1071,8 @@ impl MockWindow {
             let t = ease_out_cubic(
                 (now.duration_since(at).as_secs_f32() / FADE.as_secs_f32()).min(1.0),
             );
-            let accent = inputs.accent;
             window = window
-                .child(base(self, previous, accent))
+                .child(base(self, previous, shown_accent(inputs, previous)))
                 .child(fill().opacity(t).child(base(self, dark, accent)));
         } else if let Some((previous, at)) = self.accent_fade {
             let t = ease_out_cubic(
@@ -1063,16 +1080,16 @@ impl MockWindow {
             );
             window = window
                 .child(base(self, dark, previous))
-                .child(fill().opacity(t).child(base(self, dark, inputs.accent)));
+                .child(fill().opacity(t).child(base(self, dark, accent)));
         } else {
-            window = window.child(base(self, dark, inputs.accent));
+            window = window.child(base(self, dark, accent));
         }
         let opts = SceneOpts {
             top: shape.top,
             address_in_sidebar: shape.address_in_sidebar,
             site_color: shape.site_color,
             frame: shape.frame,
-            accent: inputs.accent,
+            accent,
             system_dark: inputs.system_dark,
         };
         for layer in &self.layers {
@@ -4132,5 +4149,48 @@ mod tests {
         assert_eq!(look.card.a, 1.0);
         let dark = MockLook::new(true, plum);
         assert_eq!(dark.page, RgbaColor::hex(0x161718));
+    }
+
+    #[test]
+    fn a_dark_only_edit_shows_in_the_dark_preview_and_not_the_light_one() {
+        let green = ProfileColor::Green.spec().swatch;
+        let mut theme = ardia_theme::preset_starting_theme(green);
+        let red = ardia_theme::ThemeColor::from_rgba(RgbaColor::hex(0xCC2020));
+        if let Some(dark) = theme.dark.as_mut() {
+            dark.stops[0].color = red;
+        }
+        let settings = Settings::default();
+        let inputs = MockInputs {
+            settings: &settings,
+            accent: green,
+            custom: Some(Arc::new(theme)),
+            system_dark: true,
+        };
+        assert_eq!(
+            shown_accent(&inputs, false).to_hex_rgb(),
+            green.to_hex_rgb()
+        );
+        assert_eq!(
+            shown_accent(&inputs, true).to_hex_rgb(),
+            red.to_rgba().to_hex_rgb()
+        );
+        assert_ne!(
+            MockLook::new(true, shown_accent(&inputs, true)).tint,
+            MockLook::new(true, green).tint
+        );
+    }
+
+    #[test]
+    fn the_previews_sidebar_draws_the_real_windows_tint_for_each_preset() {
+        for dark in [true, false] {
+            for color in ProfileColor::ALL {
+                let window = Theme::for_profile(color, None, dark, LookSource::Own, true);
+                assert_eq!(
+                    MockLook::new(dark, color.spec().swatch).tint,
+                    window.window_tint,
+                    "{color:?} dark={dark}"
+                );
+            }
+        }
     }
 }

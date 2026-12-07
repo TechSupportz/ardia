@@ -1155,7 +1155,7 @@ pub fn nearest_preset(c: RgbaColor) -> ProfileColor {
     if hsl.s < 0.12 {
         return ProfileColor::Neutral;
     }
-    let mut best = ProfileColor::Plum;
+    let mut best = ProfileColor::Green;
     let mut distance = f32::INFINITY;
     for color in ProfileColor::ALL {
         if color == ProfileColor::Neutral {
@@ -1244,36 +1244,32 @@ impl Theme {
             vec![palette.first().copied().unwrap_or(accent)]
         };
         let mut roles = preset.roles;
-        look_go_button(&mut roles, &look_inks(accent, &power_up_palette));
-        let tab_selected = if base.dark {
-            tokens::ARC_SELECTED_FILL_DARK
+        let saved = !Arc::ptr_eq(custom, crate::preset_look::preset_look(color));
+        if saved {
+            look_go_button(&mut roles, &look_inks(accent, &power_up_palette));
+        }
+        let selection_fallback = if base.dark {
+            RgbaColor::WHITE
         } else {
-            visible_selection(
-                tokens::ARC_SELECTED_FILL_LIGHT,
-                RgbaColor::BLACK,
-                &window_tint,
-            )
+            RgbaColor::BLACK
+        };
+        let tab_selected = visible_selection(base.tab_selected, selection_fallback, &window_tint);
+        let readable_over = |fill: RgbaColor, floor| {
+            let rows = window_tint.map(|tint| backdrop_over(fill, tint));
+            ink_at_contrast(&rows, base.dark, floor)
         };
         let ink_over = |fill: RgbaColor, floor| {
             if adaptive_ink {
-                let rows = window_tint.map(|tint| backdrop_over(fill, tint));
-                ink_at_contrast(&rows, base.dark, floor)
+                readable_over(fill, floor)
             } else {
                 base.tab_selected_text
             }
         };
         roles.tab_selected = tab_selected;
-        roles.pinned_selected_fill = visible_selection(
-            base.pinned_selected_fill,
-            if base.dark {
-                RgbaColor::WHITE
-            } else {
-                RgbaColor::BLACK
-            },
-            &window_tint,
-        );
+        roles.pinned_selected_fill =
+            visible_selection(base.pinned_selected_fill, selection_fallback, &window_tint);
         roles.tab_selected_text = ink_over(base.card, MIN_INK_CONTRAST);
-        let row_selected_text = ink_over(tab_selected, SIDEBAR_TEXT_CONTRAST);
+        let row_selected_text = readable_over(tab_selected, SIDEBAR_TEXT_CONTRAST);
         let appearance = if dark != shown.requested_dark {
             if dark {
                 ThemeMode::Dark
@@ -1316,10 +1312,19 @@ impl Theme {
         source: LookSource,
         adapt_text_to_color: bool,
     ) -> Self {
-        match theme {
-            Some(theme) => Theme::custom(theme, color, app_dark, source, adapt_text_to_color),
-            None => Theme::preset(ThemeFamily::Preset(color), app_dark),
+        let start = crate::preset_look::preset_look(color);
+        if color == ProfileColor::Neutral
+            && theme.is_none_or(|theme| crate::preset_look::is_untouched(theme, start))
+        {
+            return Theme::preset(ThemeFamily::Preset(color), app_dark);
         }
+        Theme::custom(
+            theme.unwrap_or(start),
+            color,
+            app_dark,
+            source,
+            adapt_text_to_color,
+        )
     }
 
     pub fn scoped(
@@ -1334,6 +1339,15 @@ impl Theme {
             Theme::incognito()
         } else {
             Theme::for_profile(color, theme, app_dark, source, adapt_text_to_color)
+        }
+    }
+
+    pub fn shows_saved_theme(&self) -> bool {
+        match (&self.custom, self.family.preset()) {
+            (Some(custom), Some(color)) => {
+                !Arc::ptr_eq(custom, crate::preset_look::preset_look(color))
+            }
+            (custom, _) => custom.is_some(),
         }
     }
 
@@ -1362,7 +1376,7 @@ impl Theme {
             return self.clone();
         }
         let mut roles = crate::theme_file::base_roles(!self.roles.dark);
-        if self.custom.is_some()
+        if self.shows_saved_theme()
             && let Some(accent) = self.power_up_color
         {
             look_go_button(&mut roles, &look_inks(accent, &self.power_up_palette));
@@ -1994,7 +2008,11 @@ mod tests {
                     assert_eq!(sidebar.roles.text_primary, RgbaColor::BLACK);
                     assert_eq!(sidebar.roles.mark, RgbaColor::BLACK);
                     assert_eq!(sidebar.pinned_divider.to_u8()[..3], [0, 0, 0]);
-                    assert_eq!(sidebar.row_selected_text, RgbaColor::BLACK);
+                    let row = backdrop_over(sidebar.roles.tab_selected, tint);
+                    assert!(
+                        shown_contrast(sidebar.row_selected_text, row) >= MIN_INK_CONTRAST,
+                        "{rgb:x} {mode:?}: selected title on its pill"
+                    );
                     for label in [sidebar.roles.text_tab, sidebar.roles.text_secondary] {
                         assert!(shown_contrast(label, tint) >= 4.5, "{rgb:x} {mode:?}");
                     }
@@ -2129,7 +2147,7 @@ mod tests {
                 color: ProfileColor::Red,
                 theme: None
             }),
-            RgbaColor::hex(0xC1575C)
+            RgbaColor::hex(0xFF6E6E)
         );
     }
 

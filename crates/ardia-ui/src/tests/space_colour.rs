@@ -24,7 +24,7 @@ fn top(browser: &Browser, cx: &mut TestAppContext) -> gpui::Rgba {
 fn three_profiles(cx: &mut TestAppContext) -> (Browser, Vec<ProfileId>) {
     let browser = Browser::open(cx);
     for (name, color) in [
-        ("Work", ardia_theme::ProfileColor::Green),
+        ("Work", ardia_theme::ProfileColor::Plum),
         ("School", ardia_theme::ProfileColor::Orange),
     ] {
         browser.act(

@@ -17,7 +17,7 @@ impl ColorChoice {
     pub fn preset(&self) -> ProfileColor {
         match self {
             ColorChoice::Preset(color) => *color,
-            ColorChoice::Other(_) => ProfileColor::Plum,
+            ColorChoice::Other(_) => ProfileColor::Green,
         }
     }
 
@@ -31,7 +31,7 @@ impl ColorChoice {
 
 impl Default for ColorChoice {
     fn default() -> Self {
-        ColorChoice::Preset(ProfileColor::Plum)
+        ColorChoice::Preset(ProfileColor::Green)
     }
 }
 
@@ -248,7 +248,7 @@ impl Profile {
         Profile::new(
             ProfileId::new(DEFAULT_PROFILE_ID),
             "Personal",
-            ProfileColor::Plum,
+            ProfileColor::Green,
             0,
         )
     }
@@ -351,11 +351,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_colors_survive_and_render_as_plum() {
+    fn unknown_colors_survive_and_render_as_green() {
         let profile: Profile =
             serde_json::from_value(json!({"id": "p", "name": "x", "color": "teal"})).unwrap();
         assert_eq!(profile.color, ColorChoice::Other("teal".into()));
-        assert_eq!(profile.color.preset(), ProfileColor::Plum);
+        assert_eq!(profile.color.preset(), ProfileColor::Green);
         assert_eq!(
             serde_json::to_value(&profile).unwrap()["color"],
             json!("teal")
@@ -366,7 +366,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (bad.name.as_str(), bad.color.preset(), bad.theme.is_none()),
-            ("", ProfileColor::Plum, true)
+            ("", ProfileColor::Green, true)
         );
     }
 

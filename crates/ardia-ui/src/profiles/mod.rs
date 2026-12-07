@@ -276,7 +276,7 @@ mod tests {
         Arc::make_mut(&mut state.profiles).insert(a.clone(), Arc::new(pa));
         Arc::make_mut(&mut state.profiles).insert(b.clone(), Arc::new(pb));
         state.profile_order = Arc::new(vec![a.clone(), b.clone()]);
-        assert_eq!(unused_profile_color(&state), ProfileColor::Orange);
+        assert_eq!(unused_profile_color(&state), ProfileColor::Plum);
         let groups = data_groups(&state);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].profile_ids, vec![a.clone(), b.clone()]);

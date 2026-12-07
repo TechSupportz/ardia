@@ -1059,7 +1059,7 @@ impl BrowserState {
         let (color, custom) = self
             .profiles
             .get(profile)
-            .map_or((ardia_theme::ProfileColor::Plum, None), |p| {
+            .map_or((ardia_theme::ProfileColor::Green, None), |p| {
                 (p.color.preset(), p.theme.clone())
             });
         let theme = Theme::scoped(

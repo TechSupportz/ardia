@@ -481,13 +481,18 @@ impl OnboardingWindowView {
 
     pub(crate) fn theme_editor_card(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let profile = self.state.profile(self.profile().as_str())?.clone();
-        let original =
-            crate::theme_editor::preset_starting_theme(profile.color.preset().spec().swatch);
-        let editing = profile
-            .theme
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| original.clone());
+        let source = if self.state.settings.spaces_follow_appearance {
+            ardia_theme::LookSource::App
+        } else {
+            ardia_theme::LookSource::Own
+        };
+        let draft = ardia_theme::PresetDraft::new(
+            profile.theme.as_deref(),
+            crate::theme_editor::preset_starting_theme(profile.color.preset().spec().swatch),
+            self.look.app_dark(&self.state),
+            source,
+        );
+        let editing = draft.editing();
         let started = *self
             .editor_shown
             .get_or_insert_with(crate::sidebar::motion_clock::now);
@@ -495,10 +500,10 @@ impl OnboardingWindowView {
             (crate::sidebar::motion_clock::since(started).as_secs_f32() / 0.15).min(1.0),
         );
         let weak = cx.weak_entity();
-        let start = original.clone();
+        let change_draft = draft.clone();
         let expected = std::cell::RefCell::new(profile.theme.as_deref().cloned());
         let on_change: crate::theme_editor::Change = Rc::new(move |next, _settle, _window, cx| {
-            let kept = (!crate::theme_editor::is_untouched(&next, &start)).then_some(next);
+            let kept = change_draft.kept(next);
             let _ = weak.update(cx, |this, cx| {
                 let current_stored = this
                     .host
@@ -536,6 +541,7 @@ impl OnboardingWindowView {
         let weak = cx.weak_entity();
         let host = self.host.clone();
         let current = editing.clone();
+        let texture_draft = draft.clone();
         let on_texture_menu: crate::theme_editor::Action = Rc::new(move |window, cx| {
             let Some(reply) = host.show_menu(crate::theme_editor::texture_menu_items(
                 current.look.texture,
@@ -544,13 +550,18 @@ impl OnboardingWindowView {
             };
             let weak = weak.clone();
             let current = current.clone();
+            let texture_draft = texture_draft.clone();
             window
                 .spawn(cx, async move |cx| {
                     if let Ok(Some(id)) = reply.await
                         && let Some(texture) = ardia_theme::ThemeTexture::from_key(&id)
                     {
                         let next = crate::theme_editor::with_texture(&current, texture);
-                        let _ = weak.update(cx, |this, cx| this.preview_theme(Some(next), cx));
+                        let kept = texture_draft.kept(next);
+                        if kept.is_none() && texture_draft.look == texture_draft.original {
+                            return;
+                        }
+                        let _ = weak.update(cx, |this, cx| this.preview_theme(kept, cx));
                     }
                 })
                 .detach();
@@ -563,7 +574,7 @@ impl OnboardingWindowView {
             id: "onboarding-theme".into(),
             subject: SharedString::from(self.profile().as_str().to_owned()),
             theme: editing,
-            start: Some(original),
+            start: Some(draft.start()),
             selected: self.theme_stop,
             stacked: true,
             p: self.look.p,

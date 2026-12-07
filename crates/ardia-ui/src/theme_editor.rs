@@ -5,10 +5,10 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use ardia_theme::profile_theme::{
-    MAX_THEME_STOPS, PAD_LIGHTNESS, ThemeColor, ThemeMode, ThemeStop, pad_color, pad_position,
-    stop_lightness,
+    MAX_THEME_STOPS, PAD_LIGHTNESS, ThemeColor, pad_color, stop_lightness,
 };
-use ardia_theme::{ProfileTheme, RgbaColor, ThemeLook, ThemeTexture};
+use ardia_theme::{ProfileTheme, ThemeLook, ThemeTexture};
+pub use ardia_theme::{is_untouched, preset_starting_theme, same_look};
 use gpui::{
     AnyElement, App, Bounds, DragMoveEvent, FontWeight, Image, ImageFormat, IntoElement,
     MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, SharedString, Styled, Window,
@@ -33,9 +33,6 @@ pub const DIAL_SNAP: f64 = 4.0;
 pub const DIAL_HUB: f32 = 5.0;
 pub const KNOB_OUTLINE: u32 = 0x0000_0040;
 pub const THUMB_BORDER: u32 = 0x0000_0033;
-const SAME_VALUE: f64 = 1e-9;
-const SAME_COLOUR: f64 = 0.002;
-const SAME_ANGLE: f64 = 0.5;
 
 pub type Change = Rc<dyn Fn(ProfileTheme, bool, &mut Window, &mut App)>;
 pub type Pick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -48,48 +45,6 @@ pub fn texture_name(texture: ThemeTexture) -> &'static str {
         ThemeTexture::Denim => "Denim",
         ThemeTexture::Tweed => "Tweed",
     }
-}
-
-fn near(a: f64, b: f64, within: f64) -> bool {
-    (a - b).abs() <= within
-}
-
-pub fn preset_starting_theme(swatch: RgbaColor) -> ProfileTheme {
-    let color = ThemeColor::from_rgba(swatch);
-    let (x, y) = pad_position(color);
-    ProfileTheme {
-        look: ThemeLook {
-            stops: vec![ThemeStop { color, x, y }],
-            intensity: 0.6,
-            grain: 0.0,
-            texture: ThemeTexture::Grain,
-            translucency: 1.0,
-            angle: None,
-        },
-        mode: ThemeMode::Auto,
-        dark: None,
-    }
-}
-
-pub fn same_look(a: &ThemeLook, b: &ThemeLook) -> bool {
-    a.texture == b.texture
-        && a.stops.len() == b.stops.len()
-        && near(a.intensity, b.intensity, SAME_VALUE)
-        && near(a.grain, b.grain, SAME_VALUE)
-        && near(a.translucency, b.translucency, SAME_VALUE)
-        && near(a.angle(), b.angle(), SAME_ANGLE)
-        && a.stops.iter().zip(&b.stops).all(|(s, o)| {
-            near(s.x, o.x, SAME_VALUE)
-                && near(s.y, o.y, SAME_VALUE)
-                && near(s.color.r, o.color.r, SAME_COLOUR)
-                && near(s.color.g, o.color.g, SAME_COLOUR)
-                && near(s.color.b, o.color.b, SAME_COLOUR)
-                && near(s.color.a, o.color.a, SAME_COLOUR)
-        })
-}
-
-pub fn is_untouched(theme: &ProfileTheme, start: &ProfileTheme) -> bool {
-    theme.dark.is_none() && theme.mode == start.mode && same_look(&theme.look, &start.look)
 }
 
 pub fn should_write_theme(

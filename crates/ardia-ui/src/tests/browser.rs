@@ -726,7 +726,7 @@ fn tab_layouts_swap_and_top_strip_hides_cleanly(cx: &mut TestAppContext) {
 #[cfg(target_os = "macos")]
 fn switching_profiles_repaints_the_backdrop_and_the_tabs(cx: &mut TestAppContext) {
     let b = H::open(cx);
-    b.create_profile(cx, "Work", ProfileColor::Green);
+    b.create_profile(cx, "Work", ProfileColor::Plum);
     let top = |cx: &mut TestAppContext| b.view(cx, |v| v.backdrop().target().expect("bg").top);
     let before = top(cx);
     b.keys(cx, "ctrl-2");

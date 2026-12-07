@@ -106,11 +106,15 @@ fn settings_hex_field_shows_the_selected_stop_and_applies_typed_hex(cx: &mut Tes
         .preset()
         .spec()
         .swatch;
-    let preset = ProfileTheme::starting(swatch).look.stops[0]
+    let mut visual = open_settings_editor(&browser, cx);
+    let dark = browser.view(cx, |view| view.look().theme.dark());
+    let preset = ardia_theme::preset_starting_theme(swatch)
+        .resolved(dark)
+        .look
+        .stops[0]
         .color
         .to_rgba()
         .to_hex_rgb();
-    let mut visual = open_settings_editor(&browser, cx);
 
     focus(&mut visual, SETTINGS_HEX);
     assert_eq!(

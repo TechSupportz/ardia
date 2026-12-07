@@ -1461,10 +1461,7 @@ fn profile_colour(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
     let preset = target.preset;
     let detail = target.detail();
     let chosen = Some(preset);
-    let edited = target
-        .stored
-        .as_deref()
-        .map(|theme| crate::primitives::theme_bridge::hsla(theme.accent()));
+    let edited = target.swatch_accent();
     let swatch_row = div()
         .id(SharedString::from(format!("setting:{}", row.id)))
         .debug_selector(move || format!("setting:{}", row.id))

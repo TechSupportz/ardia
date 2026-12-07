@@ -854,7 +854,13 @@ fn dragging_the_settings_noise_slider_keeps_full_grain_on_the_inactive_browser_s
 
     let s = bounds(&mut v, "settings-theme-noise");
     let (a, b) = (
-        point(s.left() + px(8.), s.center().y),
+        point(
+            s.left()
+                + px(crate::theme_editor::THUMB) / 2.
+                + (s.size.width - px(crate::theme_editor::THUMB))
+                    * ardia_theme::PRESET_LOOK.grain as f32,
+            s.center().y,
+        ),
         point(s.right() - px(2.), s.center().y),
     );
     v.simulate_mouse_down(a, MouseButton::Left, Modifiers::none());
@@ -872,7 +878,18 @@ fn dragging_the_settings_noise_slider_keeps_full_grain_on_the_inactive_browser_s
             second.read_with(cx, |v, _| grain(v)).expect("open"),
         )
     };
-    assert!(theme_of(&browser.host, &profile).map_or(0.0, |t| t.look.grain) > 0.9);
+    let dark = browser.view(cx, |view| view.look().theme.dark());
+    let stored = theme_of(&browser.host, &profile).expect("the drag saved an edit");
+    let untouched = ardia_theme::preset_starting_theme(ProfileColor::Green.spec().swatch);
+    assert!(
+        stored.resolved(dark).look.grain > 0.9,
+        "the half being edited takes the grain"
+    );
+    assert_eq!(
+        stored.resolved(!dark),
+        untouched.resolved(!dark),
+        "the other half stays as the preset made it"
+    );
     let full = intensities(cx);
     assert!(full.0 > 0.7 && full.1 > 0.7, "{full:?}");
 
@@ -1054,7 +1071,7 @@ fn floating_sidebar_holds_active_vibrancy_during_theme_key_look_hold(cx: &mut Te
 }
 
 #[gpui::test]
-fn noise_slider_at_zero_preserves_untouched_clears_unsaved_and_keeps_synced_themes(
+fn noise_slider_at_the_preset_start_preserves_untouched_clears_unsaved_and_keeps_synced_themes(
     cx: &mut TestAppContext,
 ) {
     let synced = plum_theme(0.65, ThemeTexture::Tweed);
@@ -1078,17 +1095,23 @@ fn noise_slider_at_zero_preserves_untouched_clears_unsaved_and_keeps_synced_them
             let s = personalize_bounds(&mut v, &browser, "noise");
             (None, v, s)
         };
-        let zero = point(slider.left() + px(1.), slider.center().y);
+        let thumb = px(crate::theme_editor::THUMB);
+        let start = point(
+            slider.left()
+                + thumb / 2.
+                + (slider.size.width - thumb) * ardia_theme::PRESET_LOOK.grain as f32,
+            slider.center().y,
+        );
         let high = point(slider.right() - px(2.), slider.center().y);
 
-        click_at(&mut v, zero);
+        click_at(&mut v, start);
         assert!(untouched());
 
         v.update(|w, cx| {
             w.dispatch_event(mouse_event(0, high), cx);
             assert!(theme_of(&browser.host, &profile).is_some());
-            w.dispatch_event(mouse_event(1, zero), cx);
-            w.dispatch_event(mouse_event(2, zero), cx);
+            w.dispatch_event(mouse_event(1, start), cx);
+            w.dispatch_event(mouse_event(2, start), cx);
         });
         v.run_until_parked();
         assert!(theme_of(&browser.host, &profile).is_none());

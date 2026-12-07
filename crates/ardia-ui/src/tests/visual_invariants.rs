@@ -408,6 +408,7 @@ fn effective_background_at(
 fn settle_browser(browser: &Browser, cx: &mut TestAppContext) {
     for _ in 0..12 {
         cx.executor().advance_clock(FRAME);
+        crate::sidebar::motion_clock::advance(FRAME);
         cx.run_until_parked();
         browser.redraw(cx);
     }
@@ -921,6 +922,7 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
 
 #[gpui::test]
 fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppContext) {
+    crate::sidebar::motion_clock::step_by_hand();
     let mut violations = Vec::new();
 
     for app_dark in [false, true] {
@@ -928,8 +930,8 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
         let presets = ProfileColor::ALL.into_iter().map(|preset| {
             (
                 format!("preset-{preset:?}"),
-                Theme::preset(ardia_theme::ThemeFamily::Preset(preset), app_dark),
-                false,
+                Theme::for_profile(preset, None, app_dark, LookSource::Own, true),
+                preset != ProfileColor::Neutral,
             )
         });
         let customs = SATURATED_THEMES.iter().map(|(name, hex, mode)| {
@@ -1154,6 +1156,7 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
         cx.run_until_parked();
     }
 
+    crate::sidebar::motion_clock::run_freely();
     assert!(
         violations.is_empty(),
         "WCAG contrast violations:\n{}",

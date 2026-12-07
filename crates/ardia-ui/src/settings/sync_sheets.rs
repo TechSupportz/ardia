@@ -1345,7 +1345,7 @@ pub fn remote_profile_row(view: &SettingsWindowView, profile: &RemoteProfile) ->
     let mut shown = Profile::new(
         ProfileId::new(profile.sync_id.as_str()),
         &profile.name,
-        ProfileColor::from_key(&profile.color).unwrap_or(ProfileColor::Plum),
+        ProfileColor::from_key(&profile.color).unwrap_or(ProfileColor::Green),
         Default::default(),
     );
     shown.icon = profile.icon.clone();

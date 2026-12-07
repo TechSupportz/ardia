@@ -106,10 +106,37 @@ fn the_hover_sidebar_paints_a_custom_theme_in_the_same_colour_space_as_the_windo
     );
 }
 
+fn neutral_every_profile(host: &MockUiHost) {
+    let profiles: Vec<ProfileId> = host.store().snapshot().profile_order.to_vec();
+    for profile in profiles {
+        host.dispatch(Action::UpdateProfile {
+            profile,
+            patch: ProfilePatch {
+                color: Some(ardia_theme::ProfileColor::Neutral),
+                ..Default::default()
+            },
+        });
+    }
+}
+
 #[gpui::test]
-fn the_hover_sidebar_keeps_display_p3_for_a_preset_colour(cx: &mut TestAppContext) {
+fn the_hover_sidebar_keeps_display_p3_for_the_neutral_preset(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, neutral_every_profile);
+    let spaces = colour_spaces(&browser, cx);
+    assert!(
+        spaces.window,
+        "the Neutral preset tint is a Display P3 value"
+    );
+    assert_eq!(spaces.panel, spaces.window);
+}
+
+#[gpui::test]
+fn the_hover_sidebar_keeps_srgb_for_a_coloured_preset(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let spaces = colour_spaces(&browser, cx);
-    assert!(spaces.window, "preset tints are Display P3 values");
+    assert!(
+        !spaces.window,
+        "a coloured preset draws through the custom theme renderer in sRGB"
+    );
     assert_eq!(spaces.panel, spaces.window);
 }
