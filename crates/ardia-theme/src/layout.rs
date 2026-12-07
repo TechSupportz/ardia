@@ -82,6 +82,7 @@ pub struct PeekFrame {
 pub struct PageFrame {
     pub inset: f32,
     pub radius: f32,
+    pub framed_radius: f32,
     pub split_gap: f32,
     pub dock_gap: f32,
     pub peek: PeekFrame,
@@ -103,6 +104,7 @@ impl PageFrame {
         PageFrame {
             inset,
             radius,
+            framed_radius: radius,
             split_gap: inset.max(SPLIT_MIN_GAP),
             dock_gap: (inset - sidebar::INSET).max(0.0),
             peek: PeekFrame {
@@ -112,6 +114,17 @@ impl PageFrame {
                 radius: (corner + inset - peek_gap).max(0.0),
             },
         }
+    }
+
+    pub fn edge_to_edge(&self) -> bool {
+        self.inset <= 0.0
+    }
+
+    pub fn rounded_edge_to_edge(mut self, drawn_window_radius: f32) -> Self {
+        if self.edge_to_edge() {
+            self.radius = drawn_window_radius.max(0.0);
+        }
+        self
     }
 
     pub fn docked_card_left(&self, sidebar_width: f32) -> f32 {
@@ -586,6 +599,30 @@ pub mod split_target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_page_corners_round_only_an_edge_to_edge_page_to_the_drawn_window_corner() {
+        let square = PageFrame::concentric(0.0, 16.0);
+        assert_eq!(square.radius, 0.0);
+        let rounded = square.rounded_edge_to_edge(16.0);
+        assert_eq!(rounded.radius, 16.0);
+        assert_eq!(rounded.framed_radius, 0.0);
+        assert_eq!(rounded.split_gap, SPLIT_MIN_GAP);
+        assert_eq!(rounded.peek, square.peek);
+        assert_eq!(
+            PageFrame::concentric(0.0, 26.0)
+                .rounded_edge_to_edge(16.0)
+                .radius,
+            16.0
+        );
+        assert_eq!(square.rounded_edge_to_edge(0.0).radius, 0.0);
+        assert_eq!(square.rounded_edge_to_edge(-3.0).radius, 0.0);
+        for inset in [1.0, 4.0, 9.0, 12.0] {
+            let framed = PageFrame::concentric(inset, 16.0);
+            assert_eq!(framed.rounded_edge_to_edge(16.0), framed, "frame {inset}");
+            assert_eq!(framed.framed_radius, framed.radius);
+        }
+    }
 
     #[test]
     fn frame_rules_follow_borderless_and_full_screen_flags() {

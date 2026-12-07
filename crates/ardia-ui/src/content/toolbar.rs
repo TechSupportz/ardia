@@ -1574,6 +1574,7 @@ struct Band {
     color: Option<Hsla>,
     top_left: f32,
     top_right: f32,
+    continuous: bool,
 }
 
 impl gpui::RenderOnce for Band {
@@ -1627,12 +1628,14 @@ impl gpui::RenderOnce for Band {
             .inset_0()
             .rounded_tl(px(self.top_left))
             .rounded_tr(px(self.top_right))
+            .when(self.continuous, |this| this.continuous_corners())
             .bg(shown.0)
     }
 }
 
-pub fn band_corners(radius: f32) -> (f32, f32) {
-    (radius, radius)
+pub fn band_corners(layout: &crate::window::layout::ChromeLayout, bar: Rect) -> (f32, f32) {
+    let corners = layout.pane_corners(bar, [layout.card.w, bar.bottom()]);
+    (corners.top_left, corners.top_right)
 }
 
 #[derive(IntoElement)]
@@ -1677,6 +1680,7 @@ impl gpui::RenderOnce for Dimmed {
 pub struct PaneBar<'a> {
     pub tab: Option<&'a Arc<Tab>>,
     pub left: f32,
+    pub top: f32,
     pub width: f32,
     pub leading: bool,
     pub owns_incognito: bool,
@@ -1914,12 +1918,16 @@ fn pane_bar(c: &Chrome, pane: PaneBar, feed: &ToolbarFeed) -> AnyElement {
             }
         })
         .child({
-            let (top_left, top_right) = band_corners(c.layout.frame.radius);
+            let (top_left, top_right) = band_corners(
+                c.layout,
+                Rect::new(pane.left, pane.top, pane.width, row.height),
+            );
             Band {
                 key: SharedString::from(format!("toolbar-band:{key}")),
                 color: bar.ink.fill,
                 top_left,
                 top_right,
+                continuous: c.layout.frame.edge_to_edge(),
             }
         })
         .child(Dimmed {
@@ -2097,6 +2105,7 @@ pub fn lower_pane(c: &Chrome, tab: &TabId, rect: Rect, content: AnyElement) -> A
             PaneBar {
                 tab: Some(shown),
                 left: 0.0,
+                top: rect.y,
                 width: rect.w,
                 leading: false,
                 owns_incognito: pane_owns_incognito(c, Some(shown.as_ref()), false),
@@ -2130,6 +2139,7 @@ pub fn toolbar(c: &Chrome, card: Rect, collapsed_height: Option<f32>) -> AnyElem
                     PaneBar {
                         tab: Some(active),
                         left: 0.0,
+                        top: 0.0,
                         width: card.w,
                         leading: true,
                         owns_incognito: pane_owns_incognito(c, Some(active.as_ref()), true),
@@ -2148,6 +2158,7 @@ pub fn toolbar(c: &Chrome, card: Rect, collapsed_height: Option<f32>) -> AnyElem
             PaneBar {
                 tab: None,
                 left: 0.0,
+                top: 0.0,
                 width: card.w,
                 leading: true,
                 owns_incognito: pane_owns_incognito(c, None, true),
@@ -2163,6 +2174,7 @@ pub fn toolbar(c: &Chrome, card: Rect, collapsed_height: Option<f32>) -> AnyElem
             PaneBar {
                 tab: Some(active),
                 left: 0.0,
+                top: 0.0,
                 width: card.w,
                 leading: true,
                 owns_incognito: pane_owns_incognito(c, Some(active.as_ref()), true),
@@ -2190,6 +2202,7 @@ pub fn toolbar(c: &Chrome, card: Rect, collapsed_height: Option<f32>) -> AnyElem
                         PaneBar {
                             tab: Some(tab),
                             left: rect.x,
+                            top: rect.y,
                             width: rect.w,
                             leading: rect.x <= 0.5,
                             owns_incognito: pane_owns_incognito(
@@ -2229,8 +2242,58 @@ mod tests {
 
     #[test]
     fn the_site_color_band_rounds_only_the_corners_that_touch_the_card() {
-        assert_eq!(band_corners(8.5), (8.5, 8.5));
-        assert_eq!(band_corners(0.0), (0.0, 0.0));
+        let layout = |inset: f32, rounded: bool| {
+            crate::window::layout::chrome_layout(crate::window::layout::LayoutInput {
+                width: 1200.0,
+                height: 800.0,
+                layout: ardia_state::model::EffectiveLayout::TopStrip,
+                inset,
+                sidebar_width: 0.0,
+                trailing: false,
+                dock: 0.0,
+                peek: 0.0,
+                compact: false,
+                full_screen: false,
+                page_full_screen: false,
+                has_sidebar: false,
+                field_hidden: false,
+                window_radius: 16.0,
+                window_edge_radius: 16.0,
+                rounded_page_corners: rounded,
+            })
+        };
+        let framed = layout(9.0, true);
+        let w = framed.card.w;
+        assert_eq!(
+            band_corners(&framed, Rect::new(0.0, 0.0, w, 40.0)),
+            (7.0, 7.0)
+        );
+        assert_eq!(
+            band_corners(&framed, Rect::new(w / 2.0, 300.0, w / 2.0, 40.0)),
+            (7.0, 7.0)
+        );
+        let square = layout(0.0, false);
+        assert_eq!(
+            band_corners(&square, Rect::new(0.0, 0.0, 1200.0, 40.0)),
+            (0.0, 0.0)
+        );
+        let rounded = layout(0.0, true);
+        assert_eq!(
+            band_corners(&rounded, Rect::new(0.0, 0.0, 1200.0, 40.0)),
+            (16.0, 16.0)
+        );
+        assert_eq!(
+            band_corners(&rounded, Rect::new(0.0, 0.0, 599.0, 40.0)),
+            (16.0, 0.0)
+        );
+        assert_eq!(
+            band_corners(&rounded, Rect::new(601.0, 0.0, 599.0, 40.0)),
+            (0.0, 16.0)
+        );
+        assert_eq!(
+            band_corners(&rounded, Rect::new(601.0, 401.0, 599.0, 40.0)),
+            (0.0, 0.0)
+        );
     }
 
     #[test]

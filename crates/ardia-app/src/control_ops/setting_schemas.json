@@ -1242,6 +1242,15 @@
   "synced": true
  },
  {
+  "key": "pageCornersRounded",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": true,
+  "writable": true,
+  "synced": true
+ },
+ {
   "key": "tabCornerRadius",
   "schema": {
    "type": [

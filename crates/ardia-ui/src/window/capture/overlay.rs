@@ -65,14 +65,14 @@ fn ring_color(dark: bool) -> Hsla {
     }
 }
 
-fn pane_corners<E: Styled>(element: E, c: &Chrome) -> E {
-    let corner = px(c.layout.frame.radius);
-    let element = element.rounded_bl(corner).rounded_br(corner);
-    if c.layout.toolbar > 0.0 {
-        element
-    } else {
-        element.rounded_tl(corner).rounded_tr(corner)
-    }
+fn pane_corners<E: Styled>(element: E, c: &Chrome, pane: Rect) -> E {
+    let page = c.layout.page();
+    let radius = c.layout.frame.radius;
+    let top = if c.layout.toolbar > 0.0 { 0.0 } else { radius };
+    let within_page = Rect::new(pane.x - page.x, pane.y - page.y, pane.w, pane.h);
+    let corners = crate::content::web_slot::SlotCorners::new(top, radius)
+        .within(c.layout.pane_corners(within_page, [page.w, page.h]));
+    c.layout.page_corner_curve(corners.round(element))
 }
 
 impl BrowserWindowView {
@@ -127,10 +127,12 @@ impl BrowserWindowView {
                     .object_fit(ObjectFit::Fill)
                     .grayscale(true),
                 c,
+                pane,
             ))
             .child(pane_corners(
                 div().absolute().inset_0().bg(gpui::black().opacity(WASH)),
                 c,
+                pane,
             ))
             .children(scene.lens.map(|shown| lens(c, &scene.picture, shown, size)))
             .child(hint(c, scene.blocks_hint))

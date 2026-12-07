@@ -106,6 +106,7 @@ pub const CONFIG_SETTING_KEYS: &[&str] = &[
     "compactToolbar",
     "addressBarButtons",
     "borderlessMode",
+    "pageCornersRounded",
     "tabCornerRadius",
     "minimalismMode",
     "minimalismPinnedIcons",
