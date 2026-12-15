@@ -251,6 +251,9 @@ impl Scene {
                     lines.push(format!("visual effect {:?}", region.bounds))
                 }
                 crate::PaintOperation::StartGroup(alpha) => lines.push(format!("group {alpha}")),
+                crate::PaintOperation::StartWarpedGroup(alpha, warp) => {
+                    lines.push(format!("warped group {alpha} {}", warp.key))
+                }
                 crate::PaintOperation::EndGroup => lines.push("end group".into()),
                 crate::PaintOperation::Primitive(..) => {}
             }
@@ -833,6 +836,7 @@ pub(crate) fn replay_flat_layer(
             | PaintOperation::LiquidGlass(_)
             | PaintOperation::VisualEffect(_)
             | PaintOperation::StartGroup(_)
+            | PaintOperation::StartWarpedGroup(_, _)
             | PaintOperation::EndGroup => return None,
         }
     }

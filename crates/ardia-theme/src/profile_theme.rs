@@ -847,6 +847,17 @@ impl WindowTreatment {
         }
     }
 
+    pub fn page_backdrop(&self) -> RgbaColor {
+        let base = if self.dark {
+            RgbaColor::rgb8(36, 36, 36)
+        } else {
+            RgbaColor::WHITE
+        };
+        self.content_fill
+            .over(self.composite(0.5, 0.5, base))
+            .opaque()
+    }
+
     pub fn composite(&self, x: f32, y: f32, blur: RgbaColor) -> RgbaColor {
         let blur = blur.opaque();
         let based = self.base_tint.over(blur);
@@ -1644,6 +1655,8 @@ mod tests {
         assert_eq!(dark.material.raw(), 29);
         assert_eq!(light.material.raw(), 13);
         assert_eq!(dark.content_fill.to_hex(), "#12121280");
+        assert!(!dark.content_fill.is_opaque());
+        assert!(dark.page_backdrop().is_opaque());
     }
 
     #[test]

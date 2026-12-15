@@ -19,7 +19,7 @@ mod paint_effects;
 mod underlay;
 mod visual_effect;
 
-pub use group::{CompositedGroup, LiftedGlassBacking, PaintGroup, SceneBatch};
+pub use group::{CompositedGroup, GroupWarp, LiftedGlassBacking, PaintGroup, SceneBatch};
 pub use paint_effects::{FadeEdge, FadeMask};
 pub(crate) use paint_effects::{FadeRamp, PaintTransform};
 
@@ -884,6 +884,7 @@ impl Scene {
                 PaintOperation::StartLayer(_)
                 | PaintOperation::EndLayer
                 | PaintOperation::StartGroup(_)
+                | PaintOperation::StartWarpedGroup(_, _)
                 | PaintOperation::EndGroup
                 | PaintOperation::FastRoundedClip(_) => {}
             }
@@ -1380,6 +1381,9 @@ impl Scene {
             match operation {
                 PaintOperation::Primitive(Primitive::Group(_)) => {}
                 PaintOperation::StartGroup(alpha) => self.push_group(*alpha),
+                PaintOperation::StartWarpedGroup(alpha, warp) => {
+                    self.push_warped_group(*alpha, (**warp).clone())
+                }
                 PaintOperation::EndGroup => self.pop_group(),
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
@@ -1471,6 +1475,9 @@ impl Scene {
             match operation {
                 PaintOperation::Primitive(Primitive::Group(_)) => {}
                 PaintOperation::StartGroup(alpha) => self.push_group(*alpha),
+                PaintOperation::StartWarpedGroup(alpha, warp) => {
+                    self.push_warped_group(*alpha, (**warp).clone())
+                }
                 PaintOperation::EndGroup => self.pop_group(),
                 PaintOperation::Primitive(primitive) => {
                     if let Primitive::MonochromeSprite(sprite) = primitive
@@ -1673,6 +1680,7 @@ pub(crate) enum PaintOperation {
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
     StartGroup(f32),
+    StartWarpedGroup(f32, Box<GroupWarp>),
     EndGroup,
     FastRoundedClip(crate::fast::rounded_clip::ClipOperation),
 }

@@ -87,6 +87,7 @@ pub(crate) mod gesture_forwarding;
 mod gesture_present;
 pub(crate) mod hosted;
 pub(crate) mod key_appearance;
+mod layer_mesh;
 pub(crate) mod layout_writes;
 use layout_writes::Writer;
 mod liquid_glass;
@@ -2122,6 +2123,24 @@ impl MacWindow {
                 };
                 (drawable, composited, self.0.lock())
             };
+        if !this.renderer.records_frames()
+            && composited_groups::missing_warped_group(scene, &composited)
+        {
+            drop(composited);
+            drop(drawable);
+            if onset {
+                this.renderer.set_frame_drawable(None);
+                this.frame_drawable_discarded = true;
+            } else if presents_material_changes {
+                this.renderer.set_presents_with_transaction(false);
+                if restart_link {
+                    this.start_display_link(&self.0);
+                }
+            }
+            this.unpresented_frames = this.unpresented_frames.saturating_add(1);
+            this.layouts_held_for_present += 1;
+            return false;
+        }
         native_view_layout.apply_composited(&this, scene, &composited.groups);
         native_view_layout.set_traffic_light(this.traffic_light_requests.for_frame());
         if this.in_frame_callback
@@ -2145,6 +2164,9 @@ impl MacWindow {
             return drew;
         }
         let drew = self.present_and_place(this, drawable, scene, native_view_layout);
+        if drew && !onset {
+            objc2_quartz_core::CATransaction::flush();
+        }
         let mut this = self.0.lock();
         if onset {
             this.frame_drawable_discarded = !drew;
@@ -3288,6 +3310,14 @@ impl PlatformWindow for MacWindow {
 
     fn set_native_view_corner_radius(&self, id: gpui::NativeViewId, radii: gpui::Corners<Pixels>) {
         native_views::set_corner_radius(&self.0, id, radii);
+    }
+
+    fn set_native_view_backing(&self, id: gpui::NativeViewId, color: Option<gpui::Rgba>) {
+        native_views::set_backing(&self.0, id, color);
+    }
+
+    fn layer_mesh_available(&self) -> bool {
+        layer_mesh::unavailable_reason().is_none()
     }
 
     fn wake_native_view_behind(&self, id: gpui::NativeViewId, behind: gpui::NativeViewId) -> bool {

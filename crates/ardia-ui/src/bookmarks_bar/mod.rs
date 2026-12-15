@@ -960,6 +960,7 @@ pub struct BarView {
     width: f32,
     ink: ToolbarInk,
     top_radius: f32,
+    live_band: bool,
     import_dismissed: bool,
     window_handle: AnyWindowHandle,
 }
@@ -973,6 +974,7 @@ pub fn bookmarks_bar(c: &Chrome, width: f32, window: &Window, cx: &mut App) -> A
         import_dismissed: c.state.settings.bookmarks_import_dismissed,
         ink: ink(c),
         top_radius: fit::top_radius(c.layout),
+        live_band: c.ui.peek_toolbar_preview.is_some(),
         width,
         window_handle: window.window_handle(),
         ctx,
@@ -1284,13 +1286,20 @@ impl RenderOnce for BarView {
         let link_mover = ctx.clone();
         let link_dropper = ctx.clone();
         let ink_accent = p.accent;
+        let band_fill = crate::content::toolbar::eased_band_color(
+            SharedString::from(format!("bookmarks-band:{}", ctx.window)),
+            ink.fill,
+            self.live_band,
+            window,
+            cx,
+        );
         div()
             .id("bookmarks-bar")
             .debug_selector(|| "bookmarks-bar".into())
             .relative()
             .size_full()
             .rounded_t(px(self.top_radius))
-            .when_some(ink.fill, |this, fill| this.bg(fill))
+            .when(band_fill.a > 1e-4, |this| this.bg(band_fill))
             .flex()
             .items_center()
             .px(px(fit::PADDING))

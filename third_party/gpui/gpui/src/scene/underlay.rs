@@ -425,6 +425,7 @@ impl Scene {
                 PaintOperation::StartLayer(_)
                 | PaintOperation::EndLayer
                 | PaintOperation::StartGroup(_)
+                | PaintOperation::StartWarpedGroup(_, _)
                 | PaintOperation::EndGroup
                 | PaintOperation::FastRoundedClip(_) => {}
             }

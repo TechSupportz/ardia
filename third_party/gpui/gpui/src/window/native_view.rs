@@ -147,6 +147,35 @@ impl NativeViewId {
 #[derive(Clone)]
 pub struct NativeView(Rc<NativeViewState>);
 
+#[derive(Clone, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub struct LayerMesh {
+    #[allow(missing_docs)]
+    pub rows: u32,
+    #[allow(missing_docs)]
+    pub columns: u32,
+    #[allow(missing_docs)]
+    pub from: std::sync::Arc<[Point<f32>]>,
+    #[allow(missing_docs)]
+    pub to: std::sync::Arc<[Point<f32>]>,
+}
+
+impl LayerMesh {
+    #[allow(missing_docs)]
+    pub fn is_valid(&self) -> bool {
+        let count = ((self.rows + 1) * (self.columns + 1)) as usize;
+        self.rows > 0
+            && self.columns > 0
+            && self.from.len() == count
+            && self.to.len() == count
+            && self
+                .from
+                .iter()
+                .chain(self.to.iter())
+                .all(|point| point.x.is_finite() && point.y.is_finite())
+    }
+}
+
 pub(crate) struct NativeViewState {
     id: NativeViewId,
     window: AnyWindowHandle,
@@ -160,6 +189,7 @@ pub(crate) struct NativeViewState {
     shown_hitbox: Cell<Option<(HitboxId, usize)>>,
     corner_radii: Cell<Corners<Pixels>>,
     hole_radii: Cell<Corners<Pixels>>,
+    backing: Cell<Option<Hsla>>,
     /// The hitbox of the element that holds the shown occurrence, which a
     /// position in a rounded corner sees through along with the view.
     holder_hitbox: Cell<Option<HitboxId>>,
@@ -203,6 +233,7 @@ impl NativeView {
             shown_hitbox: Cell::new(None),
             corner_radii: Cell::new(Corners::default()),
             hole_radii: Cell::new(Corners::default()),
+            backing: Cell::new(None),
             holder_hitbox: Cell::new(None),
             reserved_actions: RefCell::default(),
             _attachment: attachment,
@@ -235,6 +266,11 @@ impl NativeView {
         cx.defer(move |cx| {
             window.update(cx, |_, window, _| window.refresh()).ok();
         });
+    }
+
+    #[allow(missing_docs)]
+    pub fn backing(&self) -> Option<Hsla> {
+        self.0.backing.get()
     }
 
     #[allow(missing_docs)]
@@ -408,7 +444,17 @@ impl Element for NativeViewElement {
         let (bounds, layout_size, scale, axis_scale) =
             match window.next_frame.scene.paint_transform() {
                 Some(transform) => {
-                    let layout = window.snap_bounds(bounds);
+                    let scale_factor = window.scale_factor();
+                    let layout = Bounds {
+                        origin: crate::point(
+                            ScaledPixels((bounds.origin.x.0 * scale_factor).round()),
+                            ScaledPixels((bounds.origin.y.0 * scale_factor).round()),
+                        ),
+                        size: crate::size(
+                            ScaledPixels((bounds.size.width.0 * scale_factor).round().max(0.)),
+                            ScaledPixels((bounds.size.height.0 * scale_factor).round().max(0.)),
+                        ),
+                    };
                     let scales = transform.scale();
                     let (scale, axis_scale) = if transform.is_uniform() {
                         (scales.x, unscaled)
@@ -809,6 +855,19 @@ impl Window {
             self.platform_window
                 .set_native_view_corner_radius(view.0.id, radii);
         }
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_native_view_backing(&self, view: &NativeView, color: Option<Hsla>) {
+        if view.0.window == self.handle && view.0.backing.replace(color) != color {
+            self.platform_window
+                .set_native_view_backing(view.0.id, color.map(crate::Rgba::from));
+        }
+    }
+
+    #[allow(missing_docs)]
+    pub fn layer_mesh_available(&self) -> bool {
+        self.platform_window.layer_mesh_available()
     }
 
     #[allow(missing_docs)]

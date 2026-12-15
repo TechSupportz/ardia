@@ -158,6 +158,7 @@ pub(crate) fn compile(scene: &mut Scene) {
             PaintOperation::LiquidGlass(_)
             | PaintOperation::VisualEffect(_)
             | PaintOperation::StartGroup(_)
+            | PaintOperation::StartWarpedGroup(_, _)
             | PaintOperation::EndGroup => crate::fast::layers::scene::insert_effect(
                 current(scene, stack),
                 operation,

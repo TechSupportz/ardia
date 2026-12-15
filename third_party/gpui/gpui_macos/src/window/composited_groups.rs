@@ -1,9 +1,10 @@
 use super::{
     frame_drawable::{Acquisition, IMMEDIATE_DRAWABLE_WAIT},
+    layer_mesh,
     layout_writes::{self, Writer},
-    liquid_glass::transparent_class,
+    liquid_glass::{transparent_class, with_disabled_actions},
 };
-use gpui::{Bounds, CompositedGroup, DevicePixels, ScaledPixels, Scene, Size};
+use gpui::{Bounds, CompositedGroup, DevicePixels, LayerMesh, ScaledPixels, Scene, Size};
 use gpui_apple::metal_renderer::DrawablesInUse;
 use objc2::{
     class, msg_send,
@@ -97,12 +98,20 @@ pub(super) struct GroupLayer {
     acquisition: Acquisition,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ContainerWarp {
+    pub(super) clip_radius: f64,
+    pub(super) mesh: LayerMesh,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct ContainerPlacement {
     pub(super) key: u64,
     pub(super) frame: [f64; 4],
+    pub(super) content_frame: [f64; 4],
     pub(super) effect_origin: [f64; 2],
     pub(super) alpha: f64,
+    pub(super) warp: Option<ContainerWarp>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -125,15 +134,22 @@ impl CompositedLayout {
                 .iter()
                 .map(|prepared| {
                     let [x, y, _, _] = prepared.pixels.frame_in_host(scale_factor, gpui_frame);
+                    let frame = to_host(
+                        prepared
+                            .pixels
+                            .frame_in_gpui_view(scale_factor, gpui_frame[3]),
+                    );
+                    let warp = prepared.group.warp.as_ref().map(|warp| ContainerWarp {
+                        clip_radius: f64::from(warp.clip_radius).max(0.),
+                        mesh: warp.mesh.clone(),
+                    });
                     ContainerPlacement {
                         key: prepared.group.key,
-                        frame: to_host(
-                            prepared
-                                .pixels
-                                .frame_in_gpui_view(scale_factor, gpui_frame[3]),
-                        ),
+                        frame,
+                        content_frame: [0., 0., frame[2], frame[3]],
                         effect_origin: [x, y],
                         alpha: f64::from(prepared.group.alpha).clamp(0., 1.),
+                        warp,
                     }
                 })
                 .collect(),
@@ -206,7 +222,13 @@ impl CompositedLayer {
         }
     }
 
-    fn place(&mut self, placement: ContainerPlacement, host: &NSView, gpui_view: &NSView) {
+    fn place(
+        &mut self,
+        placement: &ContainerPlacement,
+        host: &NSView,
+        gpui_view: &NSView,
+        compiled_mesh: Option<&layer_mesh::CompiledMesh>,
+    ) {
         if !std::ptr::eq(self.placed_parent, host) {
             self.placed_parent = host;
             host.addSubview_positioned_relativeTo(
@@ -215,7 +237,7 @@ impl CompositedLayer {
                 Some(gpui_view),
             );
         }
-        if self.applied.is_some_and(|applied| applied == placement) {
+        if self.applied.as_ref() == Some(placement) {
             return;
         }
         let [x, y, width, height] = placement.frame;
@@ -224,7 +246,8 @@ impl CompositedLayer {
             layout_writes::record_in_view(Writer::VisualEffect, &self.container);
             self.container.setFrame(container_frame);
         }
-        let content_frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(width, height));
+        let [cx, cy, cw, ch] = placement.content_frame;
+        let content_frame = NSRect::new(NSPoint::new(cx, cy), NSSize::new(cw, ch));
         if self.content.frame() != content_frame {
             layout_writes::record_in_view(Writer::VisualEffect, &self.container);
             self.content.setFrame(content_frame);
@@ -232,7 +255,27 @@ impl CompositedLayer {
         if self.container.alphaValue() != placement.alpha {
             self.container.setAlphaValue(placement.alpha);
         }
-        self.applied = Some(placement);
+        let backing: Option<Retained<objc2::runtime::AnyObject>> =
+            unsafe { msg_send![&*self.container, layer] };
+        if let Some(backing) = backing {
+            with_disabled_actions(|| match (&placement.warp, compiled_mesh) {
+                (Some(warp), Some(compiled)) => {
+                    unsafe {
+                        let _: () = msg_send![&*backing, setMasksToBounds: Bool::YES];
+                        let _: () = msg_send![&*backing, setCornerRadius: warp.clip_radius];
+                    }
+                    layer_mesh::apply_compiled(&backing, compiled);
+                }
+                _ => {
+                    layer_mesh::clear(&backing);
+                    unsafe {
+                        let _: () = msg_send![&*backing, setMasksToBounds: Bool::NO];
+                        let _: () = msg_send![&*backing, setCornerRadius: 0.0f64];
+                    }
+                }
+            });
+        }
+        self.applied = Some(placement.clone());
     }
 
     fn remove(self) {
@@ -338,18 +381,31 @@ impl CompositedHost {
             .collect()
     }
 
+    pub(super) fn placed_views(&self) -> Vec<(u64, *const NSView)> {
+        self.layers
+            .iter()
+            .filter(|layer| layer.applied.is_some())
+            .map(|layer| (layer.key, Retained::as_ptr(&layer.container)))
+            .collect()
+    }
+
     pub(super) fn place(
         &mut self,
         layout: &CompositedLayout,
         host: &NSView,
         gpui_view: &NSView,
+        compiled_meshes: &[(u64, layer_mesh::CompiledMesh)],
     ) -> Vec<Container<'_>> {
         for layer in &mut self.layers {
             if let Some(placement) = layout.container(layer.key) {
                 if layer.applied.is_none() {
                     self.shown += 1;
                 }
-                layer.place(*placement, host, gpui_view);
+                let compiled = compiled_meshes
+                    .iter()
+                    .find(|(key, _)| *key == layer.key)
+                    .map(|(_, mesh)| mesh);
+                layer.place(placement, host, gpui_view, compiled);
             }
         }
         self.layers
@@ -394,6 +450,16 @@ fn drawable_fits(
     texture.width() == pixels.width as usize
         && texture.height() == pixels.height as usize
         && texture.pixelFormat() == format
+}
+
+pub(super) fn missing_warped_group(scene: &Scene, prepared: &Prepared) -> bool {
+    scene.composited_groups().iter().any(|group| {
+        group.warp.is_some()
+            && !prepared
+                .groups
+                .iter()
+                .any(|ready| ready.group.key == group.key)
+    })
 }
 
 pub(super) fn prepare(
@@ -502,6 +568,8 @@ mod tests {
             bounds: scaled(20., 20., 200., 100.),
             alpha: 0.5,
             effects: vec![7],
+            native_views: Vec::new(),
+            warp: None,
         };
         let mut composited = CompositedHost::default();
         let prepared = composited.layers_for(std::slice::from_ref(&group), &like, 2., window);
@@ -516,7 +584,7 @@ mod tests {
             composited.preparations(),
             |rect| rect,
         );
-        drop(composited.place(&shown, &host, &gpui_view));
+        drop(composited.place(&shown, &host, &gpui_view, &[]));
         assert_eq!(composited.placed_keys(), vec![7]);
         let planned_before_the_next_fade = composited.preparations();
         composited.layers_for(std::slice::from_ref(&group), &like, 2., window);
@@ -587,5 +655,46 @@ mod tests {
             [40., 12. + 300. - 20. - 50., 100., 50.]
         );
         assert_eq!(pixels.frame_in_gpui_view(2., 300.), [10., 230., 100., 50.]);
+    }
+
+    #[test]
+    fn missing_warped_group_detects_skipped_warp_drawables() {
+        let mut scene = Scene::default();
+        assert!(!missing_warped_group(&scene, &Prepared::none()));
+        let stage = scaled(0., 0., 200., 200.);
+        let mesh = LayerMesh {
+            rows: 1,
+            columns: 1,
+            from: std::sync::Arc::from([
+                point(0., 0.),
+                point(1., 0.),
+                point(0., 1.),
+                point(1., 1.),
+            ]),
+            to: std::sync::Arc::from([point(0., 0.), point(1., 0.), point(0., 1.), point(1., 1.)]),
+        };
+        scene.push_warped_group(
+            1.,
+            gpui::GroupWarp {
+                key: 42,
+                stage_bounds: stage,
+                clip_radius: 10.,
+                mesh,
+            },
+        );
+        scene.insert_primitive(gpui::Quad {
+            order: 0,
+            border_style: gpui::BorderStyle::Solid,
+            bounds: scaled(10., 10., 50., 50.),
+            content_mask: gpui::ContentMask { bounds: stage },
+            background: gpui::red().into(),
+            border_color: gpui::transparent_black(),
+            corner_radii: gpui::Corners::default(),
+            border_widths: gpui::Edges::default(),
+        });
+        scene.pop_group();
+        scene.finish();
+        assert!(scene.has_composited_groups());
+        assert!(missing_warped_group(&scene, &Prepared::none()));
     }
 }

@@ -97,6 +97,7 @@ fn expand_layer(
             PaintOperation::LiquidGlass(_)
             | PaintOperation::VisualEffect(_)
             | PaintOperation::StartGroup(_)
+            | PaintOperation::StartWarpedGroup(_, _)
             | PaintOperation::EndGroup => {
                 crate::fast::layers::scene::insert_effect(&mut scratch, operation, translation)
             }

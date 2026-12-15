@@ -606,6 +606,7 @@ impl Scene {
                 | PaintOperation::LiquidGlass(_)
                 | PaintOperation::VisualEffect(_)
                 | PaintOperation::StartGroup(_)
+                | PaintOperation::StartWarpedGroup(_, _)
                 | PaintOperation::EndGroup => {}
                 PaintOperation::FastRoundedClip(clip) => {
                     crate::fast::rounded_clip::track(*clip, active_clips)?
@@ -631,6 +632,7 @@ impl Scene {
                 PaintOperation::LiquidGlass(_)
                 | PaintOperation::VisualEffect(_)
                 | PaintOperation::StartGroup(_)
+                | PaintOperation::StartWarpedGroup(_, _)
                 | PaintOperation::EndGroup => crate::fast::layers::scene::replay_effect(
                     self,
                     previous_scene,

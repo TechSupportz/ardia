@@ -7,6 +7,15 @@ use super::{
 };
 use crate::Rgba;
 
+#[derive(Clone, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub struct GroupWarp {
+    pub key: u64,
+    pub stage_bounds: Bounds<ScaledPixels>,
+    pub clip_radius: f32,
+    pub mesh: crate::LayerMesh,
+}
+
 #[derive(Clone)]
 #[allow(missing_docs)]
 pub struct PaintGroup {
@@ -16,6 +25,7 @@ pub struct PaintGroup {
     pub content_mask: ContentMask<ScaledPixels>,
     pub alpha: f32,
     pub content: Rc<RefCell<Scene>>,
+    pub warp: Option<GroupWarp>,
     pub(super) natives: Rc<[GroupNative]>,
     pub(super) holes: Rc<[(usize, Bounds<ScaledPixels>)]>,
     pub(super) backings: Rc<[LiftedGlassBacking]>,
@@ -61,6 +71,7 @@ pub enum SceneBatch {
 
 pub(super) struct OpenGroup {
     alpha: f32,
+    warp: Option<GroupWarp>,
     pub(super) scene: Scene,
 }
 
@@ -121,6 +132,19 @@ impl Scene {
             .push(PaintOperation::StartGroup(alpha));
         self.open_groups.push(OpenGroup {
             alpha,
+            warp: None,
+            scene: Scene::default(),
+        });
+    }
+
+    pub fn push_warped_group(&mut self, alpha: f32, warp: GroupWarp) {
+        self.paint_operations.push(PaintOperation::StartWarpedGroup(
+            alpha,
+            Box::new(warp.clone()),
+        ));
+        self.open_groups.push(OpenGroup {
+            alpha,
+            warp: Some(warp),
             scene: Scene::default(),
         });
     }
@@ -128,7 +152,12 @@ impl Scene {
     #[cold]
     #[inline(never)]
     pub fn pop_group(&mut self) {
-        let Some(OpenGroup { alpha, mut scene }) = self.open_groups.pop() else {
+        let Some(OpenGroup {
+            alpha,
+            warp,
+            mut scene,
+        }) = self.open_groups.pop()
+        else {
             return;
         };
         self.paint_operations.push(PaintOperation::EndGroup);
@@ -200,6 +229,7 @@ impl Scene {
             content_mask: ContentMask { bounds },
             alpha,
             content: Rc::new(RefCell::new(scene)),
+            warp,
             natives: natives.into(),
             holes: holes.into(),
             backings: backings.into(),
@@ -778,6 +808,21 @@ impl Scene {
     }
 }
 
+impl PaintGroup {
+    fn native_view_ids(&self) -> Vec<NativeViewId> {
+        let mut ids = Vec::new();
+        for native in self.natives.iter() {
+            if let GroupNative::View(view) = native
+                && view.id != NativeViewId::LIQUID_GLASS
+                && !ids.contains(&view.id)
+            {
+                ids.push(view.id);
+            }
+        }
+        ids
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[allow(missing_docs)]
 pub struct CompositedGroup {
@@ -786,6 +831,8 @@ pub struct CompositedGroup {
     pub bounds: Bounds<ScaledPixels>,
     pub alpha: f32,
     pub effects: Vec<u64>,
+    pub native_views: Vec<NativeViewId>,
+    pub warp: Option<GroupWarp>,
 }
 
 #[allow(missing_docs)]
@@ -808,14 +855,34 @@ impl Scene {
 
     pub fn composited_groups(&self) -> Vec<CompositedGroup> {
         self.composited_candidates()
-            .map(|(index, key, bounds)| CompositedGroup {
-                index,
-                key,
-                bounds,
-                alpha: self.groups[index].alpha,
-                effects: vec![key],
+            .map(|(index, key, bounds)| {
+                let group = &self.groups[index];
+                let warp = group.warp.clone();
+                CompositedGroup {
+                    index,
+                    key,
+                    bounds,
+                    alpha: group.alpha.clamp(0., 1.),
+                    effects: if warp.is_some() {
+                        Vec::new()
+                    } else {
+                        vec![key]
+                    },
+                    native_views: if warp.is_some() {
+                        group.native_view_ids()
+                    } else {
+                        Vec::new()
+                    },
+                    warp,
+                }
             })
             .collect()
+    }
+
+    pub fn warps_native_view(&self, id: NativeViewId) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.warp.is_some() && group.native_view_ids().contains(&id))
     }
 
     fn composited_candidates(&self) -> impl Iterator<Item = (usize, u64, Bounds<ScaledPixels>)> {
@@ -836,6 +903,16 @@ impl Scene {
     }
 
     fn composited_candidate(&self, group: &PaintGroup) -> Option<(u64, Bounds<ScaledPixels>)> {
+        if let Some(warp) = &group.warp {
+            let shown = group.alpha > 0.
+                && warp.mesh.is_valid()
+                && !group
+                    .bounds
+                    .intersect(&group.content_mask.bounds)
+                    .intersect(&warp.stage_bounds)
+                    .is_empty();
+            return shown.then_some((warp.key, warp.stage_bounds));
+        }
         if !(group.alpha > 0. && group.alpha < 1.) {
             return None;
         }
@@ -877,7 +954,7 @@ impl Scene {
         let start = if indexed { group.operation + 1 } else { 0 };
         for operation in &self.paint_operations[start..] {
             let visible = match operation {
-                PaintOperation::StartGroup(_) => {
+                PaintOperation::StartGroup(_) | PaintOperation::StartWarpedGroup(_, _) => {
                     depth += 1;
                     None
                 }

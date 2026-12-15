@@ -47,14 +47,13 @@ pub(crate) fn peek(
     c: &Chrome,
     id: &TabId,
     shell: Stateful<Div>,
-    side: Option<impl IntoElement>,
-    chrome: impl IntoElement,
-    page: impl IntoElement,
+    behind: Vec<AnyElement>,
+    card: Vec<AnyElement>,
 ) -> Stateful<Div> {
     let window = c.window.id.as_str();
     let key = Some(id.as_str());
     if !inspecting(SlotId::PeekRoot) && !shown_for(SlotId::PeekRoot, window, key) {
-        return shell.children(side).child(chrome).child(page);
+        return shell.children(behind).children(card);
     }
     shell.child(compose_covered(
         SlotId::PeekRoot,
@@ -64,9 +63,8 @@ pub(crate) fn peek(
             div()
                 .absolute()
                 .inset_0()
-                .children(side)
-                .child(chrome)
-                .child(page)
+                .children(behind)
+                .children(card)
                 .into_any_element()
         },
         Some(&page_hole_cover),

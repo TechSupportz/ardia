@@ -227,6 +227,7 @@ fn moved_copy(
                 | PaintOperation::LiquidGlass(_)
                 | PaintOperation::VisualEffect(_)
                 | PaintOperation::StartGroup(_)
+                | PaintOperation::StartWarpedGroup(_, _)
                 | PaintOperation::EndGroup => {}
                 PaintOperation::FastRoundedClip(clip) => rounded_clip::track(*clip, &mut clips)?,
             }
@@ -252,6 +253,7 @@ fn moved_copy(
                 PaintOperation::LiquidGlass(_)
                 | PaintOperation::VisualEffect(_)
                 | PaintOperation::StartGroup(_)
+                | PaintOperation::StartWarpedGroup(_, _)
                 | PaintOperation::EndGroup => crate::fast::layers::scene::replay_effect(
                     target, source, index, operation, delta,
                 ),

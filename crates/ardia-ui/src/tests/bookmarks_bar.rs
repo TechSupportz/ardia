@@ -62,6 +62,7 @@ fn the_bar_shows_items_and_other_bookmarks_under_the_toolbar(cx: &mut TestAppCon
 
 #[gpui::test]
 fn the_tinted_bookmarks_bar_rounds_only_exposed_card_corners(cx: &mut TestAppContext) {
+    crate::sidebar::motion_clock::step_by_hand();
     let browser = Browser::open(cx);
     seed(&browser);
     show_bar(&browser, cx);
@@ -92,6 +93,8 @@ fn the_tinted_bookmarks_bar_rounds_only_exposed_card_corners(cx: &mut TestAppCon
                 from_sync: false,
             },
         );
+        browser.redraw(cx);
+        crate::sidebar::motion_clock::advance(crate::content::toolbar::BAND_MOTION);
         browser.redraw(cx);
         let bar = browser.bounds(cx, "bookmarks-bar").expect("bookmarks bar");
         let card = browser.bounds(cx, "content-card").expect("page card");
@@ -1386,6 +1389,7 @@ fn bar_favicons_on_a_light_site_take_the_sites_ink_in_a_dark_window(cx: &mut Tes
             pressed: gpui::black(),
             pill: gpui::black(),
             divider: gpui::black(),
+            glass_fill: gpui::transparent_black(),
         },
     );
     assert_ne!(window_palette.text_secondary, secondary);

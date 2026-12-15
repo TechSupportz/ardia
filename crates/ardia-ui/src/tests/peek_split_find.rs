@@ -327,6 +327,53 @@ fn peek_page_shape(
 }
 
 #[gpui::test]
+fn a_loading_peek_backs_its_page_with_an_opaque_color_until_it_is_a_tab(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx);
+    let source = h.active();
+    h.open_peek("https://peek.example/slow", Some(source.clone()), false);
+    let peeked = h
+        .state()
+        .shown_peek(h.window.as_str())
+        .expect("peek")
+        .tab_id
+        .clone();
+    let mut pages = [0u8; 2];
+    for (tab, page) in [&source, &peeked].into_iter().zip(&mut pages) {
+        h.host.set_native_views(
+            tab.clone(),
+            Some(ardia_engine::NativeViewHandle(
+                std::ptr::from_mut(page).cast(),
+            )),
+            None,
+        );
+    }
+    h.b.redraw(h.cx);
+    let backing = |h: &Harness<'_>, tab: &ardia_state::TabId| {
+        let window = h.b.handle.window_id();
+        h.b.handle
+            .read_with(&*h.cx, |v, cx| v.natives.view_of(tab, window, cx))
+            .expect("open")
+            .expect("mounted")
+            .backing()
+    };
+    let wanted: gpui::Hsla =
+        h.b.handle
+            .read_with(&*h.cx, |v, _| {
+                crate::primitives::theme_bridge::rgba(v.look.treatment.page_backdrop()).into()
+            })
+            .expect("open");
+    assert_eq!(wanted.a, 1.0);
+    assert_eq!(backing(&h, &peeked), Some(wanted));
+    assert_eq!(backing(&h, &source), None);
+    h.act(Action::PromotePeek {
+        window: h.window.clone(),
+    });
+    h.b.redraw(h.cx);
+    assert_eq!(h.active(), peeked);
+    assert_eq!(backing(&h, &peeked), None);
+}
+
+#[gpui::test]
 fn find_steps_only_on_enter_and_reopens_from_find_next(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx);
     let tab = h.active();
@@ -835,7 +882,11 @@ fn peek_bar_scrim_corners_and_click_origin_work_end_to_end(cx: &mut TestAppConte
         h.bounds("peek-card").expect("card"),
         h.bounds("peek-page").expect("page"),
     );
-    assert!(page.origin.y > card.origin.y);
+    if cfg!(target_os = "macos") {
+        assert!(page.center().y > card.center().y);
+    } else {
+        assert!(page.origin.y > card.origin.y);
+    }
     h.click("peek-split");
     assert!(!h.peek_open());
     let state = h.state();
@@ -846,7 +897,11 @@ fn peek_bar_scrim_corners_and_click_origin_work_end_to_end(cx: &mut TestAppConte
     let (c, hole) = peek_page_shape(cx, 0);
     let r = px(crate::little_ardia::small_chrome::SMALL_WINDOW_RADIUS);
     let z = px(0.);
-    assert_eq!((c.bottom_left, c.bottom_right, c.top_left), (r, r, z));
+    if cfg!(target_os = "macos") {
+        assert!(c.bottom_left > r && c.bottom_left == c.bottom_right && c.top_left == z);
+    } else {
+        assert_eq!((c.bottom_left, c.bottom_right, c.top_left), (r, r, z));
+    }
     assert_eq!(
         (
             hole.bottom_left,
@@ -854,7 +909,7 @@ fn peek_bar_scrim_corners_and_click_origin_work_end_to_end(cx: &mut TestAppConte
             hole.top_left,
             hole.top_right
         ),
-        (r, r, z, z)
+        (c.bottom_left, c.bottom_right, z, z)
     );
     for frame in [4, 9] {
         assert_eq!(peek_page_shape(cx, frame).1, gpui::Corners::default());

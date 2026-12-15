@@ -85,7 +85,9 @@ pub use a11y::A11ySubtreeBuilder;
 pub use liquid_glass::PaintLiquidGlass;
 pub use native_view::NativeViewInputStep;
 use native_view::NativeViewState;
-pub use native_view::{ForeignWindowShade, NativeView, NativeViewDevicePlacement, NativeViewId};
+pub use native_view::{
+    ForeignWindowShade, LayerMesh, NativeView, NativeViewDevicePlacement, NativeViewId,
+};
 pub use visual_effect::PaintVisualEffect;
 
 use self::a11y::A11y;
@@ -8058,6 +8060,39 @@ impl Window {
         self.next_frame
             .scene
             .push_group(opacity.unwrap_or(1.).max(0.));
+        let result = f(self);
+        self.next_frame.scene.pop_group();
+        result
+    }
+
+    #[allow(missing_docs)]
+    pub fn with_layer_mesh<R>(
+        &mut self,
+        key: u64,
+        alpha: f32,
+        stage_bounds: Bounds<Pixels>,
+        clip_radius: Pixels,
+        mesh: LayerMesh,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let alpha = if alpha.is_nan() {
+            1.
+        } else {
+            alpha.clamp(0., 1.)
+        };
+        if self.next_frame.scene.is_capturing() || !mesh.is_valid() || !self.layer_mesh_available()
+        {
+            return self.with_element_opacity(Some(alpha), f);
+        }
+        let stage_bounds = self.snap_bounds(stage_bounds);
+        let warp = crate::GroupWarp {
+            key,
+            stage_bounds,
+            clip_radius: clip_radius.to_f64().max(0.) as f32,
+            mesh,
+        };
+        self.next_frame.scene.push_warped_group(alpha, warp);
         let result = f(self);
         self.next_frame.scene.pop_group();
         result

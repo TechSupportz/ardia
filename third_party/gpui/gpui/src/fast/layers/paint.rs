@@ -894,6 +894,7 @@ pub(crate) fn draw_into_frame<'a>(
             PaintOperation::LiquidGlass(_)
             | PaintOperation::VisualEffect(_)
             | PaintOperation::StartGroup(_)
+            | PaintOperation::StartWarpedGroup(_, _)
             | PaintOperation::EndGroup => {
                 crate::fast::layers::scene::insert_effect(scene, operation, delta)
             }
@@ -1174,6 +1175,7 @@ pub(crate) fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> Sce
             PaintOperation::LiquidGlass(_)
             | PaintOperation::VisualEffect(_)
             | PaintOperation::StartGroup(_)
+            | PaintOperation::StartWarpedGroup(_, _)
             | PaintOperation::EndGroup => {
                 crate::fast::layers::scene::insert_effect(&mut translated, operation, delta)
             }

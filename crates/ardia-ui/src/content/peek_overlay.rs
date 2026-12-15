@@ -184,11 +184,86 @@ fn color(rgb_alpha: (f32, f32)) -> Hsla {
 }
 
 pub type PeekPinch = Rc<dyn Fn(&PinchEvent, &mut Window, &mut App)>;
+pub type PeekSettle = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub struct PeekShown {
     pub geometry: StageGeometry,
     pub frame: PeekFrame,
+    pub warp: Option<gpui::LayerMesh>,
     pub on_pinch: Option<PeekPinch>,
+    pub on_settle: Option<PeekSettle>,
+}
+
+const PEEK_WARP_KEY: u64 = 0x5045_454B_5741_5250;
+
+struct WarpedCard {
+    alpha: f32,
+    clip_radius: gpui::Pixels,
+    mesh: gpui::LayerMesh,
+    child: AnyElement,
+}
+
+impl gpui::Element for WarpedCard {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let style = gpui::Style {
+            position: gpui::Position::Absolute,
+            inset: gpui::Edges::all(gpui::Length::Definite(gpui::DefiniteLength::Absolute(
+                gpui::AbsoluteLength::Pixels(gpui::Pixels::ZERO),
+            ))),
+            ..Default::default()
+        };
+        let child_id = self.child.request_layout(window, cx);
+        (window.request_layout(style, [child_id], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_layer_mesh(
+            PEEK_WARP_KEY,
+            self.alpha,
+            bounds,
+            self.clip_radius,
+            self.mesh.clone(),
+            |window| self.child.paint(window, cx),
+        );
+    }
 }
 
 pub const LEAST_SHOWN_OPACITY: f32 = 0.01;
@@ -248,7 +323,9 @@ pub fn resting_stage(c: &Chrome, page: Rect) -> PeekShown {
     PeekShown {
         frame: PeekFrame::at_rest(&geometry),
         geometry,
+        warp: None,
         on_pinch: None,
+        on_settle: None,
     }
 }
 
@@ -282,14 +359,38 @@ pub fn peek_overlay(
     };
     let field_right = SMALL_INSET + buttons_width(bar_buttons) + SMALL_FIELD_GAP;
     let label = SharedString::from(peek_label(tab));
-    let chrome_alpha = f.card_alpha * f.chrome_alpha;
+    let warping = shown.warp.is_some();
+    let card_alpha = f.card_alpha.clamp(0.0, 1.0);
+    let chrome_alpha = card_alpha * f.chrome_alpha;
     let chrome_shown = chrome_alpha >= LEAST_SHOWN_OPACITY;
+    let card_opacity = if warping { 1.0 } else { card_alpha };
+    let chrome_opacity = (card_opacity * f.chrome_alpha).clamp(0.0, 1.0);
     let scrim_shown = f.scrim_alpha >= LEAST_SHOWN_OPACITY;
     let page_above = over_pages.page_sits_above();
     let page_shade = scrim * f.scrim_alpha.clamp(0.0, 1.0);
     let (chrome_at, chrome_scale) = placed(card, f.card);
     let (page_at, page_scale) = placed(g.page, f.page);
     let page_scale_safe = page_scale.max(1e-3);
+    let settle_click = shown.on_settle.clone();
+    let settle_shield = shown.on_settle.clone();
+    let shadow_alpha = (f.shadow_alpha * chrome_alpha).clamp(0.0, 1.0);
+    let landing_shadow = (warping && shadow_alpha >= LEAST_SHOWN_OPACITY).then(|| {
+        div()
+            .absolute()
+            .left(px(chrome_at.x))
+            .top(px(chrome_at.y))
+            .w(px(card.w))
+            .h(px(card.h))
+            .when((chrome_scale - 1.0).abs() > 1e-4, |this| {
+                this.scale(chrome_scale)
+            })
+            .rounded(px(SMALL_WINDOW_RADIUS))
+            .shadow(vec![shadow(
+                gpui::black().opacity(frame.shadow_opacity * shadow_alpha),
+                frame.shadow_y,
+                frame.shadow_radius,
+            )])
+    });
     let chrome = div()
         .id("peek-card")
         .debug_selector(|| "peek-card".into())
@@ -301,20 +402,27 @@ pub fn peek_overlay(
         .when((chrome_scale - 1.0).abs() > 1e-4, |this| {
             this.scale(chrome_scale)
         })
-        .opacity(chrome_alpha.clamp(0.0, 1.0))
+        .opacity(chrome_opacity)
         .rounded(px(SMALL_WINDOW_RADIUS))
         .when(chrome_shown, |this| {
             this.occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    if let Some(settle) = &settle_click {
+                        settle(window, cx);
+                    }
+                    cx.stop_propagation();
+                })
         })
         .when(chrome_shown && page_above, |this| {
             this.child(crate::content::web_slot::page_hole(SMALL_WINDOW_RADIUS))
         })
-        .shadow(vec![shadow(
-            gpui::black().opacity(frame.shadow_opacity),
-            frame.shadow_y,
-            frame.shadow_radius,
-        )])
+        .when(!warping, |this| {
+            this.shadow(vec![shadow(
+                gpui::black().opacity(frame.shadow_opacity),
+                frame.shadow_y,
+                frame.shadow_radius,
+            )])
+        })
         .child(
             div()
                 .absolute()
@@ -399,7 +507,20 @@ pub fn peek_overlay(
                 .rounded(px(SMALL_WINDOW_RADIUS + 0.5))
                 .border(px(0.5))
                 .border_color(color(frame.outer_rim)),
-        );
+        )
+        .when_some(settle_shield, |this, settle| {
+            this.child(
+                div()
+                    .id("peek-entering-shield")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        settle(window, cx);
+                        cx.stop_propagation();
+                    }),
+            )
+        });
     let side = (placement != PeekButtons::Top).then(|| {
         let left = if placement == PeekButtons::Left {
             card.x - SIDE_GAP - SMALL_BAR_BUTTON
@@ -445,13 +566,13 @@ pub fn peek_overlay(
         .when((page_scale - 1.0).abs() > 1e-4, |this| {
             this.scale(page_scale)
         })
-        .opacity(f.card_alpha.clamp(0.0, 1.0))
+        .opacity(card_opacity)
         .rounded_tl(px(f.top_radius / page_scale_safe))
         .rounded_tr(px(f.top_radius / page_scale_safe))
         .rounded_bl(px(f.bottom_radius / page_scale_safe))
         .rounded_br(px(f.bottom_radius / page_scale_safe))
         .overflow_hidden()
-        .bg(p.panel)
+        .bg(rgba(c.look.treatment.page_backdrop()))
         .child(body)
         .child(page_fillets(
             PageFillets {
@@ -475,32 +596,52 @@ pub fn peek_overlay(
         .w(px(area.w))
         .h(px(area.h))
         .occlude();
-    pinchable(overlay, shown.on_pinch.as_ref())
-        .child(
-            div()
-                .id("peek-scrim")
-                .a11y_button("Close Peek")
-                .debug_selector(|| "peek-scrim".into())
-                .absolute()
-                .inset_0()
-                .rounded(px(radius))
-                .bg(gpui::black().opacity(scrim))
-                .opacity(f.scrim_alpha.clamp(0.0, 1.0))
-                .when(scrim_shown, |this| match over_pages {
-                    PeekScrim::CutsPage => this.child(crate::content::web_slot::page_hole(radius)),
-                    PeekScrim::ShadesPage => {
-                        this.child(crate::content::web_slot::page_shade(page_shade))
-                    }
-                    PeekScrim::LeavesPage => this,
+    let overlay = pinchable(overlay, shown.on_pinch.as_ref()).child(
+        div()
+            .id("peek-scrim")
+            .a11y_button("Close Peek")
+            .debug_selector(|| "peek-scrim".into())
+            .absolute()
+            .inset_0()
+            .rounded(px(radius))
+            .bg(gpui::black().opacity(scrim))
+            .opacity(f.scrim_alpha.clamp(0.0, 1.0))
+            .when(scrim_shown, |this| match over_pages {
+                PeekScrim::CutsPage => this.child(crate::content::web_slot::page_hole(radius)),
+                PeekScrim::ShadesPage => {
+                    this.child(crate::content::web_slot::page_shade(page_shade))
+                }
+                PeekScrim::LeavesPage => this,
+            })
+            .when(scrim_shown, |this| {
+                this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    emit.send(dismiss.clone(), window, cx);
                 })
-                .when(scrim_shown, |this| {
-                    this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        emit.send(dismiss.clone(), window, cx);
-                    })
-                }),
-        )
-        .map(|shell| crate::chrome_surfaces::peek(c, &tab.id, shell, side, chrome, page_layer))
-        .into_any_element()
+            }),
+    );
+    let behind = side
+        .map(IntoElement::into_any_element)
+        .into_iter()
+        .chain(landing_shadow.map(IntoElement::into_any_element))
+        .collect();
+    let card = match shown.warp {
+        Some(mesh) => vec![
+            WarpedCard {
+                alpha: card_alpha,
+                clip_radius: px(g.tab_bottom_radius),
+                mesh,
+                child: div()
+                    .absolute()
+                    .inset_0()
+                    .child(chrome)
+                    .child(page_layer)
+                    .into_any_element(),
+            }
+            .into_any_element(),
+        ],
+        None => vec![chrome.into_any_element(), page_layer.into_any_element()],
+    };
+    crate::chrome_surfaces::peek(c, &tab.id, overlay, behind, card).into_any_element()
 }
 
 #[derive(Clone, Debug)]

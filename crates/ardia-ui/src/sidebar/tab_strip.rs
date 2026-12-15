@@ -219,7 +219,16 @@ fn selected_shape(
     band: Option<Hsla>,
     container: Option<row_look::ContainerMark>,
 ) -> AnyElement {
-    selected_chip_shape(c.p, width, band, container)
+    SelectedShape {
+        p: *c.p,
+        width,
+        band,
+        band_key: Some(SharedString::from(format!("strip-band:{}", c.window.id))),
+        live_band: c.ui.peek_toolbar_preview.is_some(),
+        container,
+        floating: floating(),
+    }
+    .into_any_element()
 }
 
 pub(crate) fn selected_chip_shape(
@@ -232,6 +241,8 @@ pub(crate) fn selected_chip_shape(
         p: *p,
         width,
         band,
+        band_key: None,
+        live_band: false,
         container,
         floating: floating(),
     }
@@ -272,17 +283,32 @@ struct SelectedShape {
     p: crate::look::Palette,
     width: f32,
     band: Option<Hsla>,
+    band_key: Option<SharedString>,
+    live_band: bool,
     container: Option<row_look::ContainerMark>,
     floating: bool,
 }
 
 impl RenderOnce for SelectedShape {
-    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
         let device = crate::scale::current() * window.scale_factor();
+        let band = match (self.band_key, self.floating) {
+            (Some(key), false) => {
+                let color = crate::content::toolbar::eased_band_color(
+                    key,
+                    self.band,
+                    self.live_band,
+                    window,
+                    cx,
+                );
+                (color.a > 1e-4).then_some(color)
+            }
+            _ => self.band,
+        };
         selected_shape_on(
             &self.p,
             self.width,
-            self.band,
+            band,
             self.container,
             self.floating,
             device,

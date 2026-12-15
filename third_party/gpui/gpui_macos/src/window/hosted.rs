@@ -446,12 +446,20 @@ pub unsafe fn send_event(
     call_super: impl FnOnce(),
 ) {
     let window = window.cast::<AnyObject>();
+    let raw_event = event.as_ptr().cast();
     unsafe {
         route_send_event(
             window.as_ref(),
             window_state(window.as_ptr()),
-            event.as_ptr().cast(),
-            call_super,
+            raw_event,
+            |ev| {
+                if ptr::eq(ev, raw_event) {
+                    call_super();
+                } else {
+                    let superclass = super::native_views::window_superclass(window.as_ref());
+                    let _: () = msg_send![super(window.as_ref(), superclass), sendEvent: ev];
+                }
+            },
         )
     }
 }

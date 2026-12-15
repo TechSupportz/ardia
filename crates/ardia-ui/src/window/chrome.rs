@@ -40,6 +40,7 @@ pub struct ChromeUi {
     pub middle_tab: Option<TabId>,
     pub address_press: crate::sidebar::header::PressToDrag,
     pub native_page: Option<crate::window::layout::Rect>,
+    pub peek_toolbar_preview: Option<(TabId, f32)>,
 }
 
 impl ChromeUi {

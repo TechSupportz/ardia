@@ -421,6 +421,10 @@ pub fn note_hole_in(pane: Option<EntityId>) {
     }
 }
 
+pub fn note_animating_pane() {
+    note_hole_in(None);
+}
+
 fn take_holed(pane: EntityId) -> bool {
     HOLED.with(|holed| holed.borrow_mut().remove(&pane))
 }
