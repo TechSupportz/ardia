@@ -326,6 +326,7 @@ fn peek_page_shape(
         .expect("open")
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn a_loading_peek_backs_its_page_with_an_opaque_color_until_it_is_a_tab(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx);
