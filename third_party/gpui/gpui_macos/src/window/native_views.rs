@@ -1690,7 +1690,7 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
     };
     let composited_changed = composited.placed_keys() != composited_before;
     let mut above_gpui = Vec::new();
-    for (group_key, group_view) in composited.placed_views() {
+    for (group_key, group_view) in composited.placed_views(&layout.composited) {
         for &(warped_key, view_ptr) in &warped_above {
             if warped_key == group_key {
                 above_gpui.push(view_ptr);
@@ -2560,7 +2560,7 @@ impl AttachedView {
         let [x, y, width, height] = placement.mask_view();
         rounded_rect_contains(
             [width, height],
-            placement.mask_radii(self.corner_radii),
+            placement.mask_radii(self.applied_corner_radii),
             [point.x - x, point.y - y],
         )
     }
@@ -5880,6 +5880,10 @@ mod tests {
             assert!(attached.covers(NSPoint::new(100., 190.)));
             assert!(!attached.covers(NSPoint::new(55., 95.)));
             assert!(!attached.covers(NSPoint::new(75.5, 140.5)));
+            attached.corner_radii = [0.; 4];
+            assert!(!attached.covers(NSPoint::new(75.5, 140.5)));
+            attached.applied_corner_radii = [0.; 4];
+            assert!(attached.covers(NSPoint::new(75.5, 140.5)));
             let unscaled_center = attached
                 .unscaled_window_point(NSPoint::new(100., 190.))
                 .expect("unscaled");

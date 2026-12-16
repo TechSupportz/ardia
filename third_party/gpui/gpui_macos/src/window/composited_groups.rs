@@ -381,9 +381,11 @@ impl CompositedHost {
             .collect()
     }
 
-    pub(super) fn placed_views(&self) -> Vec<(u64, *const NSView)> {
-        self.layers
+    pub(super) fn placed_views(&self, layout: &CompositedLayout) -> Vec<(u64, *const NSView)> {
+        layout
+            .containers
             .iter()
+            .filter_map(|placement| self.layers.iter().find(|layer| layer.key == placement.key))
             .filter(|layer| layer.applied.is_some())
             .map(|layer| (layer.key, Retained::as_ptr(&layer.container)))
             .collect()
@@ -601,6 +603,37 @@ mod tests {
             |rect| rect,
         );
         drop(composited.place(&shown, &host, &gpui_view, &[]));
+        assert_eq!(composited.placed_keys(), vec![7]);
+        let second = CompositedGroup {
+            key: 8,
+            ..group.clone()
+        };
+        let planned = |order: [&CompositedGroup; 2], composited: &mut CompositedHost| {
+            let groups = composited
+                .layers_for(&order.map(Clone::clone), &like, 2., window)
+                .into_iter()
+                .map(|layer| layer.group)
+                .collect::<Vec<_>>();
+            let layout = CompositedLayout::new(
+                &groups,
+                2.,
+                [0., 0., 400., 300.],
+                composited.preparations(),
+                |rect| rect,
+            );
+            drop(composited.place(&layout, &host, &gpui_view, &[]));
+            composited
+                .placed_views(&layout)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(planned([&group, &second], &mut composited), vec![7, 8]);
+        assert_eq!(planned([&second, &group], &mut composited), vec![8, 7]);
+        composited.retire_unplaced(&CompositedLayout {
+            planned_after: composited.preparations(),
+            ..shown.clone()
+        });
         assert_eq!(composited.placed_keys(), vec![7]);
         let planned_before_the_next_fade = composited.preparations();
         composited.layers_for(std::slice::from_ref(&group), &like, 2., window);

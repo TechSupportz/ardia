@@ -206,6 +206,7 @@ pub struct PeekMotion {
     scrim_residual: f64,
     shadow_residual: f64,
     committed: Option<(PeekFrame, Vec<[f32; 2]>, f64)>,
+    committed_blend: f32,
     geometry: Option<StageGeometry>,
     m: PeekSpring,
     presence: PeekSpring,
@@ -234,6 +235,7 @@ impl Default for PeekMotion {
             scrim_residual: 0.0,
             shadow_residual: 0.0,
             committed: None,
+            committed_blend: 0.0,
             geometry: None,
             m: PeekSpring::new(0.0, 0.2),
             presence: PeekSpring::new(1.0, SCRIM_RESPONSE),
@@ -335,6 +337,7 @@ impl PeekMotion {
     pub fn commit(&mut self, frame: PeekFrame, warp: Option<&CardWarp>, now: f64) {
         let to = warp.map(|w| w.to.clone()).unwrap_or_default();
         self.committed = Some((frame, to, now));
+        self.committed_blend = self.toolbar_blend();
     }
 
     pub fn fall_back(&mut self, now: f64) {
@@ -437,8 +440,16 @@ impl PeekMotion {
             self.finish(PeekOutcome::Closed);
             return true;
         }
-        let shown = self.committed.clone();
-        self.closing_blend = (f64::from(self.toolbar_blend()), now);
+        let shown = self
+            .committed
+            .clone()
+            .filter(|_| self.can_warp && !self.reduce);
+        let blend = if shown.is_some() {
+            self.committed_blend
+        } else {
+            self.toolbar_blend()
+        };
+        self.closing_blend = (f64::from(blend), now);
         self.freeze(now);
         self.phase = PeekPhase::Closing;
         if self.reduce {
@@ -447,7 +458,7 @@ impl PeekMotion {
                 to: 0.0,
                 start: now,
             };
-        } else if let Some((frame, to, _)) = shown.filter(|_| self.can_warp) {
+        } else if let Some((frame, to, _)) = shown {
             self.start_genie_close(frame, &to, now);
         } else {
             self.presence.aim(0.0, Some(CLOSE_RESPONSE));
@@ -623,12 +634,12 @@ impl PeekMotion {
                 }
             }
             PeekPhase::Closing => {
-                self.warp.step(dt);
-                self.m.step(dt);
-                self.presence.step(dt);
-                let done = if self.reduce {
+                let done = if self.fade.to <= 0.0 {
                     self.fade_value(now) <= 0.0
                 } else {
+                    self.warp.step(dt);
+                    self.m.step(dt);
+                    self.presence.step(dt);
                     self.presence.value <= 0.02
                 };
                 if done {
@@ -696,7 +707,8 @@ impl PeekMotion {
             unit(f64::from(f.shadow_alpha) + self.shadow_residual * self.warp.value) as f32;
         f.scrim_alpha =
             unit(f64::from(f.scrim_alpha) + self.scrim_residual * self.warp.value) as f32;
-        (f, Some(CardWarp { from, to }))
+        let card = f.card.apply(g.card);
+        (f, Some(CardWarp { card, from, to }))
     }
 
     fn affine_frame(&self, g: &StageGeometry, now: f64) -> PeekFrame {
@@ -860,36 +872,6 @@ impl PeekMotion {
         self.presence.jump(1.0);
     }
 
-    fn start_genie_close(&mut self, shown: PeekFrame, to: &[[f32; 2]], now: f64) {
-        let Some(g) = self.geometry else {
-            return;
-        };
-        let rest = rest_grid(mesh_card(&g));
-        let from: Vec<[f32; 2]> = rest.iter().map(|p| shown.card.apply_point(*p)).collect();
-        let presented = if to.len() == GRID_POINTS {
-            to
-        } else {
-            &from[..]
-        };
-        let offsets = presented
-            .iter()
-            .zip(&from)
-            .map(|(p, f)| [p[0] - f[0], p[1] - f[1]])
-            .collect();
-        self.genie_close = Some(GenieClose {
-            start: now,
-            card: shown.card,
-            from,
-            offsets,
-            alpha: f64::from(shown.card_alpha),
-            scrim: f64::from(shown.scrim_alpha),
-            chrome: f64::from(shown.chrome_alpha),
-            shadow: f64::from(shown.shadow_alpha),
-        });
-        self.warp.jump(0.0);
-        self.clear_residual();
-    }
-
     fn clear_residual(&mut self) {
         self.residual.clear();
         self.scrim_residual = 0.0;
@@ -1048,6 +1030,7 @@ mod tests {
                     let t = step as f64 / 120.0;
                     let aways = row_aways(g.card, g.source, t, opening);
                     let w = CardWarp {
+                        card: g.card,
                         from: rest_grid(g.card),
                         to: genie_grid(g.card, g.source, &aways),
                     };
@@ -1154,6 +1137,7 @@ mod tests {
     fn the_stage_mesh_maps_the_card_into_the_funnel_in_stage_units() {
         let g = stage();
         let still = CardWarp {
+            card: g.card,
             from: rest_grid(g.card),
             to: rest_grid(g.card),
         };
@@ -1162,6 +1146,7 @@ mod tests {
         assert_eq!(mesh.from, mesh.to);
         let aways = row_aways(g.card, g.source, 0.0, true);
         let funnel = CardWarp {
+            card: g.card,
             from: rest_grid(g.card),
             to: genie_grid(g.card, g.source, &aways),
         };
@@ -1511,6 +1496,7 @@ mod tests {
         assert!(warp.contains(centre(g.source)));
         assert!(!warp.contains(centre(g.card)));
         let rest = CardWarp {
+            card: g.card,
             from: rest_grid(g.card),
             to: rest_grid(g.card),
         };
@@ -1591,5 +1577,73 @@ mod tests {
         assert_eq!(d.motion().entrance(), PeekEntrance::Affine);
         assert!(d.card_warp().is_none());
         assert!(d.frame().expect("a frame").card.s < 0.5);
+    }
+
+    #[test]
+    fn the_transparent_rim_of_the_mesh_is_not_the_card() {
+        let g = stage();
+        let mut m = genie();
+        let t = drive(&mut m, 0.0, 0.6);
+        assert!(m.close(t));
+        let warp = m.shown(t).1.expect("closing warps");
+        assert!(warp.contains([g.card.x + 1.0, g.card.y + 1.0]));
+        assert!(!warp.contains([g.card.x + 1.0, g.card.y - 1.0]));
+        assert!(!warp.contains([g.card.x - 1.0, g.card.y + 1.0]));
+    }
+
+    #[test]
+    fn closing_mid_genie_never_crosses_rows() {
+        for opened in [0.02, 0.04, 0.08, 0.12] {
+            let mut m = genie();
+            let t = drive(&mut m, 0.0, opened);
+            let before = m.shown(t).1.expect("entering warps");
+            assert!(m.close(t));
+            let after = m.shown(t).1.expect("closing warps");
+            for (a, b) in before.to.iter().zip(&after.to) {
+                assert!((a[0] - b[0]).abs() < 1e-2 && (a[1] - b[1]).abs() < 1e-2);
+            }
+            for step in 0..120 {
+                if let Some(warp) = m.shown(t + f64::from(step) / 240.0).1 {
+                    assert!(row_ys(&warp).windows(2).all(|p| p[1] >= p[0]), "{step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reduced_close_fades_the_funnel_where_it_is() {
+        let mut m = genie();
+        let mut t = drive(&mut m, 0.0, 0.04);
+        let before = m.shown(t).1.expect("entering warps");
+        m.reduce = true;
+        assert!(m.close(t));
+        let mut alpha = m.shown(t).0.card_alpha;
+        while m.phase() == PeekPhase::Closing && t < 2.0 {
+            let (frame, warp) = m.shown(t);
+            let warp = warp.expect("the funnel is kept");
+            for (a, b) in before.to.iter().zip(&warp.to) {
+                assert!((a[0] - b[0]).abs() < 1e-2 && (a[1] - b[1]).abs() < 1e-2);
+            }
+            assert!(frame.card_alpha <= alpha);
+            alpha = frame.card_alpha;
+            t += 1.0 / 120.0;
+            m.advance(t);
+        }
+        assert_eq!(m.take_outcome(), Some(PeekOutcome::Closed));
+    }
+
+    #[test]
+    fn a_quick_pinch_reversal_fades_the_toolbar_from_the_drawn_color() {
+        let mut m = genie();
+        let t = drive(&mut m, 0.0, 0.6);
+        assert!(m.gesture_began(t));
+        m.gesture_changed(0.2, t + 0.02);
+        let (frame, warp) = m.shown(t + 0.02);
+        m.commit(frame, warp.as_ref(), t + 0.02);
+        let drawn = m.toolbar_blend();
+        assert!(drawn > 0.4);
+        m.gesture_changed(-0.3, t + 0.03);
+        assert_eq!(m.gesture_ended(-0.3, false, t + 0.03), PinchResult::Close);
+        assert!((m.toolbar_blend() - drawn).abs() < 1e-3);
     }
 }

@@ -6250,6 +6250,9 @@ impl Window {
                 .set_native_view_input(&self.native_view_input_steps());
         }
         let submitted = crate::fast::composition::present(self);
+        if !submitted {
+            self.redraw_if_layer_mesh_refused();
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -8081,14 +8084,16 @@ impl Window {
         } else {
             alpha.clamp(0., 1.)
         };
-        if self.next_frame.scene.is_capturing() || !self.accepts_layer_mesh(&mesh) {
+        let stage = self
+            .layer_mesh_stage(stage_bounds, clip_radius)
+            .filter(|_| !self.next_frame.scene.is_capturing() && self.accepts_layer_mesh(&mesh));
+        let Some((stage_bounds, clip_radius)) = stage else {
             return self.with_element_opacity(Some(alpha), f);
-        }
-        let stage_bounds = self.snap_bounds(stage_bounds);
+        };
         let warp = crate::GroupWarp {
             key,
             stage_bounds,
-            clip_radius: clip_radius.to_f64().max(0.) as f32,
+            clip_radius,
             mesh,
         };
         self.next_frame.scene.push_warped_group(alpha, warp);

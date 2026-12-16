@@ -301,7 +301,8 @@ pub fn peek_overlay(
         .filter(|_| warping)
         .zip(shown.on_settle.clone())
         .map(|(shape, settle)| {
-            entering_shield(shape, area, settle, c.emit.clone(), dismiss.clone())
+            let shield = entering_shield(shape, area, settle, c.emit.clone(), dismiss.clone());
+            pinchable(shield, shown.on_pinch.as_ref()).into_any_element()
         });
     let card_alpha = f.card_alpha.clamp(0.0, 1.0);
     let chrome_alpha = card_alpha * f.chrome_alpha;

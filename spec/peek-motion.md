@@ -2,8 +2,9 @@
 
 The owner picked the hybrid from a prototype of three motions (2026-11-16): a Peek opens with a Genie warp out of the link it
 came from, and everything after that (pinch, settle, close, Open as Tab) is Seamless, one uniform scale of the page.
-A resting Peek lays its page out at the card's own size and draws it 1:1, like Arc and Dia (#3150); Open as Tab lays it
-out once at the tab's size as it starts.
+On macOS a Peek lays its page out at the tab's size from the first frame and draws it scaled into the card, so Open as
+Tab doesn't reflow it unless a share bar closes with it. On Windows and Linux a resting Peek lays its page out at the card's own size and draws it 1:1,
+like Arc and Dia (#3150); Open as Tab lays it out once at the tab's size as it starts.
 
 ## Design
 
@@ -51,15 +52,16 @@ out once at the tab's size as it starts.
   interpolation support, and validates every vertex before applying it. `ARDIA_SWITCHES=peekGenie=off` (read once at
   launch) turns it off before the runtime is inspected; any failure, or a platform without the mesh (Windows, Linux),
   plays the zoom instead (`affine`), and reduced motion fades (`fade`).
-- **Interrupting the Genie.** A pinch, close or promote during the warp starts from the last committed frame's
+- **Interrupting the Genie.** A pinch, close or promote during the warp starts from the last drawn frame's
   vertices and opacity, as a residual that springs away at the warp's own speed while the uniform scale follows the
   fingers.
 - **Input.** Core Animation transforms don't move AppKit's geometry, so while the page is scaled the stage maps mouse
   events through the inverse of what is on screen before Chrome sees them. A wheel event that can't be rebuilt with its
-  window goes through the hit-test route instead (it reaches the page, at the unscaled point). A press while the card is
-  still opening, where the page will be at rest, ends the entrance at once (the card snaps to rest) and reaches the page;
-  a press anywhere else on the warping card is swallowed, so opening never delays the
-  page being usable; pinch and Escape interrupt it as before. The magnify monitor is installed by the stage itself.
+  window goes through the hit-test route instead (it reaches the page, at the unscaled point). While the
+  Genie opens the page takes no presses. A press on the funnel ends the entrance at once (the card snaps to rest) and
+  stops there, because the page under the pointer is still warped; the next press reaches the page. A press off the
+  funnel closes the Peek. Once a Genie close starts, the page takes no more presses. Pinch and Escape interrupt the
+  entrance as before. The magnify monitor is installed by the stage itself.
 - **Readiness.** `begin` waits for the page's compositor layers to be attached (`-[ArdiaWebView showsPaintedFrame]`,
   polled each display frame; this is layer presence, not a renderer acknowledgement of a presented frame), at most
   150 ms; then the entrance plays anyway over the card's own colour.
@@ -76,8 +78,8 @@ out once at the tab's size as it starts.
   Core Animation still refuses one, that frame is held, the mesh is turned off for the session and the next frame
   plays the zoom (`peek_genie_fallbacks`).
 - **Presses and pinches follow the funnel.** While the Genie opens, a press or pinch counts as on the card only inside
-  the shape on screen; a press elsewhere on the stage closes the Peek. The zoom and the fade leave the card's buttons
-  clickable throughout.
+  the card's shape on screen, without the mesh's transparent rim; a press elsewhere on the stage closes the Peek. The zoom
+  and the fade leave the card's buttons clickable throughout.
 - **Source.** The page script reports the click point, not the link's bounds, so the Genie targets a 28 × 18 pt
   rectangle centred on that point, widened to 12 % of the card.
 - **Test keys.** `ARDIA_TEST=peekMesh=unavailable|throws`, `peekReady=never`, `peekReduceMotion`, `peekSlow=<n>`;
@@ -103,7 +105,7 @@ that catches it. Every check writes its geometry, identity and frame trace to th
 
 | # | Failure | How it shows | Check |
 | --- | --- | --- | --- |
-| P1 | The resting Peek's page is drawn scaled instead of laid out at the card's size (#3150) | text in the Peek is smaller than in a tab; the page's `innerWidth` is the tab's, not the card slot's | `viewport-identity-handoff`: at rest the page scale is 1 and `innerWidth` is the slot's width; from the start of Open as Tab it is the tab's size |
+| P1 | The resting Peek's page is laid out at the wrong size for its platform (#3150) | macOS: the page reflows on Open as Tab; Windows and Linux: text in the Peek is smaller than in a tab | `viewport-identity-handoff`: on macOS `innerWidth` at rest is the tab's width and Open as Tab doesn't resize it, except for a closing share bar; on Windows and Linux at rest the page scale is 1 and `innerWidth` is the slot's width, and from the start of Open as Tab it is the tab's size |
 | P2 | The card scales unevenly (x ≠ y) or the page scale disagrees with its rectangle | trace frames with `sx ≠ sy`, or the page's shown rect isn't `k ×` the tab rect | `uniform`: every trace frame has one scale; at rest `shown = k · tab`, at the last promote frame `shown = tab` exactly |
 | P3 | The page lands at a different origin than its tab and jumps at handoff | the last promote frame's page origin differs from the tab pane's web view origin | `handoff`: last frame origin equals the tab's native web view frame within 0.5 pt |
 | P4 | Promotion reloads or swaps the document | a nonce set in the page is gone; history length, form text, scroll offset or media time reset; the Chrome tab id changes | `identity`: nonce, `history.length`, an input's value, `scrollY` and a playing audio element's `currentTime` survive; `browserId` is unchanged |
@@ -118,7 +120,7 @@ that catches it. Every check writes its geometry, identity and frame trace to th
 | P13 | The Genie path calls the private API with the wrong layout or crashes on failure | crash, or a warp drawn wrong | `fallback`: `ARDIA_TEST=peekMesh=unavailable` and `peekMesh=throws` both play `affine`, report the reason, and still open, pinch and promote |
 | P14 | A page that never paints holds the Peek invisible | nothing shows | `timeout`: `ARDIA_TEST=peekReady=never`: the entrance starts at 150 ms ± one frame |
 | P15 | Reduced motion still scales or moves | a trace frame with scale ≠ rest or translation during entrance or close | `reduced`: entrance and close change only opacity; promote jumps once and fades the chrome |
-| P16 | A click during the warp waits for the Genie, or clicks at rest land at the wrong spot | the page takes a click later than main's Peek did, or at the wrong coordinates at rest | `input`: a click during the warp ends the entrance and reaches the page; a click at rest on a target's shown centre hits that target in the page |
+| P16 | A click during the warp waits for the Genie, or clicks at rest land at the wrong spot | the card keeps opening after a click on it, or the page takes a click at the wrong coordinates at rest | `input`: a click on the funnel ends the entrance without reaching the page and the next click reaches it; a click off the funnel closes the Peek; a click at rest on a target's shown centre hits that target in the page |
 | P17 | A pinch or Esc during the warp is ignored | the Peek stays | `input`: Esc and a pinch-in during the entrance close it |
 | P18 | The delayed focus after promotion steals focus from a tab picked in between | another tab selected within 50 ms loses focus | `focus`: promote, select another tab at once: the promoted page doesn't take focus |
 | P19 | A stale `onPeekDone` after unmount closes a newer Peek or a tab | a later Peek closes on its own | covered by `replacement` and `race` (generation guard) |

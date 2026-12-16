@@ -879,6 +879,40 @@ impl Window {
         self.platform_window.layer_mesh_available()
     }
 
+    pub(super) fn layer_mesh_stage(
+        &self,
+        stage: Bounds<Pixels>,
+        clip_radius: Pixels,
+    ) -> Option<(Bounds<ScaledPixels>, f32)> {
+        let bounds = self.snap_bounds(stage);
+        let radius = clip_radius.0.max(0.);
+        let (bounds, radius) = match self.next_frame.scene.paint_transform() {
+            Some(transform) => {
+                let (bounds, scale) = transform.map_axis_aligned(bounds)?;
+                (bounds, radius * scale)
+            }
+            None => (bounds, radius),
+        };
+        let window = self.viewport_size.scale(self.scale_factor());
+        let inside = bounds.left().0 >= -1.
+            && bounds.top().0 >= -1.
+            && bounds.right().0 <= window.width.0 + 1.
+            && bounds.bottom().0 <= window.height.0 + 1.;
+        inside.then_some((bounds, radius))
+    }
+
+    pub(super) fn redraw_if_layer_mesh_refused(&mut self) {
+        let warps = self
+            .rendered_frame
+            .scene
+            .groups
+            .iter()
+            .any(|group| group.warp.is_some());
+        if warps && !self.layer_mesh_available() {
+            self.refresh();
+        }
+    }
+
     pub(super) fn accepts_layer_mesh(&self, mesh: &LayerMesh) -> bool {
         mesh.is_valid() && self.platform_window.accepts_layer_mesh(mesh)
     }
@@ -3521,5 +3555,101 @@ mod tests {
             vec!["hello".to_owned()]
         );
         assert!(!still_dragging_inside(cx, window));
+    }
+
+    struct Warped {
+        stage: Bounds<Pixels>,
+        scale: f32,
+    }
+
+    impl Render for Warped {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (stage, scale) = (self.stage, self.scale);
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let corners: std::sync::Arc<[_]> =
+                        [point(0., 0.), point(1., 0.), point(0., 1.), point(1., 1.)].into();
+                    let mesh = LayerMesh {
+                        rows: 1,
+                        columns: 1,
+                        from: corners.clone(),
+                        to: corners,
+                    };
+                    window.with_scale(point(px(0.), px(0.)), scale, |window| {
+                        window.with_layer_mesh(7, 1., stage, px(4.), mesh, |window| {
+                            window.paint_quad(crate::fill(stage, rgb(0xff0000)));
+                        });
+                    });
+                },
+            )
+            .size_full()
+        }
+    }
+
+    fn warps(
+        window: WindowHandle<Warped>,
+        cx: &mut TestAppContext,
+    ) -> Vec<(Bounds<ScaledPixels>, f32)> {
+        window
+            .update(cx, |_, window, _| {
+                let scene = &window.rendered_frame.scene;
+                scene
+                    .composited_groups()
+                    .into_iter()
+                    .filter_map(|group| group.warp)
+                    .map(|warp| (warp.stage_bounds, warp.clip_radius))
+                    .collect()
+            })
+            .expect("window")
+    }
+
+    fn warped(cx: &mut TestAppContext, stage: Bounds<Pixels>, scale: f32) -> WindowHandle<Warped> {
+        let window = cx.add_window(|_, _| Warped { stage, scale });
+        cx.test_window(window.into()).set_largest_layer_mesh(8);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .expect("window");
+        window
+    }
+
+    #[crate::test]
+    fn a_scaled_warp_stage_moves_with_what_it_holds(cx: &mut TestAppContext) {
+        let stage = rect(20., 30., 100., 80.);
+        let still = warped(cx, stage, 1.);
+        assert_eq!(warps(still, cx), [(stage.scale(2.), 4.)]);
+        let scaled = warped(cx, stage, 2.);
+        assert_eq!(warps(scaled, cx), [(stage.scale(4.), 8.)]);
+    }
+
+    #[crate::test]
+    fn a_warp_stage_past_the_window_edge_is_painted_flat(cx: &mut TestAppContext) {
+        let window = warped(cx, rect(-20., 0., 100., 80.), 1.);
+        assert!(warps(window, cx).is_empty());
+    }
+
+    #[crate::test]
+    fn a_mesh_refused_while_presenting_is_painted_again_without_it(cx: &mut TestAppContext) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = warped(cx, rect(20., 30., 100., 80.), 1.);
+        let platform = cx.test_window(window.into());
+        let presenting = crate::RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        };
+        platform.simulate_active_status_change(true);
+        platform.simulate_frame_request(presenting);
+        platform.simulate_frame_request(presenting);
+        assert_eq!(warps(window, cx).len(), 1);
+        platform.set_awaits_skipped_frames(true);
+        platform.set_skips_draws(true);
+        platform.set_largest_layer_mesh(0);
+        platform.simulate_frame_request(presenting);
+        assert_eq!(warps(window, cx).len(), 1);
+        platform.set_skips_draws(false);
+        platform.simulate_frame_request(crate::RequestFrameOptions::default());
+        assert!(warps(window, cx).is_empty());
     }
 }

@@ -7,12 +7,16 @@ use crate::window::layout::Rect;
 const GENIE_RESPONSE: f64 = 0.2;
 const GENIE_CLOSE_RESPONSE: f64 = 0.17;
 const MESH_PAD: f32 = 2.0;
+
+pub type RowAways = [f64; ROWS + 1];
+
 const BOTTOM_LINK_STAGGER: f64 = 0.75;
 const CLOSE_FADE_SPAN: f64 = 0.4;
 const SHADOW_LEAVES_BY: f64 = 0.08;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardWarp {
+    pub card: Rect,
     pub from: Vec<[f32; 2]>,
     pub to: Vec<[f32; 2]>,
 }
@@ -39,6 +43,7 @@ impl CardWarp {
     pub fn contains(&self, at: [f32; 2]) -> bool {
         let stride = COLUMNS + 1;
         self.to.len() == GRID_POINTS
+            && self.from.len() == GRID_POINTS
             && (0..ROWS).any(|row| {
                 let above = &self.to[row * stride..(row + 1) * stride];
                 let below = &self.to[(row + 1) * stride..(row + 2) * stride];
@@ -54,7 +59,16 @@ impl CardWarp {
                 let edge = |column: usize| {
                     above[column][0] + (below[column][0] - above[column][0]) * along
                 };
-                at[0] >= edge(0) && at[0] <= edge(COLUMNS)
+                let (left, right) = (edge(0), edge(COLUMNS));
+                if right <= left {
+                    return false;
+                }
+                let start = self.from[row * stride];
+                let end = self.from[(row + 1) * stride + COLUMNS];
+                self.card.contains(
+                    start[0] + (end[0] - start[0]) * (at[0] - left) / (right - left),
+                    start[1] + (end[1] - start[1]) * along,
+                )
             })
     }
 }
@@ -98,19 +112,17 @@ pub fn stagger(card: Rect, source: Rect) -> f64 {
     }
 }
 
-pub fn row_aways(card: Rect, source: Rect, t: f64, opening: bool) -> Vec<f64> {
+pub fn row_aways(card: Rect, source: Rect, t: f64, opening: bool) -> RowAways {
     let g = stagger(card, source) * if opening { 1.0 } else { -1.0 };
     let base = if opening {
         GENIE_RESPONSE
     } else {
         GENIE_CLOSE_RESPONSE
     };
-    (0..=ROWS)
-        .map(|r| {
-            let left = PeekSpring::remaining(t, row_response(r as f64 / ROWS as f64, g, base));
-            if opening { left } else { 1.0 - left }
-        })
-        .collect()
+    std::array::from_fn(|r| {
+        let left = PeekSpring::remaining(t, row_response(r as f64 / ROWS as f64, g, base));
+        if opening { left } else { 1.0 - left }
+    })
 }
 
 pub(super) fn mesh_card(g: &StageGeometry) -> Rect {
@@ -121,7 +133,7 @@ pub(super) fn mesh_card(g: &StageGeometry) -> Rect {
     Rect::new(x, y, (right - x).max(1.0), (bottom - y).max(1.0))
 }
 
-pub(super) fn genie_grid_to(card: Rect, target: Rect, aways: &[f64]) -> Vec<[f32; 2]> {
+pub(super) fn genie_grid_to(card: Rect, target: Rect, aways: &RowAways) -> Vec<[f32; 2]> {
     let mut ys: Vec<f32> = aways
         .iter()
         .enumerate()
@@ -137,13 +149,13 @@ pub(super) fn genie_grid_to(card: Rect, target: Rect, aways: &[f64]) -> Vec<[f32
     }
     grid(|k, j| {
         let r = ((k * ROWS as f32).round() as usize).min(ROWS);
-        let a = aways.get(r).copied().unwrap_or(0.0) as f32;
+        let a = aways[r] as f32;
         let from = card.x + j * card.w;
         [from + (target.x + j * target.w - from) * a, ys[r]]
     })
 }
 
-pub fn genie_grid(card: Rect, source: Rect, aways: &[f64]) -> Vec<[f32; 2]> {
+pub fn genie_grid(card: Rect, source: Rect, aways: &RowAways) -> Vec<[f32; 2]> {
     genie_grid_to(card, neck(card, source), aways)
 }
 
@@ -201,10 +213,41 @@ impl PeekMotion {
         };
         let mesh = mesh_card(g);
         let warp = CardWarp {
+            card: g.card,
             from: rest_grid(mesh),
             to: genie_grid_to(mesh, neck(g.card, g.source), &aways),
         };
         (f, Some(warp))
+    }
+
+    pub(super) fn start_genie_close(&mut self, shown: PeekFrame, to: &[[f32; 2]], now: f64) {
+        let Some(g) = self.geometry else {
+            return;
+        };
+        let rest = rest_grid(mesh_card(&g));
+        let from: Vec<[f32; 2]> = rest.iter().map(|p| shown.card.apply_point(*p)).collect();
+        let presented = if to.len() == GRID_POINTS {
+            to
+        } else {
+            &from[..]
+        };
+        let offsets = presented
+            .iter()
+            .zip(&from)
+            .map(|(p, f)| [p[0] - f[0], p[1] - f[1]])
+            .collect();
+        self.genie_close = Some(GenieClose {
+            start: now,
+            card: shown.card,
+            from,
+            offsets,
+            alpha: f64::from(shown.card_alpha),
+            scrim: f64::from(shown.scrim_alpha),
+            chrome: f64::from(shown.chrome_alpha),
+            shadow: f64::from(shown.shadow_alpha),
+        });
+        self.warp.jump(0.0);
+        self.clear_residual();
     }
 
     pub(super) fn closing_genie(
@@ -221,7 +264,7 @@ impl PeekMotion {
             neck(shrink, g.source),
             &rows,
         );
-        let to = funnel
+        let mut to: Vec<[f32; 2]> = funnel
             .iter()
             .enumerate()
             .map(|(i, p)| {
@@ -230,6 +273,9 @@ impl PeekMotion {
                 [p[0] + o[0] * keep, p[1] + o[1] * keep]
             })
             .collect();
+        for i in COLUMNS + 1..to.len() {
+            to[i][1] = to[i][1].max(to[i - COLUMNS - 1][1]);
+        }
         let page = Affine::mapping(g.page, g.rest).then(close.card);
         let least = rows.iter().copied().fold(1.0, f64::min);
         let f = PeekFrame {
@@ -246,6 +292,7 @@ impl PeekMotion {
         (
             f,
             Some(CardWarp {
+                card: shrink,
                 from: close.from.clone(),
                 to,
             }),

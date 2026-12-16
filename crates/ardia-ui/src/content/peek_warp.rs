@@ -1,4 +1,4 @@
-use gpui::{AnyElement, App, IntoElement, MouseButton, Window, div, prelude::*};
+use gpui::{AnyElement, App, MouseButton, Window, div, prelude::*};
 
 use crate::content::peek_motion::CardWarp;
 use crate::content::peek_overlay::PeekSettle;
@@ -83,7 +83,7 @@ pub(super) fn entering_shield(
     settle: PeekSettle,
     emit: Emit,
     dismiss: Msg,
-) -> AnyElement {
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id("peek-entering-shield")
         .debug_selector(|| "peek-entering-shield".into())
@@ -102,5 +102,4 @@ pub(super) fn entering_shield(
             }
             cx.stop_propagation();
         })
-        .into_any_element()
 }
