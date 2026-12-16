@@ -190,6 +190,7 @@ struct GenieClose {
     scrim: f64,
     chrome: f64,
     shadow: f64,
+    radii: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -1645,5 +1646,9 @@ mod tests {
         m.gesture_changed(-0.3, t + 0.03);
         assert_eq!(m.gesture_ended(-0.3, false, t + 0.03), PinchResult::Close);
         assert!((m.toolbar_blend() - drawn).abs() < 1e-3);
+        let (closing, _) = m.shown(t + 0.03);
+        assert_ne!(frame.top_radius, stage().rest_radius);
+        assert_eq!(closing.top_radius, frame.top_radius);
+        assert_eq!(closing.bottom_radius, frame.bottom_radius);
     }
 }

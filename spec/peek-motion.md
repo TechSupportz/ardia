@@ -76,7 +76,8 @@ like Arc and Dia (#3150); Open as Tab lays it out once at the tab's size as it s
   or commits that transaction itself (`scripts/gpui-invariants.test.mjs` checks this).
 - **A mesh that can't be built falls back.** GPUI asks the platform to accept each mesh before it records the group. If
   Core Animation still refuses one, that frame is held, the mesh is turned off for the session and the next frame
-  plays the zoom (`peek_genie_fallbacks`).
+  plays the zoom (`peek_genie_fallbacks`). A frame that only had no drawable for the group is held and tried again as
+  the Genie, because the mesh itself still works.
 - **Presses and pinches follow the funnel.** While the Genie opens, a press or pinch counts as on the card only inside
   the card's shape on screen, without the mesh's transparent rim; a press elsewhere on the stage closes the Peek. The zoom
   and the fade leave the card's buttons clickable throughout.
@@ -94,8 +95,8 @@ like Arc and Dia (#3150); Open as Tab lays it out once at the tab's size as it s
   need a background caller since the prompt is app-modal; a window close that waited on the prompt asks the page again
   after Leave; and a Peek whose site opens in WebKit closes without asking (the ask is Chromium's).
 - **Known limits.** Chrome's own popups, context menus, autofill and IME candidate window are placed by the engine from
-  the page's unscaled position while the page is scaled (a pinch, Open as Tab); at rest it is drawn 1:1, so they line
-  up. Fixing the scaled case needs an engine change (a visual transform in the render widget's view-to-screen
+  the page's unscaled position while the page is scaled. On macOS that includes the Peek at rest, whose page is scaled
+  into the card; on Windows and Linux the resting page is drawn 1:1, so they line up. Fixing the scaled case needs an engine change (a visual transform in the render widget's view-to-screen
   conversions).
 
 ## Failure scenarios

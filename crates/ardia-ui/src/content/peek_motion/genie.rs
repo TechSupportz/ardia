@@ -245,6 +245,7 @@ impl PeekMotion {
             scrim: f64::from(shown.scrim_alpha),
             chrome: f64::from(shown.chrome_alpha),
             shadow: f64::from(shown.shadow_alpha),
+            radii: [shown.top_radius, shown.bottom_radius],
         });
         self.warp.jump(0.0);
         self.clear_residual();
@@ -285,8 +286,8 @@ impl PeekMotion {
             chrome_alpha: close.chrome as f32,
             shadow_alpha: (close.shadow * (1.0 - smooth(mean(&rows) / SHADOW_LEAVES_BY))) as f32,
             scrim_alpha: (close.scrim * PeekSpring::remaining(t, SCRIM_RESPONSE)) as f32,
-            top_radius: g.rest_radius,
-            bottom_radius: g.rest_bottom_radius,
+            top_radius: close.radii[0],
+            bottom_radius: close.radii[1],
             shown_page: page.apply(g.page),
         };
         (
