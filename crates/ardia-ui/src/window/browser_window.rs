@@ -47,7 +47,7 @@ use crate::popovers::extensions::extension_popup;
 use crate::popovers::prompts::close_with_downloads;
 use crate::popovers::toast::toasts;
 use crate::primitives::text_input::{InputEvent, InputStyle, SubmitKind, TextInput};
-use crate::primitives::theme_bridge::{rgba, traffic_light_origin, tucked_traffic_lights};
+use crate::primitives::theme_bridge::{traffic_light_origin, tucked_traffic_lights};
 use crate::sidebar::model::{Sections, clearable, sections};
 use crate::sidebar::{floating_sidebar, tab_strip};
 use crate::store_link::{StoreChange, StoreLink};
@@ -4495,13 +4495,7 @@ impl BrowserWindowView {
             }
             _ => before,
         };
-        if self.full_screen_page().is_some()
-            || self.state.shown_peek(self.window_id.as_str()).is_some()
-            || self
-                .peek_motion
-                .tab()
-                .is_some_and(|tab| shown_now.contains(tab))
-        {
+        if self.full_screen_page().is_some() || self.peek_moves_into(shown_now) {
             return None;
         }
         let native_page = |tab: &TabId| {
@@ -4891,7 +4885,6 @@ impl BrowserWindowView {
         let held = self.settle_switch_hold(window);
         let mut out = HashMap::new();
         let background = self.look.p.card;
-        let page_backdrop: gpui::Hsla = rgba(self.look.treatment.page_backdrop()).into();
         let radius = layout.frame.radius;
         let top = if layout.toolbar > 0.0 { 0.0 } else { radius };
         let corners = SlotCorners {
@@ -4927,10 +4920,7 @@ impl BrowserWindowView {
                 .natives
                 .attach(&tab.id, false, handle, background, window, cx);
             if let Some(view) = &page {
-                view.set_scales_by_layer(tab.live.peek);
-                window.set_native_view_backing(view, tab.live.peek.then_some(page_backdrop));
-            }
-            if let Some(view) = &page {
+                crate::window::peek_stage::back_peek_page(view, tab.live.peek, &self.look, window);
                 self.watch_page_focus(&tab.id, view, window, cx);
             }
             let is_peek = tab.live.peek && !tab.live.fullscreen;
@@ -4982,8 +4972,7 @@ impl BrowserWindowView {
                 self.natives
                     .attach(&retiring_slot, false, retiring, background, window, cx);
             if let Some(view) = &retiring {
-                view.set_scales_by_layer(tab.live.peek);
-                window.set_native_view_backing(view, tab.live.peek.then_some(page_backdrop));
+                crate::window::peek_stage::back_peek_page(view, tab.live.peek, &self.look, window);
             }
             pane.configure(&retiring, !is_peek, hold);
             if retiring.is_some() {
@@ -5902,13 +5891,7 @@ impl BrowserWindowView {
         ui.zoom_bubble = self.site.zoom_bubble;
         ui.snapshot_epoch = window.view_cache_epoch();
         ui.a11y_active = window.is_a11y_active();
-        ui.peek_toolbar_preview = state
-            .shown_peek(self.window_id.as_str())
-            .filter(|_| !page_full)
-            .and_then(|peek| {
-                let blend = self.peek_motion.toolbar_blend();
-                (blend > 0.0).then(|| (peek.tab_id.clone(), blend))
-            });
+        ui.peek_toolbar_preview = self.peek_toolbar_preview(page_full);
         let kept = self.sidebar_state.clone().filter(|_| !layout.sidebar_field);
         let sections = match &kept {
             Some((_, sections)) => Rc::clone(sections),
@@ -6100,8 +6083,7 @@ impl BrowserWindowView {
             .cloned()
             .unwrap_or_else(|| Arc::clone(&browser));
         let drawn_active = drawn.active_tab(self.window_id.as_str()).cloned();
-        let mut sidebar_ui = ui.clone();
-        sidebar_ui.peek_toolbar_preview = None;
+        let sidebar_ui = ui.without_peek_preview();
         let sidebar_chrome = Chrome {
             drag_source: Default::default(),
             state: &drawn,

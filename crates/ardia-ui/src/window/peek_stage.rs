@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use ardia_state::{Action, Topics};
+use ardia_state::{Action, TabId, Topics};
 use gpui::{App, Context, PinchEvent, Window};
 
 use crate::content::peek_motion::{DriveInput, PeekOutcome, PeekPhase, stage_input};
@@ -28,7 +28,46 @@ pub(crate) fn genie_allowed_by(switches: &str) -> bool {
 
 const EMPTY_PAGE_FRAME_MARK: u64 = 1_469_598_103_934_665_603;
 
+#[cfg(target_os = "macos")]
+pub(crate) fn back_peek_page(
+    view: &gpui::NativeView,
+    peek: bool,
+    look: &crate::look::Look,
+    window: &Window,
+) {
+    let color = crate::primitives::theme_bridge::rgba(look.treatment.page_backdrop()).into();
+    view.set_scales_by_layer(peek);
+    window.set_native_view_backing(view, peek.then_some(color));
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn back_peek_page(
+    view: &gpui::NativeView,
+    peek: bool,
+    _: &crate::look::Look,
+    _: &Window,
+) {
+    view.set_scales_by_layer(peek);
+}
+
 impl BrowserWindowView {
+    pub(crate) fn peek_toolbar_preview(&self, page_full: bool) -> Option<(TabId, f32)> {
+        let peek = self
+            .state
+            .shown_peek(self.window_id.as_str())
+            .filter(|_| !page_full)?;
+        let blend = self.peek_motion.toolbar_blend();
+        (blend > 0.0).then(|| (peek.tab_id.clone(), blend))
+    }
+
+    pub(crate) fn peek_moves_into(&self, shown: &[TabId]) -> bool {
+        self.state.shown_peek(self.window_id.as_str()).is_some()
+            || self
+                .peek_motion
+                .tab()
+                .is_some_and(|tab| shown.contains(tab))
+    }
+
     pub(crate) fn drive_peek(
         &mut self,
         layout: &ChromeLayout,
@@ -115,7 +154,7 @@ impl BrowserWindowView {
         Some(PeekShown {
             geometry,
             frame,
-            warp: self.peek_motion.card_mesh(),
+            warp: self.peek_motion.card_warp().cloned(),
             on_pinch: Some(Rc::new(listener)),
             on_settle,
         })

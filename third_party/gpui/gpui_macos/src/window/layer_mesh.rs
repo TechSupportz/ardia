@@ -5,7 +5,7 @@ use objc2::{
     sel,
 };
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     ffi::{CStr, c_char, c_void},
 };
 
@@ -58,6 +58,7 @@ struct Runtime {
 
 thread_local! {
     static RUNTIME: OnceCell<Result<Runtime, &'static str>> = const { OnceCell::new() };
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
     static SCRATCH: RefCell<(Vec<RawVertex>, (u32, u32), Vec<RawFace>)> =
         const { RefCell::new((Vec::new(), (0, 0), Vec::new())) };
 }
@@ -186,7 +187,37 @@ fn runtime() -> Result<Runtime, &'static str> {
 }
 
 pub(super) fn unavailable_reason() -> Option<&'static str> {
+    if REFUSED.get() {
+        return Some("refused");
+    }
     runtime().err()
+}
+
+pub(super) fn refuse(reason: &'static str) {
+    if !REFUSED.replace(true) {
+        log::warn!("layer meshes turned off: {reason}");
+    }
+}
+
+#[cfg(test)]
+pub(super) fn allow_again() {
+    REFUSED.set(false);
+}
+
+fn within_limits(mesh: &gpui::LayerMesh) -> bool {
+    mesh.rows <= MAX_GRID
+        && mesh.columns <= MAX_GRID
+        && mesh.from.iter().all(|from| {
+            in_range(f64::from(from.x), -1., 2.) && in_range(1. - f64::from(from.y), -1., 2.)
+        })
+        && mesh
+            .to
+            .iter()
+            .all(|to| in_range(f64::from(to.x), -4., 5.) && in_range(1. - f64::from(to.y), -4., 5.))
+}
+
+pub(super) fn accepts(mesh: &gpui::LayerMesh) -> bool {
+    unavailable_reason().is_none() && mesh.is_valid() && within_limits(mesh)
 }
 
 fn in_range(value: f64, low: f64, high: f64) -> bool {
@@ -250,7 +281,7 @@ fn build_mesh(
 }
 
 pub(super) fn compile_top_down(mesh: &gpui::LayerMesh) -> Result<CompiledMesh, &'static str> {
-    if !mesh.is_valid() {
+    if !mesh.is_valid() || !within_limits(mesh) {
         return Err("invalid");
     }
     build_mesh(mesh.rows, mesh.columns, |vertices| {
@@ -260,13 +291,6 @@ pub(super) fn compile_top_down(mesh: &gpui::LayerMesh) -> Result<CompiledMesh, &
             let fy = 1. - f64::from(from.y);
             let tx = f64::from(to.x);
             let ty = 1. - f64::from(to.y);
-            if !in_range(fx, -1., 2.)
-                || !in_range(fy, -1., 2.)
-                || !in_range(tx, -4., 5.)
-                || !in_range(ty, -4., 5.)
-            {
-                return Err("invalid");
-            }
             vertices.push(RawVertex {
                 from: [fx, fy],
                 to: [tx, ty, 0.],
@@ -371,5 +395,43 @@ mod tests {
         assert_eq!(apply(layer, 1, 1, &points[..3]), Err("invalid"));
         let far = [([0., 0.], [9., 0.]), points[1], points[2], points[3]];
         assert_eq!(apply(layer, 1, 1, &far), Err("invalid"));
+    }
+
+    fn identity(rows: u32, columns: u32) -> gpui::LayerMesh {
+        let points: std::sync::Arc<[_]> = (0..=rows)
+            .flat_map(|row| {
+                (0..=columns).map(move |column| {
+                    gpui::point(column as f32 / columns as f32, row as f32 / rows as f32)
+                })
+            })
+            .collect();
+        gpui::LayerMesh {
+            rows,
+            columns,
+            from: points.clone(),
+            to: points,
+        }
+    }
+
+    #[test]
+    fn meshes_the_compiler_would_reject_are_not_accepted() {
+        if unavailable_reason().is_some() {
+            return;
+        }
+        assert!(accepts(&identity(36, 4)));
+        assert!(identity(65, 1).is_valid());
+        assert!(!accepts(&identity(65, 1)));
+        let mut far = identity(1, 1);
+        far.to = far.to.iter().map(|p| gpui::point(p.x + 6., p.y)).collect();
+        assert!(far.is_valid());
+        assert!(!accepts(&far));
+    }
+
+    #[test]
+    fn a_refused_mesh_turns_meshes_off() {
+        refuse("test");
+        assert_eq!(unavailable_reason(), Some("refused"));
+        assert!(!accepts(&identity(1, 1)));
+        allow_again();
     }
 }

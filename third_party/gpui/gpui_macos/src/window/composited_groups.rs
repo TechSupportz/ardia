@@ -452,14 +452,30 @@ fn drawable_fits(
         && texture.pixelFormat() == format
 }
 
-pub(super) fn missing_warped_group(scene: &Scene, prepared: &Prepared) -> bool {
-    scene.composited_groups().iter().any(|group| {
-        group.warp.is_some()
-            && !prepared
-                .groups
-                .iter()
-                .any(|ready| ready.group.key == group.key)
-    })
+pub(super) fn missing_warped_group(
+    scene: &Scene,
+    prepared: &Prepared,
+    window: Size<DevicePixels>,
+) -> bool {
+    !scene.groups.is_empty()
+        && scene.composited_groups().iter().any(|group| {
+            group.warp.is_some()
+                && PixelRect::covering(group.bounds, window).is_some()
+                && !prepared
+                    .groups
+                    .iter()
+                    .any(|ready| ready.group.key == group.key)
+        })
+}
+
+pub(super) fn compile_warps(
+    groups: &[PreparedGroup],
+) -> Result<Vec<(u64, layer_mesh::CompiledMesh)>, &'static str> {
+    groups
+        .iter()
+        .filter_map(|prepared| Some((prepared.group.key, prepared.group.warp.as_ref()?)))
+        .map(|(key, warp)| Ok((key, layer_mesh::compile_top_down(&warp.mesh)?)))
+        .collect()
 }
 
 pub(super) fn prepare(
@@ -659,8 +675,9 @@ mod tests {
 
     #[test]
     fn missing_warped_group_detects_skipped_warp_drawables() {
+        let window = size(DevicePixels(200), DevicePixels(200));
         let mut scene = Scene::default();
-        assert!(!missing_warped_group(&scene, &Prepared::none()));
+        assert!(!missing_warped_group(&scene, &Prepared::none(), window));
         let stage = scaled(0., 0., 200., 200.);
         let mesh = LayerMesh {
             rows: 1,
@@ -695,6 +712,45 @@ mod tests {
         scene.pop_group();
         scene.finish();
         assert!(scene.has_composited_groups());
-        assert!(missing_warped_group(&scene, &Prepared::none()));
+        assert!(missing_warped_group(&scene, &Prepared::none(), window));
+    }
+
+    #[test]
+    fn a_warp_outside_the_window_does_not_hold_its_frame() {
+        let stage = scaled(500., 0., 20., 20.);
+        let corners: std::sync::Arc<[_]> =
+            std::sync::Arc::from([point(0., 0.), point(1., 0.), point(0., 1.), point(1., 1.)]);
+        let mut scene = Scene::default();
+        scene.push_warped_group(
+            1.,
+            gpui::GroupWarp {
+                key: 42,
+                stage_bounds: stage,
+                clip_radius: 0.,
+                mesh: LayerMesh {
+                    rows: 1,
+                    columns: 1,
+                    from: corners.clone(),
+                    to: corners,
+                },
+            },
+        );
+        scene.insert_primitive(gpui::Quad {
+            order: 0,
+            border_style: gpui::BorderStyle::Solid,
+            bounds: stage,
+            content_mask: gpui::ContentMask { bounds: stage },
+            background: gpui::red().into(),
+            border_color: gpui::transparent_black(),
+            corner_radii: gpui::Corners::default(),
+            border_widths: gpui::Edges::default(),
+        });
+        scene.pop_group();
+        scene.finish();
+        assert!(scene.has_composited_groups());
+        let narrow = size(DevicePixels(400), DevicePixels(300));
+        assert!(!missing_warped_group(&scene, &Prepared::none(), narrow));
+        let wide = size(DevicePixels(600), DevicePixels(300));
+        assert!(missing_warped_group(&scene, &Prepared::none(), wide));
     }
 }

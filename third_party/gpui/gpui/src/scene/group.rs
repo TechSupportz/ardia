@@ -808,13 +808,19 @@ impl Scene {
     }
 }
 
-impl PaintGroup {
-    fn native_view_ids(&self) -> Vec<NativeViewId> {
+impl Scene {
+    fn shown_native_views(&self, group: &PaintGroup) -> Vec<NativeViewId> {
+        let shown = |view: &PaintNativeView| {
+            self.attached_native_views()
+                .find(|attached| attached.id == view.id)
+                .is_some_and(|attached| attached.hitbox_id == view.hitbox_id)
+        };
         let mut ids = Vec::new();
-        for native in self.natives.iter() {
+        for native in group.natives.iter() {
             if let GroupNative::View(view) = native
                 && view.id != NativeViewId::LIQUID_GLASS
                 && !ids.contains(&view.id)
+                && shown(view)
             {
                 ids.push(view.id);
             }
@@ -869,7 +875,7 @@ impl Scene {
                         vec![key]
                     },
                     native_views: if warp.is_some() {
-                        group.native_view_ids()
+                        self.shown_native_views(group)
                     } else {
                         Vec::new()
                     },
@@ -882,7 +888,7 @@ impl Scene {
     pub fn warps_native_view(&self, id: NativeViewId) -> bool {
         self.groups
             .iter()
-            .any(|group| group.warp.is_some() && group.native_view_ids().contains(&id))
+            .any(|group| group.warp.is_some() && self.shown_native_views(group).contains(&id))
     }
 
     fn composited_candidates(&self) -> impl Iterator<Item = (usize, u64, Bounds<ScaledPixels>)> {
@@ -2941,5 +2947,74 @@ mod tests {
         faded_material(&mut scene, 0.3, effect(0.));
         scene.finish();
         assert!(scene.composited_groups().is_empty());
+    }
+
+    fn identity_warp(stage_bounds: Bounds<ScaledPixels>) -> GroupWarp {
+        let corners: std::sync::Arc<[_]> =
+            std::sync::Arc::from([point(0., 0.), point(1., 0.), point(0., 1.), point(1., 1.)]);
+        GroupWarp {
+            key: 9,
+            stage_bounds,
+            clip_radius: 4.,
+            mesh: crate::LayerMesh {
+                rows: 1,
+                columns: 1,
+                from: corners.clone(),
+                to: corners,
+            },
+        }
+    }
+
+    #[test]
+    fn a_mesh_too_large_to_count_is_invalid() {
+        let mesh = |cells| crate::LayerMesh {
+            rows: cells,
+            columns: cells,
+            from: std::sync::Arc::from([]),
+            to: std::sync::Arc::from([]),
+        };
+        assert!(!mesh(65535).is_valid());
+        assert!(!mesh(u32::MAX).is_valid());
+        assert!(identity_warp(square(0., 10.)).mesh.is_valid());
+    }
+
+    #[test]
+    fn a_moved_snapshot_moves_the_warp_with_its_content() {
+        let mut captured = Scene::default();
+        captured.push_warped_group(1., identity_warp(square(0., 100.)));
+        captured.insert_primitive(opaque(0., 100.));
+        captured.pop_group();
+        let mut scene = Scene::default();
+        scene.replay_snapshot_translated(
+            &captured.into_snapshot(),
+            point(ScaledPixels(200.), ScaledPixels(0.)),
+            square(0., 1000.),
+        );
+        scene.finish();
+        let groups = scene.composited_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].bounds, square(200., 100.));
+    }
+
+    #[test]
+    fn a_warp_leaves_a_view_shown_elsewhere_alone() {
+        let id = NativeViewId::for_test(1);
+        let first = HitboxId::placeholder();
+        let second = first.next();
+        let view = |hitbox| {
+            let mask = ContentMask {
+                bounds: square(0., 50.),
+            };
+            PaintNativeView::new(id, hitbox, square(0., 50.), mask, Hsla::default())
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(view(first));
+        scene.push_warped_group(1., identity_warp(square(0., 100.)));
+        scene.insert_primitive(opaque(0., 100.));
+        scene.insert_primitive(view(second));
+        scene.pop_group();
+        scene.finish();
+        assert!(scene.composited_groups()[0].native_views.is_empty());
+        assert!(!scene.warps_native_view(id));
     }
 }

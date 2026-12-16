@@ -20,7 +20,7 @@ out once at the tab's size as it starts.
   comes back with its tab appears at rest. There the card is the old frame (5.5 % inset, the page filling it under the
   bar, `nativePeekMotion` off in `lib/platformFeatures`), and the page hand-over between hosts (a Mac engine feature)
   is skipped. Pinch isn't there, as before (no trackpad gestures).
-- **Tab-sized layout on macOS (zero reflow on promote).** The card keeps the shape of the rectangle the page will fill as a tab (`peek_geometry`: `tab` is the card minus the toolbar row, the bookmarks bar when it shows and the share bar; `rest` is that shape fitted into the card at one uniform scale `k`). On macOS, `stage_input` lays the Peek page out at `tab` from frame 0 and draws it scaled by `k` inside the card through its container's `CALayer.sublayerTransform`, with `gpui_macos` inverse-mapping mouse, hover, drag and wheel events into the unscaled view. Expanding into a tab (via button, ⌘O or trackpad spread) springs `k → 1.0` with zero viewport resize or reflow. Windows and Linux (which do not layer-scale native views) keep laying out at `rest` at rest and switching to `tab` when promotion starts. Its rounded clip is a mask in pre-`sublayerTransform` coordinates, because Core Animation transforms `layer.mask` by `sublayerTransform`.
+- **Tab-sized layout on macOS (zero reflow on promote).** The card keeps the shape of the rectangle the page will fill as a tab (`peek_geometry`: `tab` is the card minus the toolbar row, the bookmarks bar when it shows and the share bar; `rest` is that shape fitted into the card at one uniform scale `k`). On macOS, `stage_input` lays the Peek page out at `tab` from frame 0 and draws it scaled by `k` inside the card through its container's `CALayer.sublayerTransform`, with `gpui_macos` inverse-mapping mouse, hover, drag and wheel events into the unscaled view. Expanding into a tab (via button, ⌘O or trackpad spread) springs `k → 1.0` with zero viewport resize or reflow, except when the source tab shows its share bar: the Peek tab has none, so the page grows by the bar's height as that room closes. Windows and Linux (which do not layer-scale native views) keep laying out at `rest` at rest and switching to `tab` when promotion starts. Its rounded clip is a mask in pre-`sublayerTransform` coordinates, because Core Animation transforms `layer.mask` by `sublayerTransform`.
 - **Hand-over.** Open as Tab keeps the Peek's host mounted (`state/peek/donors.ts`) until the tab's own host has the
   page: the tab's `ArdiaWebView` adopts it straight from the Peek's (`takeTransferredTab`, same window, once it has a
   size), leaving the page view in the window throughout, so Chrome sees no hide, no resize and no reload. The Peek's host
@@ -28,7 +28,7 @@ out once at the tab's size as it starts.
   alone; its empty container is hidden in the same Core Animation commit as the adoption. If the tab's host never takes
   it within a second, the old park-and-take path runs.
 - **Chrome fades on its own.** The card's bar, backdrop and rims follow the card's scale but fade by their own curve.
-- **The toolbar fades continuously to the tab's colour as the card grows.** As the card spreads toward tab size (live during a trackpad pinch spread, reversing cleanly if you pinch back, and springing during button/⌘O promote), `PeekMotion::toolbar_blend()` drives `ChromeUi::peek_toolbar_preview` in 1:1 lockstep with the card expansion, blending the toolbar fill, bookmarks bar fill, active tab strip chip, and URL bar/icon ink smoothly from the underlying tab's palette to the Peek tab's palette so the colour is already right when the tab takes over.
+- **The toolbar fades continuously to the tab's colour as the card grows.** As the card spreads toward tab size (live during a trackpad pinch spread, reversing cleanly if you pinch back, and springing during button/⌘O promote), `PeekMotion::toolbar_blend()` drives `ChromeUi::peek_toolbar_preview` in 1:1 lockstep with the card expansion (and fades back if Escape closes a half-spread card), blending the toolbar fill, bookmarks bar fill, active tab strip chip, and URL bar/icon ink smoothly from the underlying tab's palette to the Peek tab's palette so the colour is already right when the tab takes over.
 - **Pinch stays inside the window.** The spread follows the fingers up to 80 % of the way, then eases into exactly the
   tab's size with no overshoot; the card is clipped to the content area with its corner radius.
 - **Genie, both ways.** Each mesh row moves straight between its place on the card and its place in the link's
@@ -70,9 +70,14 @@ out once at the tab's size as it starts.
   takes the page's frame, scale, mask, fade and mesh because it lives in the same container, and it goes when the Peek
   becomes a tab.
 - **The landing commits whole.** A frame that changes native views outside gesture mode presents with the Core Animation
-  transaction, then `draw_scene` flushes that transaction before the layer goes back to presenting on its own. Without
-  the flush the layer could lose the landing frame while the warped card's layer was already gone, and nothing redrew for
-  about 200 ms. Under CPU load that was 10 of 200 recorded openings, and 0 of 197 with the flush.
+  transaction, so the page, the card's layer and the GPUI frame land together when AppKit commits. GPUI never flushes
+  or commits that transaction itself (`scripts/gpui-invariants.test.mjs` checks this).
+- **A mesh that can't be built falls back.** GPUI asks the platform to accept each mesh before it records the group. If
+  Core Animation still refuses one, that frame is held, the mesh is turned off for the session and the next frame
+  plays the zoom (`peek_genie_fallbacks`).
+- **Presses and pinches follow the funnel.** While the Genie opens, a press or pinch counts as on the card only inside
+  the shape on screen; a press elsewhere on the stage closes the Peek. The zoom and the fade leave the card's buttons
+  clickable throughout.
 - **Source.** The page script reports the click point, not the link's bounds, so the Genie targets a 28 × 18 pt
   rectangle centred on that point, widened to 12 % of the card.
 - **Test keys.** `ARDIA_TEST=peekMesh=unavailable|throws`, `peekReady=never`, `peekReduceMotion`, `peekSlow=<n>`;

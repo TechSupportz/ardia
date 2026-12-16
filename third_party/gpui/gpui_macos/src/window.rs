@@ -1341,6 +1341,28 @@ impl MacWindowState {
         )
     }
 
+    fn frame_pixels(
+        &self,
+        acquired: Option<&objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>>,
+    ) -> Option<Size<DevicePixels>> {
+        acquired
+            .map(|acquired| {
+                let texture = objc2_quartz_core::CAMetalDrawable::texture(acquired);
+                size(
+                    DevicePixels(objc2_metal::MTLTexture::width(&*texture) as i32),
+                    DevicePixels(objc2_metal::MTLTexture::height(&*texture) as i32),
+                )
+            })
+            .or_else(|| self.renderer.supplied_drawable_size())
+            .or_else(|| {
+                let drawable_size = self.renderer.layer()?.drawableSize();
+                Some(size(
+                    DevicePixels(drawable_size.width as i32),
+                    DevicePixels(drawable_size.height as i32),
+                ))
+            })
+    }
+
     pub(super) fn can_draw_acquired(
         &mut self,
         drawable: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
@@ -2123,9 +2145,22 @@ impl MacWindow {
                 };
                 (drawable, composited, self.0.lock())
             };
-        if !this.renderer.records_frames()
-            && composited_groups::missing_warped_group(scene, &composited)
-        {
+        let acquired = match &drawable {
+            frame_drawable::FrameDrawable::Acquired(acquired) => Some(&**acquired),
+            _ => None,
+        };
+        let compiled_meshes = if this.renderer.records_frames() {
+            Some(Vec::new())
+        } else if this.frame_pixels(acquired).is_some_and(|pixels| {
+            composited_groups::missing_warped_group(scene, &composited, pixels)
+        }) {
+            None
+        } else {
+            composited_groups::compile_warps(&composited.groups)
+                .inspect_err(|reason| layer_mesh::refuse(reason))
+                .ok()
+        };
+        let Some(compiled_meshes) = compiled_meshes else {
             drop(composited);
             drop(drawable);
             if onset {
@@ -2140,8 +2175,8 @@ impl MacWindow {
             this.unpresented_frames = this.unpresented_frames.saturating_add(1);
             this.layouts_held_for_present += 1;
             return false;
-        }
-        native_view_layout.apply_composited(&this, scene, &composited.groups);
+        };
+        native_view_layout.apply_composited(&this, scene, &composited.groups, compiled_meshes);
         native_view_layout.set_traffic_light(this.traffic_light_requests.for_frame());
         if this.in_frame_callback
             && let Some(metal_frames) = &metal_frames
@@ -2164,9 +2199,6 @@ impl MacWindow {
             return drew;
         }
         let drew = self.present_and_place(this, drawable, scene, native_view_layout);
-        if drew && !onset {
-            objc2_quartz_core::CATransaction::flush();
-        }
         let mut this = self.0.lock();
         if onset {
             this.frame_drawable_discarded = !drew;
@@ -2211,22 +2243,9 @@ impl MacWindow {
             if frame_format.is_some_and(|format| format != main.pixelFormat()) {
                 return Vec::new();
             }
-            let window = frame_size
-                .map(|acquired| {
-                    let texture = objc2_quartz_core::CAMetalDrawable::texture(&**acquired);
-                    size(
-                        DevicePixels(objc2_metal::MTLTexture::width(&*texture) as i32),
-                        DevicePixels(objc2_metal::MTLTexture::height(&*texture) as i32),
-                    )
-                })
-                .or_else(|| this.renderer.supplied_drawable_size())
-                .unwrap_or_else(|| {
-                    let drawable_size = main.drawableSize();
-                    size(
-                        DevicePixels(drawable_size.width as i32),
-                        DevicePixels(drawable_size.height as i32),
-                    )
-                });
+            let Some(window) = this.frame_pixels(frame_size.map(|acquired| &**acquired)) else {
+                return Vec::new();
+            };
             let scale_factor = f64::from(this.scale_factor());
             this.composited_groups
                 .layers_for(groups, &main, scale_factor, window)
@@ -3318,6 +3337,10 @@ impl PlatformWindow for MacWindow {
 
     fn layer_mesh_available(&self) -> bool {
         layer_mesh::unavailable_reason().is_none()
+    }
+
+    fn accepts_layer_mesh(&self, mesh: &gpui::LayerMesh) -> bool {
+        layer_mesh::accepts(mesh)
     }
 
     fn wake_native_view_behind(&self, id: gpui::NativeViewId, behind: gpui::NativeViewId) -> bool {

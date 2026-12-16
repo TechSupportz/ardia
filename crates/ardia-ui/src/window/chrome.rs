@@ -48,6 +48,13 @@ impl ChromeUi {
         self.scale_bits = window.scale_factor().to_bits();
         self
     }
+
+    pub fn without_peek_preview(&self) -> Self {
+        ChromeUi {
+            peek_toolbar_preview: None,
+            ..self.clone()
+        }
+    }
 }
 
 pub struct Chrome<'a> {

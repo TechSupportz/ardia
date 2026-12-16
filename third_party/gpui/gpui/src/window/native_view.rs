@@ -163,7 +163,13 @@ pub struct LayerMesh {
 impl LayerMesh {
     #[allow(missing_docs)]
     pub fn is_valid(&self) -> bool {
-        let count = ((self.rows + 1) * (self.columns + 1)) as usize;
+        let side = |cells: u32| usize::try_from(cells).ok()?.checked_add(1);
+        let Some(count) = side(self.rows)
+            .zip(side(self.columns))
+            .and_then(|(rows, columns)| rows.checked_mul(columns))
+        else {
+            return false;
+        };
         self.rows > 0
             && self.columns > 0
             && self.from.len() == count
@@ -173,6 +179,15 @@ impl LayerMesh {
                 .iter()
                 .chain(self.to.iter())
                 .all(|point| point.x.is_finite() && point.y.is_finite())
+    }
+}
+
+fn snapped_layout(bounds: Bounds<Pixels>, scale_factor: f32) -> Bounds<ScaledPixels> {
+    let snapped = |value: Pixels| ScaledPixels((value.0 * scale_factor).round());
+    let length = |value: Pixels| snapped(value.max(Pixels::ZERO));
+    Bounds {
+        origin: crate::point(snapped(bounds.origin.x), snapped(bounds.origin.y)),
+        size: crate::size(length(bounds.size.width), length(bounds.size.height)),
     }
 }
 
@@ -189,6 +204,7 @@ pub(crate) struct NativeViewState {
     shown_hitbox: Cell<Option<(HitboxId, usize)>>,
     corner_radii: Cell<Corners<Pixels>>,
     hole_radii: Cell<Corners<Pixels>>,
+    #[cfg(target_os = "macos")]
     backing: Cell<Option<Hsla>>,
     /// The hitbox of the element that holds the shown occurrence, which a
     /// position in a rounded corner sees through along with the view.
@@ -233,6 +249,7 @@ impl NativeView {
             shown_hitbox: Cell::new(None),
             corner_radii: Cell::new(Corners::default()),
             hole_radii: Cell::new(Corners::default()),
+            #[cfg(target_os = "macos")]
             backing: Cell::new(None),
             holder_hitbox: Cell::new(None),
             reserved_actions: RefCell::default(),
@@ -268,6 +285,7 @@ impl NativeView {
         });
     }
 
+    #[cfg(target_os = "macos")]
     #[allow(missing_docs)]
     pub fn backing(&self) -> Option<Hsla> {
         self.0.backing.get()
@@ -390,7 +408,7 @@ impl Element for NativeViewElement {
         if let Some(transform) = transform {
             let scale_factor = window.scale_factor();
             let layout = if area.is_some() {
-                window.snap_bounds(bounds)
+                snapped_layout(bounds, scale_factor)
             } else {
                 bounds.scale(scale_factor)
             };
@@ -444,17 +462,7 @@ impl Element for NativeViewElement {
         let (bounds, layout_size, scale, axis_scale) =
             match window.next_frame.scene.paint_transform() {
                 Some(transform) => {
-                    let scale_factor = window.scale_factor();
-                    let layout = Bounds {
-                        origin: crate::point(
-                            ScaledPixels((bounds.origin.x.0 * scale_factor).round()),
-                            ScaledPixels((bounds.origin.y.0 * scale_factor).round()),
-                        ),
-                        size: crate::size(
-                            ScaledPixels((bounds.size.width.0 * scale_factor).round().max(0.)),
-                            ScaledPixels((bounds.size.height.0 * scale_factor).round().max(0.)),
-                        ),
-                    };
+                    let layout = snapped_layout(bounds, window.scale_factor());
                     let scales = transform.scale();
                     let (scale, axis_scale) = if transform.is_uniform() {
                         (scales.x, unscaled)
@@ -857,6 +865,7 @@ impl Window {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[allow(missing_docs)]
     pub fn set_native_view_backing(&self, view: &NativeView, color: Option<Hsla>) {
         if view.0.window == self.handle && view.0.backing.replace(color) != color {
@@ -868,6 +877,10 @@ impl Window {
     #[allow(missing_docs)]
     pub fn layer_mesh_available(&self) -> bool {
         self.platform_window.layer_mesh_available()
+    }
+
+    pub(super) fn accepts_layer_mesh(&self, mesh: &LayerMesh) -> bool {
+        mesh.is_valid() && self.platform_window.accepts_layer_mesh(mesh)
     }
 
     #[allow(missing_docs)]

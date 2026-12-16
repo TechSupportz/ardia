@@ -1476,7 +1476,10 @@ impl Scene {
                 PaintOperation::Primitive(Primitive::Group(_)) => {}
                 PaintOperation::StartGroup(alpha) => self.push_group(*alpha),
                 PaintOperation::StartWarpedGroup(alpha, warp) => {
-                    self.push_warped_group(*alpha, (**warp).clone())
+                    let mut warp = (**warp).clone();
+                    warp.stage_bounds = transform.bounds(warp.stage_bounds);
+                    warp.clip_radius = transform.length(ScaledPixels(warp.clip_radius)).0;
+                    self.push_warped_group(*alpha, warp)
                 }
                 PaintOperation::EndGroup => self.pop_group(),
                 PaintOperation::Primitive(primitive) => {

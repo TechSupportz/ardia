@@ -1019,6 +1019,7 @@ pub(super) struct Layout {
     glass: GlassLayout,
     effects: EffectLayout,
     composited: CompositedLayout,
+    compiled_meshes: Vec<(u64, super::layer_mesh::CompiledMesh)>,
     scale_factor: f64,
     gpui_frame: [f64; 4],
     pub(super) gesture_started: Option<f64>,
@@ -1099,10 +1100,12 @@ impl Layout {
         state: &MacWindowState,
         scene: &Scene,
         composited: &[PreparedGroup],
+        compiled_meshes: Vec<(u64, super::layer_mesh::CompiledMesh)>,
     ) {
         if composited.is_empty() {
             return;
         }
+        self.compiled_meshes = compiled_meshes;
         let containers = CompositedLayout::new(
             composited,
             self.scale_factor,
@@ -1310,6 +1313,7 @@ pub(super) fn plan_layout(
             glass,
             effects,
             composited: containers,
+            compiled_meshes: Vec::new(),
             scale_factor,
             gpui_frame,
             ..Layout::default()
@@ -1382,6 +1386,7 @@ pub(super) fn plan_layout(
         glass,
         effects,
         composited: containers,
+        compiled_meshes: Vec::new(),
         scale_factor,
         gpui_frame,
         gesture_started: None,
@@ -1457,15 +1462,8 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
         .material_order
         .take()
         .unwrap_or_else(|| layout.material_order());
-    let mut compiled_meshes = Vec::new();
-    for container in &layout.composited.containers {
-        if let Some(warp) = &container.warp {
-            match super::layer_mesh::compile_top_down(&warp.mesh) {
-                Ok(compiled) => compiled_meshes.push((container.key, compiled)),
-                Err(reason) => log::warn!("composited group mesh not shown: {reason}"),
-            }
-        }
-    }
+    let compiled_meshes = std::mem::take(&mut layout.compiled_meshes);
+    let mut restyled = Vec::new();
     let (native_window, gpui_view, placements, shown, warped_above, glass, effects, fullscreen) = {
         let mut lock = window_state.lock();
         if !layout.placements.is_empty() {
@@ -1497,6 +1495,9 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
                 attached.mesh = next_mesh.clone();
                 attached.stage_clip = next_stage_clip;
                 attached.applied_corner_radii = corner_radii;
+                if attached.corner_radii != corner_radii {
+                    restyled.push(id);
+                }
                 attached.placed_while_away = !attached.is_in_container();
                 let was_warming = attached.warming;
                 attached.warming = still_warming(was_warming, placement.as_ref());
@@ -1780,6 +1781,9 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
     // A view that GPUI focused while it was hidden can take keyboard input now.
     if placed_any || restacked {
         reconcile_first_responder(window_state);
+    }
+    for id in restyled {
+        update_corner_radius(window_state, id, None);
     }
 }
 
@@ -3242,7 +3246,11 @@ unsafe fn moved_native_event(
                 } else {
                     msg_send![event, clickCount]
                 };
-                let pressure: f32 = msg_send![event, pressure];
+                let pressure: f32 = if event_type == NSEventType::MouseMoved {
+                    0.
+                } else {
+                    msg_send![event, pressure]
+                };
                 let rebuilt: Option<Retained<AnyObject>> = msg_send![
                     class!(NSEvent),
                     mouseEventWithType: event_type,

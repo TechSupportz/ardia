@@ -8081,8 +8081,7 @@ impl Window {
         } else {
             alpha.clamp(0., 1.)
         };
-        if self.next_frame.scene.is_capturing() || !mesh.is_valid() || !self.layer_mesh_available()
-        {
+        if self.next_frame.scene.is_capturing() || !self.accepts_layer_mesh(&mesh) {
             return self.with_element_opacity(Some(alpha), f);
         }
         let stage_bounds = self.snap_bounds(stage_bounds);
