@@ -78,6 +78,7 @@ mod macos {
 
     thread_local! {
         static PAGE_KEYS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static PAGE_WHEELS: RefCell<Vec<(f64, f64)>> = const { RefCell::new(Vec::new()) };
         static DRAG_PASTEBOARD: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
         static PAGE_DROPS: Cell<usize> = const { Cell::new(0) };
         static PAGE_GESTURES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
@@ -174,6 +175,7 @@ mod macos {
         hosted_window_presents_pinches_over_the_page_beneath_like_its_own();
         a_gesture_delivered_during_dispatch_is_dropped_without_deadlock();
         hosted_window_scales_and_fades_the_page_beneath();
+        a_wheel_scrolls_a_layer_scaled_page_where_it_is_drawn();
         hosted_window_leaves_a_full_screen_page_to_its_window();
         a_native_fullscreen_window_uses_an_opaque_backdrop();
         a_native_fullscreen_window_keeps_behind_window_effects_opaque();
@@ -1107,9 +1109,18 @@ mod macos {
                     sel!(keyDown:),
                     page_key_down as extern "C" fn(_, Sel, *mut AnyObject),
                 );
+                builder.add_method(
+                    sel!(scrollWheel:),
+                    page_scroll_wheel as extern "C" fn(_, Sel, *mut AnyObject),
+                );
             }
             builder.register()
         })
+    }
+
+    extern "C" fn page_scroll_wheel(_: &AnyObject, _: Sel, event: *mut AnyObject) {
+        let at: Point = unsafe { msg_send![event, locationInWindow] };
+        PAGE_WHEELS.with_borrow_mut(|wheels| wheels.push((at.x, at.y)));
     }
 
     extern "C" fn accepts_first_responder(_: &AnyObject, _: Sel) -> Bool {
@@ -1765,6 +1776,48 @@ mod macos {
         }
     }
 
+    fn scroll_event_at(window: &AnyObject, at: Point) -> Retained<AnyObject> {
+        const WINDOW_NUMBER: u32 = 51;
+        const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+        unsafe extern "C" {
+            fn CGEventCreateScrollWheelEvent2(
+                source: *mut c_void,
+                units: u32,
+                wheel_count: u32,
+                wheel1: i32,
+                wheel2: i32,
+                wheel3: i32,
+            ) -> *mut CGEvent;
+            fn CGEventSetIntegerValueField(event: *mut CGEvent, field: u32, value: i64);
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+        unsafe {
+            let symbol = dlsym(RTLD_DEFAULT, c"CGEventSetWindowLocation".as_ptr());
+            assert!(!symbol.is_null(), "macOS places events in windows");
+            let set_window_location = std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut CGEvent, Point),
+            >(symbol);
+            let window_number: isize = msg_send![window, windowNumber];
+            let frame: Rect = msg_send![window, frame];
+            let scroll = CGEventCreateScrollWheelEvent2(ptr::null_mut(), 0, 1, -3, 0, 0);
+            CGEventSetIntegerValueField(scroll, WINDOW_NUMBER, window_number as i64);
+            set_window_location(
+                scroll,
+                Point {
+                    x: at.x,
+                    y: frame.height - at.y,
+                },
+            );
+            let event: *mut AnyObject = msg_send![class!(NSEvent), eventWithCGEvent: scroll];
+            CFRelease(scroll);
+            let event = Retained::retain(event).expect("a scroll event");
+            let placed: Point = msg_send![&*event, locationInWindow];
+            assert_eq!((placed.x, placed.y), (at.x, at.y));
+            event
+        }
+    }
+
     fn scroll_event() -> Retained<AnyObject> {
         unsafe extern "C" {
             fn CGEventCreateScrollWheelEvent2(
@@ -1785,8 +1838,12 @@ mod macos {
     }
 
     fn plain_host_window() -> Retained<AnyObject> {
+        numbered_host_window(class!(NSWindow))
+    }
+
+    fn numbered_host_window(class: &AnyClass) -> Retained<AnyObject> {
         unsafe {
-            let window: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+            let window: *mut AnyObject = msg_send![class, alloc];
             let window: *mut AnyObject = msg_send![
                 window,
                 initWithContentRect: Rect { x: 0., y: 0., width: 800., height: 600. },
@@ -2052,6 +2109,61 @@ mod macos {
     const IDENTITY: Transform3D = Transform3D([
         1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
     ]);
+
+    fn a_wheel_scrolls_a_layer_scaled_page_where_it_is_drawn() {
+        let platform = MacPlatform::new_attached();
+        let host_window = numbered_host_window(forwarding_window_class());
+        let (window, _) = open_hosted(&platform, 57, &host_window, None);
+        unsafe {
+            let _: () = msg_send![&*host_window, setAlphaValue: 0.0_f64];
+            let _: () = msg_send![&*host_window, orderBack: ptr::null_mut::<AnyObject>()];
+        }
+        let page: Retained<AnyObject> = unsafe { msg_send![page_class(), new] };
+        let page_id = NativeViewId::for_test(19);
+        let attachment =
+            unsafe { window.attach_native_view(page_id, NonNull::from(&*page).cast::<c_void>()) }
+                .expect("native views attach to hosted windows");
+        window.on_hit_test_native_view(Box::new(move |_| Some(page_id)));
+        let scale_factor = window.scale_factor();
+        let device = |points: f32| ScaledPixels(points * scale_factor);
+        let mut scaled_page = page_view(
+            19,
+            Bounds {
+                origin: point(device(300.), device(225.)),
+                size: size(device(200.), device(150.)),
+            },
+        );
+        scaled_page.layout_size = size(device(400.), device(300.));
+        scaled_page.scale = 0.5;
+        scaled_page.scales_by_layer = true;
+        let mut scene = Scene::default();
+        scene.insert_primitive(scaled_page);
+        scene.finish();
+        window.draw(&scene);
+
+        for ((x, y), reached) in [
+            ((400., 300.), (400., 300.)),
+            ((350., 280.), (300., 260.)),
+            ((310., 235.), (220., 170.)),
+            ((490., 365.), (580., 430.)),
+        ] {
+            PAGE_WHEELS.take();
+            let wheel = scroll_event_at(&host_window, Point { x, y });
+            let _: () = unsafe { msg_send![&*host_window, sendEvent: &*wheel] };
+            assert_eq!(
+                PAGE_WHEELS.take(),
+                [reached],
+                "a wheel at ({x}, {y}) scrolls the scaled page where it is drawn"
+            );
+        }
+
+        drop(attachment);
+        drop(window);
+        run_main_queue(0.1);
+        unsafe {
+            let _: () = msg_send![&*host_window, close];
+        }
+    }
 
     fn hosted_window_scales_and_fades_the_page_beneath() {
         let platform = MacPlatform::new_attached();

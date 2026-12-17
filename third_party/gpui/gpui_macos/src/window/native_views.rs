@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use std::{
     any::Any,
     cell::RefCell,
-    ffi::c_void,
+    ffi::{c_char, c_void},
     ptr::{self, NonNull},
     rc::{Rc, Weak},
     sync::OnceLock,
@@ -3186,6 +3186,7 @@ const CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
 const CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const CG_MOUSE_EVENT_SUBTYPE: u32 = 7;
+const CG_EVENT_WINDOW_NUMBER: u32 = 51;
 const CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER: u32 = 91;
 const CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE: u32 = 92;
 
@@ -3195,6 +3196,18 @@ unsafe extern "C" {
     fn CGEventSetIntegerValueField(event: *mut OpaqueCGEvent, field: u32, value: i64);
     fn CGEventSetLocation(event: *mut OpaqueCGEvent, location: NSPoint);
     fn CFRelease(cf: *const c_void);
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+type SetWindowLocation = unsafe extern "C" fn(*mut OpaqueCGEvent, NSPoint);
+
+fn set_window_location() -> Option<SetWindowLocation> {
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+    static SYMBOL: OnceLock<Option<SetWindowLocation>> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let symbol = dlsym(RTLD_DEFAULT, c"CGEventSetWindowLocation".as_ptr());
+        (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, SetWindowLocation>(symbol))
+    })
 }
 
 fn primary_screen_top() -> f64 {
@@ -3291,6 +3304,7 @@ unsafe fn moved_native_event(
                 Some(mapped.unwrap_or(rebuilt))
             }
             NSEventType::ScrollWheel => {
+                let set_window_location = set_window_location()?;
                 let original_cg: *const OpaqueCGEvent = msg_send![event, CGEvent];
                 if original_cg.is_null() {
                     return None;
@@ -3308,6 +3322,12 @@ unsafe fn moved_native_event(
                     copy,
                     NSPoint::new(screen_rect.origin.x, top - screen_rect.origin.y),
                 );
+                CGEventSetIntegerValueField(copy, CG_EVENT_WINDOW_NUMBER, window_number as i64);
+                let window_frame: NSRect = msg_send![window, frame];
+                set_window_location(
+                    copy,
+                    NSPoint::new(window_point.x, window_frame.size.height - window_point.y),
+                );
                 CGEventSetIntegerValueField(
                     copy,
                     CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER,
@@ -3322,15 +3342,12 @@ unsafe fn moved_native_event(
                     msg_send![class!(NSEvent), eventWithCGEvent: copy];
                 CFRelease(copy.cast());
                 let mapped = mapped?;
-                let original_window: *mut AnyObject = msg_send![event, window];
-                let mapped_window: *mut AnyObject = msg_send![&*mapped, window];
-                if original_window.is_null()
-                    || ptr::eq(mapped_window, window as *const AnyObject as *mut AnyObject)
-                {
-                    Some(mapped)
-                } else {
-                    None
-                }
+                let mapped_window: *const AnyObject = msg_send![&*mapped, window];
+                let landed: NSPoint = msg_send![&*mapped, locationInWindow];
+                (ptr::eq(mapped_window, window)
+                    && (landed.x - window_point.x).abs() <= 1.
+                    && (landed.y - window_point.y).abs() <= 1.)
+                    .then_some(mapped)
             }
             _ => None,
         }
