@@ -38,6 +38,15 @@ object SystemSnapshots {
                 )
             }
         val targets = snapshot.devicesThatReceiveTabs(profile.syncId).map { SystemDevice(it.id, it.name, it.kind) }
+        val shareSpaces = (listOf(profile) + snapshot.profiles.filter { it.syncId != profile.syncId })
+            .asSequence()
+            .map { space ->
+                val receivers = snapshot.devicesThatReceiveTabs(space.syncId).map { SystemDevice(it.id, it.name, it.kind) }
+                SystemShareSpace(space.syncId, space.name, receivers)
+            }
+            .filter { it.id == profile.syncId || it.targets.isNotEmpty() }
+            .take(64)
+            .toList()
         return SystemSnapshot(
             isSyncEnabled = true,
             macTabs = macs,
@@ -45,6 +54,8 @@ object SystemSnapshots {
             gradient = if (colorChoice == null) profile.theme?.colors.orEmpty() else emptyList(),
             darkGradient = if (colorChoice == null) profile.theme?.darkColors else null,
             color = colorChoice ?: profile.color,
+            selectedSpaceId = profile.syncId,
+            shareSpaces = shareSpaces,
         )
     }
 }

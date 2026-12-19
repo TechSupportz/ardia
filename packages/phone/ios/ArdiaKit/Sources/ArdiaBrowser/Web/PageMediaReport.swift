@@ -22,6 +22,7 @@ public struct PageMediaReport: Equatable, Sendable {
   public var inPictureInPicture: Bool
   public var isFullscreen: Bool
   public var plays: Int
+  public var playback: Int
   public var keepsPlaying: Bool?
 
   public static let longestText = 200
@@ -30,7 +31,7 @@ public struct PageMediaReport: Equatable, Sendable {
   public static let fastestRate: Double = 16
   public static let mostPlays = 1_000_000
 
-  public init(token: String, state: State, hasVideo: Bool = false, title: String = "", artist: String = "", artworkURL: String? = nil, duration: Double? = nil, position: Double = 0, rate: Double = 1, canPrevious: Bool = false, canNext: Bool = false, canPictureInPicture: Bool = false, inPictureInPicture: Bool = false, isFullscreen: Bool = false, plays: Int = 0, keepsPlaying: Bool? = nil) {
+  public init(token: String, state: State, hasVideo: Bool = false, title: String = "", artist: String = "", artworkURL: String? = nil, duration: Double? = nil, position: Double = 0, rate: Double = 1, canPrevious: Bool = false, canNext: Bool = false, canPictureInPicture: Bool = false, inPictureInPicture: Bool = false, isFullscreen: Bool = false, plays: Int = 0, playback: Int = 0, keepsPlaying: Bool? = nil) {
     self.token = token
     self.state = state
     self.hasVideo = hasVideo
@@ -46,6 +47,7 @@ public struct PageMediaReport: Equatable, Sendable {
     self.inPictureInPicture = inPictureInPicture
     self.isFullscreen = isFullscreen
     self.plays = plays
+    self.playback = playback
     self.keepsPlaying = keepsPlaying
   }
 
@@ -71,6 +73,7 @@ public struct PageMediaReport: Equatable, Sendable {
       inPictureInPicture: flag(fields["inPictureInPicture"]),
       isFullscreen: flag(fields["isFullscreen"]),
       plays: Int(min(max(finite(fields["plays"]) ?? 0, 0), Double(mostPlays))),
+      playback: finite(fields["playback"]).flatMap { $0 >= 1 && $0 <= Double(Int32.max) && $0.rounded(.down) == $0 ? Int($0) : nil } ?? 0,
       keepsPlaying: setting(fields["keepsPlaying"])
     )
   }

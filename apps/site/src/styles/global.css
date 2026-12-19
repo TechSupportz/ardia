@@ -221,28 +221,6 @@ h3 {
   line-height: 1.4;
 }
 
-.kicker {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  color: var(--ink-2);
-  margin-bottom: 20px;
-}
-
-.kicker::before {
-  content: "";
-  width: 18px;
-  height: 12px;
-  margin-top: 0.18em;
-  border-radius: 55% 45% 60% 40% / 60% 50% 50% 40%;
-  background-color: var(--dab, var(--sun));
-  background-image: var(--impasto);
-  background-size: 120px;
-  background-blend-mode: soft-light;
-  transform: rotate(-8deg);
-  flex: none;
-}
-
 .bits {
   display: flex;
   flex-wrap: wrap;

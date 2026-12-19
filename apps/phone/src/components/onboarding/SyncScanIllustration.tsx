@@ -1,5 +1,5 @@
 import { StyleSheet, View } from "react-native";
-import Animated, { FadeIn, FadeOut, withSpring } from "react-native-reanimated";
+import Animated, { FadeIn, ReduceMotion, FadeOut, withSpring } from "react-native-reanimated";
 import Svg, { Path } from "react-native-svg";
 import { tileGradient } from "../../lib/favicon";
 import { linearGradientCss } from "../../lib/gradient";
@@ -61,8 +61,8 @@ function MacWindowSketch() {
 
 function PhoneSketch({ connected }: { connected: boolean }) {
   const reduceMotion = useReduceMotion();
-  const entering = reduceMotion ? FadeIn.duration(tabsMotion.fade) : scaledIn;
-  const exiting = reduceMotion ? FadeOut.duration(tabsMotion.fade) : scaledOut;
+  const entering = reduceMotion ? FadeIn.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never) : scaledIn;
+  const exiting = reduceMotion ? FadeOut.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never) : scaledOut;
   const screen = connected ? { experimental_backgroundImage: linearGradientCss(tileGradient(PROFILE_COLORS.plum.swatch), false, 1, 1) } : { backgroundColor: syncSketch.phoneScreen };
   return (
     <View testID="syncSketchPhone" style={styles.phone}>

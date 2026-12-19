@@ -1,12 +1,11 @@
-import { Appearance, useColorScheme } from "react-native";
+import { Appearance, Platform, useColorScheme } from "react-native";
 import { create } from "zustand";
 import { appearanceSummary, appliedDark, chromeStyle, macLookOf, materialDarkScheme, preferredScheme, type ChromeStyle, type PreferredScheme } from "../../lib/appearance";
 import type { Design } from "../../lib/design";
 import { activeCustomLook, themedScheme, type CustomLook } from "../../lib/profileLook";
 import { overrideColorScheme, overridePageScheme } from "../../platform/look";
 import { useReduceTransparency } from "../app/systemLook";
-import { syncData, useSync } from "../sync/store";
-import { shownProfile } from "../sync/syncRules";
+import { shownSpace, syncData, useSync } from "../sync/store";
 import { currentPreferences, usePreferences } from "./store";
 import { currentCustomTheme, useThemeDraft } from "./themeDraft";
 import { syncOffered } from "../../platform/system";
@@ -20,8 +19,8 @@ export const notePageDark = (dark: boolean) => usePageDark.setState({ dark });
 export const useMacLook = () => useSync((s) => macLookOf(s.status.isEnabled, s.view.look));
 
 function currentActiveCustomLook(theme = currentCustomTheme()): CustomLook | null {
-  const { status, view } = syncData();
-  return activeCustomLook(currentPreferences().colorChoice, theme, status.isEnabled, shownProfile(view, status));
+  const sync = syncData();
+  return activeCustomLook(currentPreferences().colorChoice, theme, sync.status.isEnabled, shownSpace(sync));
 }
 
 const schemeFor = (design: Design, preferred: PreferredScheme, custom: CustomLook | null): PreferredScheme => (design === "material" ? preferred : themedScheme(custom, preferred));
@@ -99,7 +98,7 @@ export const useGlassClarity = () => usePreferences((p) => p.glassClarity);
 
 export function useAppearanceSummary(colorName: (choice: string) => string): string {
   const color = usePreferences((p) => p.colorChoice);
-  const style = usePreferences((p) => p.interfaceStyle);
+  const style = usePreferences((p) => (Platform.OS === "android" && p.materialYou ? null : p.interfaceStyle));
   const scheme = usePreferences((p) => p.schemeChoice);
   return appearanceSummary(color === null ? null : colorName(color), style, scheme, syncOffered());
 }

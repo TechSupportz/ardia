@@ -1,12 +1,10 @@
 import pathlib
 import re
+import tempfile
 import unittest
 
-from support import compile_and_run
+from support import compile_and_run, ROOT, REPO, LINUX
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-LINUX = ROOT / 'src/ardia/linux'
-REPO = ROOT.parents[1]
 PATCH = REPO / 'engine/patches/chromium-linux-wayland-hosted-pages.patch'
 
 
@@ -45,6 +43,17 @@ def patched_function(patch_text, path, signature):
 
 
 class WaylandHostTests(unittest.TestCase):
+    def test_the_page_compositor_never_draws_the_empty_hidden_widget_during_a_switch(self):
+        source = (LINUX / 'ac_linux_app_host.cc').read_text()
+        hide = source[source.index('  void HidePage('):source.index('  bool PlacePage(')]
+        show = source[source.index('  base::DictValue ShowTab('):source.index('  base::DictValue CloseTab(')]
+        self.assertIn('IsRunningOnWayland() && hosted.app_owned_placement && !reparent_to_root', hide)
+        self.assertLess(hide.index('compositor->SetVisible(false);'), hide.index('NoteShownTabLeft(browser, shown);'))
+        self.assertIn('std::exchange(hosted.page_compositor_paused, false)', show)
+        self.assertLess(show.index('contents->UpdateWebContentsVisibility(content::Visibility::VISIBLE);'),
+                        show.index('compositor->SetVisible(true);'))
+        self.assertLess(show.index('compositor->SetVisible(true);'), show.index('compositor->ScheduleFullRedraw();'))
+
     def test_claimed_keys_page_notices_and_placements(self):
         output = compile_and_run(self, 'wayland-keys', [ROOT / 'tests/wayland_keys_test.cc'])
         self.assertEqual(output, 'ok\n')
@@ -154,9 +163,141 @@ class WaylandHostTests(unittest.TestCase):
         self.assertIn('gfx::Vector2dF(applied_clip_dip_.x(), applied_clip_dip_.y())', shift)
         self.assertIn('applied_state().ui_scale', shift)
         pointer = patched_function(text, cc, 'uint32_t WaylandHostedWindow::DispatchEvent(')
-        self.assertIn('gfx::Vector2dF shift(applied_clip_dip_.x(), applied_clip_dip_.y());', pointer)
+        self.assertIn('located->set_location_f(PointInPage(located->location_f()));', pointer)
         committed = patched_function(text, cc, 'void WaylandHostedWindow::ClipRootSurface(')
         self.assertIn('applied_clip_dip_ = clip;', committed)
+
+    def test_placed_pages_and_extension_views_are_sized_in_logical_units_before_the_surface_knows_its_scale(self):
+        source = (LINUX / 'ac_linux_wayland_host.cc').read_text()
+        for signature in ('bool PlaceWaylandPage(', 'bool PlaceWaylandNative('):
+            body = source[source.index(signature):]
+            body = body[:body.index('\n}\n')]
+            self.assertIn('ui::ArdiaWaylandHostedSetGeometry(widget, frame.size(), clip_in_frame);', body, signature)
+            self.assertNotIn('SetBoundsInPixels(', body, signature)
+            self.assertNotIn('scale', body, signature)
+        geometry = patched_function(PATCH.read_text(), 'ui/ozone/platform/wayland/host/wayland_hosted_window.cc',
+                                    'void ArdiaWaylandHostedSetGeometry(')
+        self.assertIn('hosted->SetBoundsInDIP(', geometry)
+        self.assertIn('1.f / hosted->applied_state().ui_scale', geometry)
+        self.assertNotIn('window_scale', geometry)
+
+    def test_a_hosted_page_never_attaches_a_buffer_that_lost_its_acquire_fence(self):
+        path = 'ui/ozone/platform/wayland/host/wayland_surface.cc'
+        text = PATCH.read_text()
+        lines = file_sections(text)[path]
+        surface = '\n'.join(line[1:] for line in lines if line[:1] in (' ', '+'))
+        start = 'case WaylandBufferHandle::SyncMethod::kSyncobj:'
+        self.assertIn(start, surface)
+        branch = surface.split(start, 1)[1].split('break;', 1)[0].lstrip().removeprefix('{')
+        cc = 'ui/ozone/platform/wayland/host/wayland_hosted_window.cc'
+        record = patched_function(text, cc, 'void WaylandHostedWindow::RecordSyncResult(')
+        fallback = patched_function(text, cc, 'void WaylandHostedWindow::FallBackIfStillFailing(')
+        harness = r'''
+#include <cassert>
+#include <cstdio>
+#include <functional>
+#include <optional>
+#include <vector>
+namespace gfx {
+struct GpuFenceHandle {
+  bool present = false;
+  bool is_null() const { return !present; }
+};
+}
+int fallbacks = 0;
+void (*g_ardia_wayland_sync_failed)() = [] { ++fallbacks; };
+std::function<void()> posted;
+constexpr int FROM_HERE = 0;
+namespace base {
+struct SequencedTaskRunner {
+  static SequencedTaskRunner* GetCurrentDefault() {
+    static SequencedTaskRunner runner;
+    return &runner;
+  }
+  void PostTask(int, std::function<void()> task) {
+    assert(!posted);
+    posted = task;
+  }
+};
+template<class T> auto BindOnce(void (T::*method)(), T* target) {
+  return [=] { (target->*method)(); };
+}
+}
+struct Surface;
+struct WaylandHostedWindow {
+  Surface* root;
+  bool hosted;
+  Surface* root_surface() { return root; }
+  WaylandHostedWindow* AsWaylandHostedWindow() { return hosted ? this : nullptr; }
+  WaylandHostedWindow* AsHostedWeakPtr() { return this; }
+  static constexpr unsigned kSyncFailureLimit = 3;
+  unsigned sync_failures_ = 0;
+  void RecordSyncResult(bool);
+  void FallBackIfStillFailing();
+};
+''' + record + '\n' + fallback + r'''
+struct Surface {
+  WaylandHostedWindow* root_window_ = nullptr;
+  bool surface_sync_ = false;
+  struct {
+    gfx::GpuFenceHandle acquire_fence;
+    std::vector<int> damage_px;
+    int buffer_id = 0;
+  } pending_state_;
+  int attached = 0;
+  void AttachBuffer(std::nullptr_t) { pending_state_.buffer_id = 0; }
+  std::optional<bool> Apply(int id, bool fence, std::optional<bool> result) {
+    pending_state_.buffer_id = id;
+    pending_state_.damage_px.push_back(id);
+    if (fence) pending_state_.acquire_fence.present = true;
+    auto SetExplicitSync = [&] { return result; };
+''' + branch + r'''
+    attached = pending_state_.buffer_id;
+    pending_state_ = {};
+    return true;
+  }
+};
+int main() {
+  Surface page;
+  WaylandHostedWindow window{&page, true};
+  page.root_window_ = &window;
+  assert(!page.Apply(1, true, false).has_value());
+  assert(page.attached == 0);
+  assert(page.pending_state_.buffer_id == 0);
+  assert(page.pending_state_.acquire_fence.is_null());
+  assert(page.pending_state_.damage_px.empty());
+  assert(page.Apply(2, false, false).value());
+  assert(page.Apply(3, true, true).value());
+  page.surface_sync_ = true;
+  assert(!page.Apply(4, true, std::nullopt).has_value());
+  assert(page.pending_state_.acquire_fence.is_null());
+  assert(!page.Apply(5, false, false).has_value());
+  assert(page.attached == 3);
+  assert(page.Apply(6, true, true).value());
+  assert(page.attached == 6);
+  assert(!posted);
+  for (int id = 7; id <= 9; ++id) assert(!page.Apply(id, true, false));
+  assert(posted && fallbacks == 0);
+  assert(page.Apply(10, true, true).value());
+  posted();
+  posted = {};
+  assert(fallbacks == 0);
+  for (int id = 11; id <= 15; ++id) assert(!page.Apply(id, true, false));
+  assert(posted && fallbacks == 0 && page.attached == 10);
+  posted();
+  assert(fallbacks == 1);
+  Surface child;
+  child.root_window_ = &window;
+  assert(child.Apply(16, true, false).value());
+  window.hosted = false;
+  assert(page.Apply(17, true, false).value());
+  std::puts("ok");
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / 'wayland_fence_test.cc'
+            source.write_text(harness)
+            self.assertEqual(compile_and_run(self, 'wayland-fence', [source]), 'ok\n')
 
     def test_a_buffer_that_misses_a_held_resize_keeps_the_crop_it_was_drawn_for(self):
         text = PATCH.read_text()
@@ -247,6 +388,129 @@ class WaylandHostTests(unittest.TestCase):
         self.assertIn('browser != keep && hosted.parent == window_handle', release)
         self.assertIn('++hosted.focus_generation', release)
         self.assertIn('SetWaylandPageKeyboard(browser, false)', release)
+
+    def test_a_hosted_page_holds_the_full_screen_chromium_asks_for_until_it_leaves(self):
+        text = PATCH.read_text()
+        header = added_lines(text, 'ui/ozone/platform/wayland/host/wayland_hosted_window.h')
+        self.assertIn('void SetFullscreen(bool fullscreen, int64_t target_display_id) override;', header)
+        body = patched_function(text, 'ui/ozone/platform/wayland/host/wayland_hosted_window.cc',
+                                'void WaylandHostedWindow::SetFullscreen(')
+        self.assertNotIn('xdg_toplevel', body)
+        harness = '\n'.join([
+            '#include <cassert>',
+            '#include <cstdint>',
+            '#include <cstdio>',
+            '#include <utility>',
+            '#include <vector>',
+            'enum class PlatformWindowState { kNormal, kFullScreen };',
+            'struct PlatformWindowDelegate {',
+            '  struct State {',
+            '    PlatformWindowState window_state = PlatformWindowState::kNormal;',
+            '    int width = 800;',
+            '    int height = 600;',
+            '    bool operator==(const State& other) const {',
+            '      return window_state == other.window_state && width == other.width && height == other.height;',
+            '    }',
+            '  };',
+            '  const State* applied = nullptr;',
+            '  std::vector<std::pair<PlatformWindowState, PlatformWindowState>> transitions;',
+            '  void OnStateUpdate(const State& old_state, const State& latest_state) {',
+            '    assert(*applied == latest_state);',
+            '    if (old_state.window_state != latest_state.window_state) {',
+            '      transitions.emplace_back(old_state.window_state, latest_state.window_state);',
+            '    }',
+            '  }',
+            '};',
+            'class WaylandHostedWindow {',
+            ' public:',
+            '  WaylandHostedWindow() { delegate_.applied = &applied_state_; }',
+            '  void SetFullscreen(bool fullscreen, int64_t target_display_id);',
+            '  void SetBoundsInPixels(int width, int height) {',
+            '    PlatformWindowDelegate::State state = GetLatestRequestedState();',
+            '    state.width = width;',
+            '    state.height = height;',
+            '    RequestStateFromClient(state);',
+            '  }',
+            '  const PlatformWindowDelegate::State& applied_state() const { return applied_state_; }',
+            '  PlatformWindowDelegate::State GetLatestRequestedState() const {',
+            '    return in_flight_requests_.empty() ? applied_state_ : in_flight_requests_.back();',
+            '  }',
+            '  void RequestStateFromClient(PlatformWindowDelegate::State state) {',
+            '    in_flight_requests_.push_back(state);',
+            '    PlatformWindowDelegate::State old_state = applied_state_;',
+            '    applied_state_ = in_flight_requests_.back();',
+            '    delegate_.OnStateUpdate(old_state, applied_state_);',
+            '  }',
+            '  PlatformWindowDelegate* delegate() { return &delegate_; }',
+            ' private:',
+            '  PlatformWindowDelegate::State applied_state_;',
+            '  std::vector<PlatformWindowDelegate::State> in_flight_requests_;',
+            '  PlatformWindowDelegate delegate_;',
+            '};',
+            '#pragma GCC diagnostic push',
+            '#pragma GCC diagnostic ignored "-Wunused-parameter"',
+            body,
+            '#pragma GCC diagnostic pop',
+            'int main() {',
+            '  WaylandHostedWindow window;',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kNormal);',
+            '  window.SetBoundsInPixels(900, 600);',
+            '  window.SetFullscreen(true, 0);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kFullScreen);',
+            '  assert(window.GetLatestRequestedState().window_state == PlatformWindowState::kFullScreen);',
+            '  assert(window.applied_state().width == 900);',
+            '  assert(window.delegate()->transitions.size() == 1);',
+            '  assert(window.delegate()->transitions[0].first == PlatformWindowState::kNormal);',
+            '  assert(window.delegate()->transitions[0].second == PlatformWindowState::kFullScreen);',
+            '  window.SetBoundsInPixels(1000, 600);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kFullScreen);',
+            '  assert(window.applied_state().width == 1000);',
+            '  assert(window.delegate()->transitions.size() == 1);',
+            '  window.SetFullscreen(true, 0);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kFullScreen);',
+            '  assert(window.delegate()->transitions.size() == 1);',
+            '  window.SetFullscreen(false, 0);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kNormal);',
+            '  assert(window.GetLatestRequestedState().window_state == PlatformWindowState::kNormal);',
+            '  assert(window.delegate()->transitions.size() == 2);',
+            '  assert(window.delegate()->transitions[1].first == PlatformWindowState::kFullScreen);',
+            '  assert(window.delegate()->transitions[1].second == PlatformWindowState::kNormal);',
+            '  window.SetBoundsInPixels(800, 600);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kNormal);',
+            '  assert(window.applied_state().width == 800);',
+            '  assert(window.delegate()->transitions.size() == 2);',
+            '  window.SetFullscreen(false, 0);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kNormal);',
+            '  assert(window.delegate()->transitions.size() == 2);',
+            '  std::puts("ok");',
+            '  return 0;',
+            '}',
+            '',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / 'wayland_fullscreen_test.cc'
+            source.write_text(harness)
+            output = compile_and_run(self, 'wayland-fullscreen', [source])
+            self.assertEqual(output, 'ok\n')
+
+    def test_hosted_subsurface_keyboard_and_text_input_focus_route_through_host(self):
+        text = PATCH.read_text()
+        hosted_cc = added_lines(text, 'ui/ozone/platform/wayland/host/wayland_hosted_window.cc')
+        self.assertIn('g_keyboard_entered_surface = entered_surface;', hosted_cc)
+        self.assertIn('g_text_input_entered_surface = entered_surface;', hosted_cc)
+        self.assertIn('g_keyboard_entered_surface == entered_surface', hosted_cc)
+        self.assertIn('g_text_input_entered_surface == entered_surface', hosted_cc)
+        self.assertIn('void WaylandHostedWindow::OnHostedKeyboardFocus(', hosted_cc)
+        self.assertIn('void WaylandHostedWindow::OnHostedTextInputFocus(', hosted_cc)
+        self.assertEqual(hosted_cc.count('(!host && !entered_surface) ||'), 2)
+
+        keyboard = added_lines(text, 'ui/ozone/platform/wayland/host/wayland_keyboard.cc')
+        self.assertEqual(keyboard.count('WaylandHostedWindow::OnHostedKeyboardFocus('), 3)
+        self.assertIn('.hosted_surface = is_hosted,', keyboard)
+
+        text_input = added_lines(text, 'ui/ozone/platform/wayland/host/zwp_text_input_v3.cc')
+        self.assertEqual(text_input.count('WaylandHostedWindow::OnHostedTextInputFocus('), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

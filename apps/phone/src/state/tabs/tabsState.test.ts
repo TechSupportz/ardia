@@ -6,23 +6,33 @@ import {
   archiveTabs,
   clearArchive,
   closeAllTabs,
+  closedBy,
   recentOtherTabs,
   tabMenuTitle,
   closeTab,
   deckOrder,
+  deleteArchived,
   emptyTabs,
   forgetAllTabs,
+  gridOrder,
+  isLastClosed,
   launchTabs,
+  moveTab,
+  moveToSpace,
   openTab,
   reopenLastClosed,
   restoreArchived,
   runAutoArchive,
   selectTab,
+  spacePreviewOrder,
   tabBefore,
   updateTab,
   withArchive,
+  withSpaces,
   type TabsData,
 } from "./tabsState.ts";
+import { liveOrder, liveTab } from "./tabIndex.ts";
+import type { BrowserTab } from "./tabModels.ts";
 
 let ids = 0;
 const nextId = () => `T${++ids}`;
@@ -66,6 +76,31 @@ test("selecting a tab touches both, the tab left behind just before the new one"
   assert.equal(change.data.open.find((t) => t.id === a.id)!.lastActive, 50);
   assert.equal(change.data.open.find((t) => t.id === c.id)!.lastActive, 49);
   assert.equal(change.put.length, 2);
+});
+
+test("a Space preview puts the same tied tab in front as the destination deck", () => {
+  const { data, a, b, c } = threeTabs();
+  const personal = { current: "personal", defaultId: "personal", known: ["personal", "work"] };
+  const work = { ...personal, current: "work" };
+  const open = [{ ...a, profileSyncId: "work", lastActive: 5 }, { ...b, profileSyncId: "work", lastActive: 5 }, c];
+  const preview = spacePreviewOrder({ ...data, open }, work);
+  const destination = withSpaces({ ...data, open, spaces: personal }, work);
+  assert.deepEqual(preview, deckOrder(destination));
+  assert.deepEqual(preview.map((tab) => tab.id), [b.id, a.id]);
+});
+
+test("a public Space preview keeps its order when the private tab stays selected", () => {
+  const { data, a, b, c } = threeTabs();
+  const personal = { current: "personal", defaultId: "personal", known: ["personal", "work"] };
+  const work = { ...personal, current: "work" };
+  const open = [{ ...a, profileSyncId: "work", lastActive: 5 }, { ...b, profileSyncId: "work", lastActive: 5 }, c];
+  const privateTab = opened({ ...data, open, spaces: personal }, "https://private.example/", 10, { isPrivate: true });
+  const publicDeck = { ...privateTab.change.data, incognito: false };
+  const preview = spacePreviewOrder(publicDeck, work);
+  const destination = withSpaces(publicDeck, work);
+  assert.equal(destination.selectedId, privateTab.tab.id);
+  assert.deepEqual(preview, deckOrder(destination).filter((tab) => !tab.isPrivate));
+  assert.deepEqual(preview.map((tab) => tab.id), [a.id, b.id]);
 });
 
 test("closing the selected tab archives it and selects its neighbour", () => {
@@ -132,6 +167,99 @@ test("reopening after Close All brings every tab back with the one that was in f
   assert.deepEqual(reopened.map((t) => t.id).sort(), [a.id, b.id, c.id].sort());
   assert.equal(change.data.selectedId, b.id);
   assert.deepEqual(change.data.open.map((t) => t.id), [a.id, b.id, c.id]);
+});
+
+function visitedFourTabs() {
+  let data = emptyTabs();
+  const [a, b, c, d] = ["a", "b", "c", "d"].map((name, at) => {
+    const made = opened(data, `https://${name}.example/`, at + 1);
+    data = made.change.data;
+    return made.tab;
+  }) as [BrowserTab, BrowserTab, BrowserTab, BrowserTab];
+  for (const [at, tab] of [d, a, c, b].entries()) data = selectTab(data, tab.id, 10 + at).data;
+  return { data, a, b, c, d };
+}
+
+test("undoing Close All stamps the tabs as just used, so auto archive does not take them straight back", () => {
+  const { data } = visitedFourTabs();
+  const DAY = 24 * 3_600_000;
+  const closed = closeAllTabs(data, 20).data;
+  const later = 20 + 3 * DAY;
+  const { change } = reopenLastClosed(closed, later);
+  assert.ok(change.data.open.every((t) => later - t.lastActive < 10));
+  assert.equal(runAutoArchive(change.data, "day", later + 1000).data.open.length, 4);
+});
+
+test("an Undo offered for Close All reopens that group, and nothing once another tab has been closed since", () => {
+  const { data } = visitedFourTabs();
+  const closedAll = closeAllTabs(data, 20).data;
+  const group = closedBy(data, closedAll)!;
+  assert.equal(group.count, 4);
+  assert.equal(closedBy(closedAll, closeAllTabs(closedAll, 21).data), null);
+  const extra = opened(closedAll, "https://e.example/", 22);
+  const closedSince = closeTab(extra.change.data, extra.tab.id, 23).data;
+  assert.equal(reopenLastClosed(closedSince, 30, group.id).reopened.length, 0);
+  assert.equal(reopenLastClosed(closedSince, 30, group.id).change.data, closedSince);
+  assert.equal(reopenLastClosed(closedAll, 30, group.id).reopened.length, 4);
+});
+
+test("an Undo offered for Close All survives deleting archived tabs: unrelated ones change nothing, its own are not brought back", () => {
+  const { data, a, b, c, d } = visitedFourTabs();
+  const closedAll = closeAllTabs(data, 20).data;
+  const group = closedBy(data, closedAll)!;
+  const ids = (list: readonly BrowserTab[]) => list.map((t) => t.id).sort();
+  const unrelated = deleteArchived(closedAll, ["archived-long-ago"]).data;
+  assert.deepEqual(ids(reopenLastClosed(unrelated, 30, group.id).reopened), ids([a, b, c, d]));
+  const ownDeleted = deleteArchived(closedAll, [a.id]).data;
+  assert.deepEqual(ids(reopenLastClosed(ownDeleted, 30, group.id).reopened), ids([b, c, d]));
+  const allDeleted = deleteArchived(closedAll, [a.id, b.id, c.id, d.id]).data;
+  assert.equal(reopenLastClosed(allDeleted, 30, group.id).reopened.length, 0);
+});
+
+test("an Undo offered for Close All does nothing once one of its tabs was restored and closed again", () => {
+  const { data, a, b, c, d } = visitedFourTabs();
+  const closing = closeAllTabs(data, 20);
+  const group = closedBy(data, closing.data)!;
+  const ids = (list: readonly BrowserTab[]) => list.map((t) => t.id).sort();
+  const restored = restoreArchived(closing.data, closing.put.find((t) => t.id === a.id)!, 21).data;
+  assert.deepEqual(ids(reopenLastClosed(restored, 30, group.id).reopened), ids([b, c, d]));
+  const closedAgain = closeTab(restored, a.id, 22).data;
+  assert.equal(reopenLastClosed(closedAgain, 30, group.id).reopened.length, 0);
+  assert.equal(reopenLastClosed(closedAgain, 30, group.id).change.data, closedAgain);
+});
+
+test("an Undo offered for Close All stays off when deleting archived tabs empties the later close that replaced it", () => {
+  const { data, a, b, c } = threeTabs();
+  const closing = closeAllTabs(data, 20);
+  const group = closedBy(data, closing.data)!;
+  const restored = restoreArchived(closing.data, closing.put.find((t) => t.id === a.id)!, 21).data;
+  const closedAgain = closeTab(restored, a.id, 22).data;
+  const deleted = deleteArchived(closedAgain, [a.id]).data;
+  assert.equal(isLastClosed(deleted, group.id), false);
+  assert.equal(reopenLastClosed(deleted, 30, group.id).reopened.length, 0);
+  assert.equal(reopenLastClosed(deleted, 30, group.id).change.data, deleted);
+  assert.deepEqual(reopenLastClosed(deleted, 30).reopened.map((t) => t.id).sort(), [b.id, c.id].sort());
+});
+
+test("an Undo offered for Close All still works after auto archive swept an old tab, which is not a close the person made", () => {
+  const { data, a, b, c } = threeTabs();
+  const closing = closeAllTabs(data, 20).data;
+  const group = closedBy(data, closing)!;
+  const old = opened(closing, "https://old.example/", 0).change.data;
+  const swept = runAutoArchive({ ...old, selectedId: null }, "day", AUTO_ARCHIVE_INTERVALS.day! + 1);
+  assert.equal(swept.endedPages.length, 1);
+  assert.equal(isLastClosed(swept.data, group.id), true);
+  assert.deepEqual(reopenLastClosed(swept.data, AUTO_ARCHIVE_INTERVALS.day! + 2, group.id).reopened.map((t) => t.id).sort(), [a.id, b.id, c.id].sort());
+});
+
+test("moving a tab back to the Space it came from, even to none, puts it where it was", () => {
+  const { data, a } = threeTabs();
+  const moved = moveToSpace(data, a.id, "work");
+  assert.equal(moved.data.open.find((t) => t.id === a.id)!.profileSyncId, "work");
+  const back = moveToSpace(moved.data, a.id, a.profileSyncId);
+  assert.equal(back.data.open.find((t) => t.id === a.id)!.profileSyncId, null);
+  assert.deepEqual(back.data.open.map((t) => t.id), data.open.map((t) => t.id));
+  assert.equal(moveToSpace(back.data, a.id, null).put.length, 0);
 });
 
 test("private tabs stay out of the store and out of the regular order", () => {
@@ -347,4 +475,98 @@ test("forgetting every tab leaves an unloaded archive unloaded", () => {
   assert.equal(change.data.archive, null);
   assert.equal(change.data.archivedCount, 0);
   assert.equal(change.clearArchived, true);
+});
+
+test("moving a tab before another puts it there in the grid and writes only that tab", () => {
+  const { data, a, b, c } = threeTabs();
+  const change = moveTab(data, c.id, a.id);
+  assert.deepEqual(gridOrder(change.data.open).map((t) => t.id), [c.id, a.id, b.id]);
+  assert.deepEqual(change.put.map((t) => t.id), [c.id]);
+  assert.equal(change.data.selectedId, data.selectedId);
+});
+
+test("moving a tab to the end and to where it already is", () => {
+  const { data, a, b, c } = threeTabs();
+  assert.deepEqual(gridOrder(moveTab(data, a.id, null).data.open).map((t) => t.id), [b.id, c.id, a.id]);
+  assert.equal(moveTab(data, a.id, b.id).data, data);
+  assert.equal(moveTab(data, c.id, null).data, data);
+  assert.equal(moveTab(data, "missing", a.id).data, data);
+});
+
+test("moving between tabs with no room left renumbers the list and keeps the order", () => {
+  let { data, a, b, c } = threeTabs();
+  data = { ...data, open: data.open.map((t) => (t.id === b.id ? { ...t, position: a.position + 1e-7 } : t)) };
+  const change = moveTab(data, c.id, b.id);
+  assert.deepEqual(gridOrder(change.data.open).map((t) => t.id), [a.id, c.id, b.id]);
+  assert.equal(new Set(change.data.open.map((t) => t.position)).size, 3);
+  assert.equal(change.put.length, 3);
+});
+
+test("incognito tabs move among themselves and are never written", () => {
+  let data = threeTabs().data;
+  const p1 = opened(data, "https://p1.example/", 10, { isPrivate: true });
+  data = p1.change.data;
+  const p2 = opened(data, "https://p2.example/", 11, { isPrivate: true });
+  const change = moveTab(p2.change.data, p2.tab.id, p1.tab.id);
+  assert.deepEqual(gridOrder(change.data.privates).map((t) => t.id), [p2.tab.id, p1.tab.id]);
+  assert.deepEqual(change.put, []);
+  assert.equal(moveTab(p2.change.data, p2.tab.id, data.open[0]!.id).data, p2.change.data);
+  assert.equal(moveTab(p2.change.data, data.open[0]!.id, p1.tab.id).data, p2.change.data);
+});
+
+test("reordering in one space never moves another space's tab and never collides with its positions", () => {
+  let { data, a, b, c } = threeTabs();
+  data = {
+    ...data,
+    open: [
+      { ...a, profileSyncId: "work", position: 0 },
+      { ...b, profileSyncId: "personal", position: POSITION_STEP },
+      { ...c, profileSyncId: "work", position: 2 * POSITION_STEP },
+    ],
+    spaces: { current: "work", defaultId: "work", known: ["work", "personal"] },
+  };
+  assert.equal(moveTab(data, b.id, a.id).data, data);
+  const moved = moveTab(data, a.id, null);
+  assert.deepEqual(gridOrder(moved.data.open.filter((t) => t.profileSyncId === "work")).map((t) => t.id), [c.id, a.id]);
+  assert.equal(new Set(moved.data.open.map((t) => t.position)).size, 3);
+  const reordered = moveTab(moved.data, a.id, c.id);
+  assert.deepEqual(gridOrder(reordered.data.open.filter((t) => t.profileSyncId === "work")).map((t) => t.id), [a.id, c.id]);
+  assert.equal(new Set(reordered.data.open.map((t) => t.position)).size, 3);
+});
+
+test("closing a reordered tab and reopening it via Undo restores its reordered grid slot", () => {
+  const { data, a, b, c } = threeTabs();
+  const moved = moveTab(data, c.id, a.id).data;
+  const closed = closeTab(moved, c.id, 20).data;
+  const restored = reopenLastClosed(closed, 21).change.data;
+  assert.deepEqual(gridOrder(restored.open).map((t) => t.id), [c.id, a.id, b.id]);
+});
+
+test("the live tab index and the memoized deck order always match a fresh scan, through any sequence of tab changes", () => {
+  let state = 7;
+  const random = (n: number) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state % n;
+  };
+  let data = emptyTabs();
+  const seen: string[] = [];
+  for (let step = 0; step < 400; step++) {
+    const live = [...data.open, ...data.privates];
+    const pick = live[random(Math.max(live.length, 1))];
+    const roll = random(6);
+    if (roll < 2 || !pick) {
+      const made = opened(data, `https://${step}.example/`, step, { isPrivate: random(4) === 0 });
+      data = made.change.data;
+      seen.push(made.tab.id);
+    } else if (roll === 2) data = closeTab(data, pick.id, step).data;
+    else if (roll === 3) data = selectTab(data, pick.id, step).data;
+    else if (roll === 4) data = updateTab(data, pick.id, { title: `t${step}` }).data;
+    else data = archiveTabs(data, [pick.id], true, step).data;
+    for (const id of [...seen, "missing"]) {
+      const scanned = data.open.find((tab) => tab.id === id) ?? data.privates.find((tab) => tab.id === id) ?? null;
+      assert.equal(liveTab(data, id), scanned);
+    }
+    assert.deepEqual(liveOrder(data), deckOrder(data));
+    assert.equal(liveOrder(data), liveOrder({ ...data }), "the same tab lists give back the same order without sorting again");
+  }
 });

@@ -6,9 +6,11 @@ use ardia_state::bookmarks::{BookmarkNode, BookmarkTree, MAX_BOOKMARK_DEPTH};
 use ardia_state::{BookmarkId, BrowserState, ProfileId};
 use serde_json::{Value, json};
 
-use super::kit::{bad, didnt, expect, now, page, profile_arg, refused, shown};
-use super::old;
-use super::table::{Run, SocketMethod};
+use super::kit::{
+    act, bad, didnt, expect, failed, no_window, now, page, profile_arg, refused, shown,
+};
+use super::schema;
+use super::table::{SocketMethod, method};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
@@ -112,12 +114,7 @@ fn node_of(s: &BrowserState, value: Option<&Value>) -> Result<(Found, BookmarkNo
             let node = found.tree.get(id)?.clone();
             Some((found, node))
         })
-        .ok_or_else(|| {
-            ControlError::new(
-                "no_window",
-                format!("There's no bookmark {}.", shown(value)),
-            )
-        })
+        .ok_or_else(|| no_window(format!("There's no bookmark {}.", shown(value))))
 }
 
 fn folder_of(
@@ -133,10 +130,9 @@ fn folder_of(
 
 fn roots_of(s: &BrowserState, profile: &ProfileId) -> Result<Arc<BookmarkTree>, ControlError> {
     s.bookmarks_of(profile).cloned().ok_or_else(|| {
-        ControlError::new(
-            "failed",
-            format!("Profile {profile}'s bookmarks haven't loaded yet; open a window in it first."),
-        )
+        failed(format!(
+            "Profile {profile}'s bookmarks haven't loaded yet; open a window in it first."
+        ))
     })
 }
 
@@ -321,74 +317,59 @@ fn link_title(value: Option<&Value>, url: &str) -> String {
         .map_or_else(|| url.to_owned(), |title| title.trim().to_owned())
 }
 
-fn ids_in(s: &BrowserState) -> HashSet<BookmarkId> {
-    s.bookmarks
-        .values()
-        .flat_map(|t| t.nodes().map(|n| n.id().clone()))
-        .collect()
-}
-
-fn added_row(
+fn add_row(
     c: &AppCoordinator,
-    before: &HashSet<BookmarkId>,
+    profile: &ProfileId,
+    action: Action,
     what: &str,
 ) -> Result<Value, ControlError> {
+    let outcome = c
+        .dispatch_action(action)
+        .map_err(|e| didnt(e.to_string()))?;
     let after = now(c);
-    let made = after.bookmarks.values().find_map(|t| {
-        t.nodes()
-            .find(|n| !before.contains(n.id()))
-            .map(|n| (t.clone(), n.clone()))
-    });
-    let Some((tree, node)) = made else {
-        return Err(didnt(format!("the {what} wasn't added.")));
-    };
-    Ok(row(&tree, &node, 0, &mut Budget::unbounded()))
+    let missing = || didnt(format!("the {what} wasn't added."));
+    let id = outcome.bookmark.ok_or_else(missing)?;
+    let tree = after.bookmarks_of(profile).ok_or_else(missing)?;
+    let node = tree.get(id.as_str()).ok_or_else(missing)?;
+    Ok(row(tree, node, 0, &mut Budget::unbounded()))
 }
 
 fn index_param(p: &Value) -> Option<usize> {
     p.get("index").and_then(Value::as_u64).map(|i| i as usize)
 }
 
-fn act(c: &AppCoordinator, action: Action) -> Result<(), ControlError> {
-    c.dispatch_action(action)
-        .map(|_| ())
-        .map_err(|e| didnt(e.to_string()))
-}
-
 fn add(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
-    let s = now(c);
-    let (profile, parent) = place_of(&s, p)?;
+    let (profile, parent) = place_of(&now(c), p)?;
     let url = link_url(p.get("url"))?;
     let title = link_title(p.get("title"), &url);
-    let before = ids_in(&s);
-    act(
+    add_row(
         c,
+        &profile,
         Action::AddBookmarkAt {
-            profile,
+            profile: profile.clone(),
             parent,
             index: index_param(p),
             title,
             url,
         },
-    )?;
-    added_row(c, &before, "bookmark")
+        "bookmark",
+    )
 }
 
 fn add_folder(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
-    let s = now(c);
-    let (profile, parent) = place_of(&s, p)?;
+    let (profile, parent) = place_of(&now(c), p)?;
     let title = folder_title(p.get("title"))?;
-    let before = ids_in(&s);
-    act(
+    add_row(
         c,
+        &profile,
         Action::AddBookmarkFolder {
-            profile,
+            profile: profile.clone(),
             parent,
             title,
             index: index_param(p),
         },
-    )?;
-    added_row(c, &before, "folder")
+        "folder",
+    )
 }
 
 fn update(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
@@ -529,78 +510,76 @@ fn remove(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> 
     )?;
     Ok(json!({ "removed": nodes.len() }))
 }
+
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "bookmarks.tree",
-        mutates: false,
-        description: "A profile's Bookmarks Bar and Other Bookmarks, or one folder, as a tree",
-        params: || old::params("bookmarks.tree"),
-        result: "{bar, other, truncated} | {…folder, truncated}",
-        run: Run::Now(tree),
-        wait: None,
+    method! {
+        "bookmarks.tree", false, Now(tree), "{bar, other, truncated} | {…folder, truncated}",
+        "A profile's Bookmarks Bar and Other Bookmarks, or one folder, as a tree",
+        schema::obj(json!({
+            "profile": schema::profile(),
+            "folder": schema::text("Only this folder"),
+            "depth": schema::int("How many folder levels to open (all when left out)", Some(0), Some(64))
+        }), &[])
     },
-    SocketMethod {
-        name: "bookmarks.search",
-        mutates: false,
-        description: "Bookmarks and folders whose title or URL contains the query, newest first, each with the titles of the folders it sits in",
-        params: || old::params("bookmarks.search"),
-        result: "{items: [{id, kind, parent, title, url?, addedAt, folderPath}], total, nextOffset}",
-        run: Run::Now(search),
-        wait: None,
+    method! {
+        "bookmarks.search", false, Now(search), "{items: [{id, kind, parent, title, url?, addedAt, folderPath}], total, nextOffset}",
+        "Bookmarks and folders whose title or URL contains the query, newest first, each with the titles of the folders it sits in",
+        schema::obj(json!({
+            "profile": schema::profile(),
+            "folder": schema::text("Only bookmarks inside this folder, at any depth"),
+            "query": schema::text("Text to look for; every bookmark when left out"),
+            "limit": schema::page_limit(),
+            "offset": schema::page_offset()
+        }), &[])
     },
-    SocketMethod {
-        name: "bookmarks.get",
-        mutates: false,
-        description: "One bookmark or folder",
-        params: || old::params("bookmarks.get"),
-        result: "bookmark",
-        run: Run::Now(get),
-        wait: None,
+    method! {
+        "bookmarks.get", false, Now(get), "bookmark",
+        "One bookmark or folder",
+        schema::obj(json!({ "id": schema::text("A bookmark id") }), &["id"])
     },
-    SocketMethod {
-        name: "bookmarks.add",
-        mutates: true,
-        description: "Bookmark a page",
-        params: || old::params("bookmarks.add"),
-        result: "bookmark",
-        run: Run::Now(add),
-        wait: None,
+    method! {
+        "bookmarks.add", true, Now(add), "bookmark",
+        "Bookmark a page",
+        schema::obj(json!({
+            "url": schema::text("The page"),
+            "title": schema::text("Its title; the URL when left out"),
+            "profile": schema::profile(),
+            "parent": schema::text("A folder id; the profile's Bookmarks Bar when left out"),
+            "index": schema::int("Position in the folder; the end when left out", Some(0), None)
+        }), &["url"])
     },
-    SocketMethod {
-        name: "bookmarks.addFolder",
-        mutates: true,
-        description: "Make a bookmarks folder",
-        params: || old::params("bookmarks.addFolder"),
-        result: "folder",
-        run: Run::Now(add_folder),
-        wait: None,
+    method! {
+        "bookmarks.addFolder", true, Now(add_folder), "folder",
+        "Make a bookmarks folder",
+        schema::obj(json!({
+            "title": schema::text("Its name"),
+            "profile": schema::profile(),
+            "parent": schema::text("A folder id; the profile's Bookmarks Bar when left out"),
+            "index": schema::int("Position in the folder; the end when left out", Some(0), None)
+        }), &["title"])
     },
-    SocketMethod {
-        name: "bookmarks.update",
-        mutates: true,
-        description: "Rename a bookmark or folder, or change a bookmark's URL",
-        params: || old::params("bookmarks.update"),
-        result: "bookmark",
-        run: Run::Now(update),
-        wait: None,
+    method! {
+        "bookmarks.update", true, Now(update), "bookmark",
+        "Rename a bookmark or folder, or change a bookmark's URL",
+        schema::obj(json!({
+            "id": schema::text("A bookmark id"),
+            "title": schema::text("New title"),
+            "url": schema::text("New URL")
+        }), &["id"])
     },
-    SocketMethod {
-        name: "bookmarks.move",
-        mutates: true,
-        description: "Move bookmarks and folders into a folder",
-        params: || old::params("bookmarks.move"),
-        result: "folder",
-        run: Run::Now(move_),
-        wait: None,
+    method! {
+        "bookmarks.move", true, Now(move_), "folder",
+        "Move bookmarks and folders into a folder",
+        schema::obj(json!({
+            "ids": schema::ids("Bookmark ids, in the order they should land", 500),
+            "parent": schema::text("The folder"),
+            "index": schema::int("Position in the folder; the end when left out", Some(0), None)
+        }), &["ids", "parent"])
     },
-    SocketMethod {
-        name: "bookmarks.remove",
-        mutates: true,
-        description: "Delete bookmarks and folders (with what's in them)",
-        params: || old::params("bookmarks.remove"),
-        result: "{removed}",
-        run: Run::Now(remove),
-        wait: None,
+    method! {
+        "bookmarks.remove", true, Now(remove), "{removed}",
+        "Delete bookmarks and folders (with what's in them)",
+        schema::obj(json!({ "ids": schema::ids("Bookmark ids", 500) }), &["ids"])
     },
 ];
 

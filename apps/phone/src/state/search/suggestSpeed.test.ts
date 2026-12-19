@@ -22,19 +22,24 @@ test("typing a long address costs far less than a hundred times more with 4,000 
   const now = Date.now();
   const tabs = Array.from({ length: 40 }, (_, i) => ({ id: `t${i}`, url: `https://${WORDS[i % 12]}.org/${i}`, title: `Tab ${i}`, favicon: null }));
   const sources = { large: history(LARGE, now), small: history(SMALL, now) };
-  const spent = { large: 0, small: 0 };
-  const typeAddress = (measured: boolean) => {
+  const spent = { large: Infinity, small: Infinity };
+  const runTrial = (size: "small" | "large") => {
+    mobileSetSources({ tabs, history: sources[size], bookmarks: [] });
+    let total = 0;
     for (let i = 1; i <= ADDRESS.length; i++) {
-      for (const size of ["small", "large"] as const) {
-        mobileSetSources({ tabs, history: sources[size], bookmarks: [] });
-        const began = performance.now();
-        for (let r = 0; r < REPEATS; r++) mobileSuggest(ADDRESS.slice(0, i), { remote: [], preference: "website", limit: 8, now, currentUrl: null, currentTabId: null });
-        if (measured) spent[size] += performance.now() - began;
-      }
+      const began = performance.now();
+      mobileSuggest(ADDRESS.slice(0, i), { remote: [], preference: "website", limit: 8, now, currentUrl: null, currentTabId: null });
+      total += performance.now() - began;
     }
+    return total;
   };
-  typeAddress(false);
-  typeAddress(true);
+  runTrial("small");
+  runTrial("large");
+  for (let r = 0; r < REPEATS; r++) {
+    for (const size of ["small", "large"] as const) {
+      spent[size] = Math.min(spent[size], runTrial(size));
+    }
+  }
   const ratio = spent.large / spent.small;
   assert.ok(ratio < MAX_RATIO, `4,000 rows cost ${ratio.toFixed(1)}x 40 rows; a cost that grew with every row would be near ${LARGE / SMALL}x`);
 });

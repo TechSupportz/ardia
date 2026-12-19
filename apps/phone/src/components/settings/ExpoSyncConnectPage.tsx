@@ -6,7 +6,7 @@ import { disabled, font, foregroundStyle, interactiveDismissDisabled, tint } fro
 import { connectionWords, dismissWords, syncWords } from "../../lib/sharedWords";
 import { copy } from "../../lib/platformCopy";
 import type { ConnectResult } from "../../platform/sync";
-import { haptics } from "../../state/app/haptics";
+import { haptic } from "../../state/app/haptics";
 import { closeSettings, popSettings, pushSettings, useSettingsNav } from "../../state/settings/nav";
 import { canPickSyncFolderFirst, checkPhrase, connectSync, syncConnectSession } from "../../state/sync/actions";
 import { setConnectPhrase, useConnectDraft } from "../../state/sync/connectDraft";
@@ -75,10 +75,10 @@ export function ExpoSyncConnectPage() {
   const finished = (result: ConnectResult | null) => {
     if (!result) return;
     if (result.result !== "connected") {
-      haptics.error();
+      haptic("error");
       return;
     }
-    haptics.success();
+    haptic("success");
     setConnectPhrase("");
     popSettings();
   };
@@ -116,7 +116,7 @@ export function ExpoSyncConnectPage() {
     setLastResult(result.result);
     if (result.result === "connected") finished(result);
     else {
-      haptics.error();
+      haptic("error");
       setFailure(connectMessage(result));
     }
   };
@@ -173,7 +173,6 @@ export function ExpoSyncConnectPage() {
             <SyncScan
               inline
               onScan={(text) => {
-                haptics.success();
                 setConnectPhrase(text);
                 closeScanner("scanned");
               }}

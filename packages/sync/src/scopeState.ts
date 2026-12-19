@@ -33,6 +33,8 @@ export type ScopeState = {
   outbox: Op[];
   skippedOversized?: Record<string, HLC>;
   journal?: LogFile[];
+  recoveryInspected?: string[];
+  removedRecoveryInspected?: string[];
   seen: Record<string, number>;
   joined: boolean;
   awaitRemote?: boolean;
@@ -71,8 +73,8 @@ export const emptyScope = (): ScopeState => ({
 });
 
 export interface Transport {
-  write(scope: string, payload: string): Promise<string>;
-  read(scope: string, known: string[]): Promise<Listing>;
+  write(scope: string, payload: string, notAfterMs?: number): Promise<string | null>;
+  read(scope: string, known: string[], mode?: "recovery"): Promise<Listing>;
   remove(scope: string, ids: string[]): Promise<void>;
 }
 
@@ -127,7 +129,9 @@ export interface Adapter {
 export type ScopeOptions = {
   maxPayloadBytes?: number;
   checkpointOutgoing?: () => void;
+  onOutgoingRecovery?: (file: LogFile) => void;
   countOversized?: (count: number) => void;
+  writeDeadline?: (key: string, value: unknown) => number | undefined;
   expired?: (key: string, value: unknown, now: number) => boolean;
   tombstoneTTL?: number;
   compactAfterFiles?: number;
@@ -143,3 +147,8 @@ export type ScopeOptions = {
   nativeSaveMs?: number;
   monotonic?: () => number;
 };
+
+export function see(state: ScopeState, device: string, at: number) {
+  const known = own(state.seen, device);
+  if (known === undefined || at > known) putOwn(state.seen, device, at);
+}

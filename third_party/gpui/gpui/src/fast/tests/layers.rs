@@ -4611,4 +4611,144 @@ mod integration {
         // 20 px above the window shows its bottom 4 px.
         assert_eq!(glyphs_drawn(-20.), 1, "a glyph reaching into the window");
     }
+
+    #[crate::test]
+    fn retired_image_stays_in_cached_layer_without_repeated_scene_scans(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::{
+            ImageSource, InteractiveElement, IntoElement, ParentElement, Render, RenderImage,
+            StatefulInteractiveElement, Styled, Window, div, img,
+        };
+        use std::sync::Arc;
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+
+        struct ScrollImageHost {
+            show_scroll: bool,
+            cache: std::rc::Rc<std::cell::RefCell<Option<Arc<RenderImage>>>>,
+            scroll: crate::ScrollHandle,
+        }
+
+        impl Render for ScrollImageHost {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let mut root = div().size(px(200.)).bg(crate::rgb(0x18181b));
+                if self.show_scroll {
+                    let mut scroller = div()
+                        .id("atlas-scroll-layer")
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .size(px(160.))
+                        .bg(crate::rgb(0x18181b));
+                    if let Some(image) = self.cache.borrow().clone() {
+                        scroller = scroller.child(img(ImageSource::Render(image)).size(px(32.)));
+                    }
+                    scroller = scroller.child(div().h(px(600.)).w(px(100.)));
+                    root = root.child(scroller);
+                }
+                root
+            }
+        }
+
+        let frame = image::Frame::new(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([60, 220, 120, 255]),
+        ));
+        let rendered = Arc::new(RenderImage::new(smallvec::smallvec![frame]));
+        let id = rendered.id;
+        let cache = std::rc::Rc::new(std::cell::RefCell::new(Some(Arc::clone(&rendered))));
+
+        let window = cx.add_window(|_, _| ScrollImageHost {
+            show_scroll: true,
+            cache: std::rc::Rc::clone(&cache),
+            scroll: crate::ScrollHandle::new(),
+        });
+        let handle: crate::AnyWindowHandle = window.into();
+        let entity = window.entity(cx).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.fast_layers.enabled = true;
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.fast_layers.forced_decision =
+                Some(crate::fast::layers::policy::Decision::Repaint);
+            entity.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        let mut probe = RenderImage::new(smallvec::smallvec![image::Frame::new(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255]))
+        )]);
+        probe.id = id;
+        let probe_in = |cx: &mut crate::TestAppContext| {
+            cx.update_window(handle, |_, window, _| window.has_image_atlas_entry(&probe))
+                .unwrap()
+        };
+        assert!(probe_in(cx));
+        let has_layer_frame = cx
+            .update_window(handle, |_, window, _| {
+                !window.rendered_frame.scene.layers.frames.is_empty()
+                    && window
+                        .rendered_frame
+                        .scene
+                        .polychrome_sprites
+                        .iter()
+                        .all(|s| {
+                            crate::decode_layer_tile(s.tile.texture_id, s.tile.tile_id).is_some()
+                        })
+            })
+            .unwrap();
+        assert!(has_layer_frame);
+
+        cache.borrow_mut().take();
+        drop(rendered);
+        let (repainted, composited) = cx
+            .update_window(handle, |_, window, cx| {
+                entity.update(cx, |host, cx| {
+                    host.scroll.set_offset(crate::point(px(0.), px(-24.)));
+                    cx.notify();
+                });
+                window.fast_layers.forced_decision =
+                    Some(crate::fast::layers::policy::Decision::Composite);
+                window.reset_layout_stats();
+                window.draw(cx).clear(cx);
+                let stats = window.layout_stats();
+                (stats.layer_frames_repainted, stats.layer_frames_composited)
+            })
+            .unwrap();
+        assert_eq!(repainted, 0);
+        assert_eq!(composited, 1);
+        assert!(
+            probe_in(cx),
+            "atlas tile referenced by a kept scroll layer must survive composite frames after owner drop"
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            assert!(window.has_deferred_atlas_drops);
+            let scans = window.atlas_scene_scans;
+            for _ in 0..4 {
+                window.draw(cx).clear(cx);
+                assert!(window.has_image_atlas_entry(&probe));
+            }
+            assert_eq!(window.atlas_scene_scans, scans);
+            entity.update(cx, |host, cx| {
+                host.show_scroll = false;
+                cx.notify();
+            });
+            window.fast_layers.layers.clear();
+            window.fast_layers.forced_decision = None;
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(
+            !probe_in(cx),
+            "atlas tile must be reclaimed once the scroll layer drops it"
+        );
+    }
 }

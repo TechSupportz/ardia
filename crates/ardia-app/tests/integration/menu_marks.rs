@@ -1,105 +1,17 @@
-use std::sync::Arc;
-
-use ardia_app::{AppCoordinator, CoordinatorConfig};
-use ardia_engine::{BrowserEngine, MockBrowserEngine};
+use ardia_state::ProfileId;
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
 use ardia_state::model::TabPin;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, ProfileId, TabId, WindowId};
 use ardia_ui::UiHost;
 
-struct Harness {
-    app: Arc<AppCoordinator>,
-}
-
-impl Harness {
-    fn new() -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("menu-marks"),
-        ));
-        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn state(&self) -> Arc<BrowserState> {
-        self.app.store().snapshot()
-    }
-
-    fn mains(&self) -> Vec<WindowId> {
-        let state = self.state();
-        state
-            .window_order
-            .iter()
-            .filter(|id| {
-                state
-                    .window(id.as_str())
-                    .is_some_and(|w| w.kind == WindowKind::Main)
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn window(&self) -> WindowId {
-        self.mains()[0].clone()
-    }
-
-    fn settings(&self, patch: SettingsPatch) {
-        self.app
-            .dispatch_action(Action::UpdateSettings {
-                patch,
-                from_sync: false,
-            })
-            .unwrap();
-        self.pump();
-    }
-
-    fn open(&self, url: &str) -> TabId {
-        let tab = self
-            .app
-            .dispatch_action(Action::NewTab {
-                window: self.window(),
-                tab: NewTab {
-                    url: Some(url.into()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        self.app
-            .dispatch_action(Action::ActivateTab { tab: tab.clone() })
-            .unwrap();
-        self.pump();
-        tab
-    }
-}
+use crate::common::Harness;
 
 #[test]
 fn page_command_marks_read_the_peek_when_commands_target_it() {
-    let h = Harness::new();
+    let h = Harness::new("menu-marks");
     let window = h.window();
-    h.open("ardia://history");
+    h.open_active("ardia://history");
     h.app
         .dispatch_action(Action::OpenPeek {
             window,
@@ -115,7 +27,7 @@ fn page_command_marks_read_the_peek_when_commands_target_it() {
 
 #[test]
 fn settings_choices_and_toggles_are_checked_in_the_menu() {
-    let h = Harness::new();
+    let h = Harness::new("menu-marks");
     let marks = h.app.menu_marks(&h.state());
     assert!(marks.is_checked("setAppearance", Some("auto")));
     assert!(!marks.is_checked("setAppearance", Some("dark")));
@@ -151,7 +63,7 @@ fn settings_choices_and_toggles_are_checked_in_the_menu() {
 
 #[test]
 fn merge_all_windows_is_disabled_when_incognito_is_key() {
-    let h = Harness::new();
+    let h = Harness::new("menu-marks");
     for kind in [WindowKind::Main, WindowKind::Incognito] {
         h.app
             .dispatch_action(Action::OpenWindow {
@@ -163,13 +75,64 @@ fn merge_all_windows_is_disabled_when_incognito_is_key() {
             .unwrap();
         h.pump();
     }
-    assert!(h.mains().len() >= 2);
+    assert!(h.windows(WindowKind::Main).len() >= 2);
     assert!(!h.app.command_enabled("mergeAllWindows", None));
 }
 
 #[test]
+fn per_site_adaptive_dark_mode_is_disabled_when_incognito_is_key() {
+    let h = Harness::new("menu-marks");
+    h.settings(SettingsPatch::new().set("appearance", "dark"));
+    for kind in [WindowKind::Main, WindowKind::Incognito] {
+        h.app
+            .dispatch_action(Action::OpenWindow {
+                kind,
+                profile: None,
+                url: Some("https://example.com/".into()),
+                frame: None,
+            })
+            .unwrap();
+        h.pump();
+        let command = "toggleAdaptiveDarkModeForSite";
+        let private = kind == WindowKind::Incognito;
+        assert_eq!(
+            h.app.menu_marks(&h.state()).is_disabled(command, None),
+            private
+        );
+        assert_eq!(h.app.command_enabled(command, None), !private);
+    }
+}
+
+#[test]
+fn per_site_adaptive_dark_mode_is_checked_where_the_site_adapts() {
+    let h = Harness::new("menu-marks");
+    h.settings(SettingsPatch::new().set("appearance", "dark"));
+    h.app
+        .dispatch_action(Action::OpenWindow {
+            kind: WindowKind::Main,
+            profile: None,
+            url: Some("https://example.com/".into()),
+            frame: None,
+        })
+        .unwrap();
+    h.pump();
+    let command = "toggleAdaptiveDarkModeForSite";
+    assert!(!h.app.menu_marks(&h.state()).is_checked(command, None));
+    h.settings(SettingsPatch::new().set(
+        "adaptiveDarkModeSites",
+        serde_json::json!({"example.com": true}),
+    ));
+    assert!(h.app.menu_marks(&h.state()).is_checked(command, None));
+    h.settings(SettingsPatch::new().set("adaptiveDarkMode", true).set(
+        "adaptiveDarkModeSites",
+        serde_json::json!({"example.com": false}),
+    ));
+    assert!(!h.app.menu_marks(&h.state()).is_checked(command, None));
+}
+
+#[test]
 fn page_and_window_commands_grey_out_where_they_cannot_run() {
-    let h = Harness::new();
+    let h = Harness::new("menu-marks");
     assert!(!h.app.command_enabled("mergeAllWindows", None));
     assert!(!h.app.command_enabled("focusNextPane", None));
     assert!(!h.app.command_enabled("moveSplitPaneLeft", None));
@@ -193,7 +156,7 @@ fn page_and_window_commands_grey_out_where_they_cannot_run() {
     assert!(!h.app.command_enabled("copyUrl", None));
     assert!(!h.app.command_enabled("hideElement", None));
 
-    let page = h.open("https://example.com/");
+    let page = h.open_active("https://example.com/");
     assert!(h.app.command_enabled("reload", None));
     assert!(h.app.command_enabled("copyUrl", None));
     assert!(h.app.command_enabled("hideElement", None));
@@ -203,7 +166,7 @@ fn page_and_window_commands_grey_out_where_they_cannot_run() {
             .command_enabled("moveTabToProfile", Some(profile.as_str()))
     );
 
-    h.open("ardia://history");
+    h.open_active("ardia://history");
     assert!(!h.app.command_enabled("reload", None));
     assert!(h.app.command_enabled("copyUrl", None));
 
@@ -214,8 +177,8 @@ fn page_and_window_commands_grey_out_where_they_cannot_run() {
 
 #[test]
 fn titles_follow_the_active_tab() {
-    let h = Harness::new();
-    let tab = h.open("https://pinned.example/");
+    let h = Harness::new("menu-marks");
+    let tab = h.open_active("https://pinned.example/");
     let marks = h.app.menu_marks(&h.state());
     assert_eq!(marks.title("togglePin", None), None);
     assert_eq!(
@@ -260,8 +223,8 @@ fn titles_follow_the_active_tab() {
 
 #[test]
 fn with_a_peek_open_close_tab_closes_the_peek_and_page_marks_follow_the_tab_under_it() {
-    let h = Harness::new();
-    let under = h.open("https://under.example/");
+    let h = Harness::new("menu-marks");
+    let under = h.open_active("https://under.example/");
     h.app
         .dispatch_action(Action::AddBookmark {
             profile: ProfileId::new("default"),
@@ -304,9 +267,9 @@ fn with_a_peek_open_close_tab_closes_the_peek_and_page_marks_follow_the_tab_unde
 
 #[test]
 fn close_peek_names_the_close_only_while_the_peek_is_shown_and_the_bar_is_shut() {
-    let h = Harness::new();
-    let other = h.open("https://other.example/");
-    let source = h.open("https://source.example/");
+    let h = Harness::new("menu-marks");
+    let other = h.open_active("https://other.example/");
+    let source = h.open_active("https://source.example/");
     h.app
         .dispatch_action(Action::OpenPeek {
             window: h.window(),
@@ -359,6 +322,12 @@ fn close_peek_names_the_close_only_while_the_peek_is_shown_and_the_bar_is_shut()
 
 #[cfg(target_os = "macos")]
 mod bar {
+    use std::sync::Arc;
+
+    use ardia_state::BrowserState;
+    use ardia_state::ids::IdGen;
+    use ardia_state::persistence::session::{LoadOptions, SessionData};
+
     use super::*;
     use ardia_app::menu_bridge::native;
     use ardia_engine::macos::menu::{MenuBar, MenuItem};
@@ -396,7 +365,7 @@ mod bar {
 
     #[test]
     fn the_built_bar_carries_checks_disabled_items_and_titles() {
-        let h = Harness::new();
+        let h = Harness::new("menu-marks");
         h.settings(SettingsPatch::new().set("minimalismMode", true));
         let bar = built(&h);
         assert!(command(&bar, "toggleMinimalism", None).checked);
@@ -412,7 +381,7 @@ mod bar {
 
     #[test]
     fn move_to_window_lists_only_the_other_windows() {
-        let h = Harness::new();
+        let h = Harness::new("menu-marks");
         let first = h.window();
         h.app
             .dispatch_action(Action::OpenWindow {
@@ -435,14 +404,14 @@ mod bar {
         );
         assert!(context.windows.iter().all(|entry| !entry.current));
         assert!(context.windows[0].title.starts_with("Personal — "));
-        assert!(h.mains().contains(&first));
+        assert!(h.windows(WindowKind::Main).contains(&first));
     }
 
     #[test]
     fn closed_groups_get_their_own_history_section() {
-        let h = Harness::new();
-        let a = h.open("https://a.example/");
-        let b = h.open("https://b.example/");
+        let h = Harness::new("menu-marks");
+        let a = h.open_active("https://a.example/");
+        let b = h.open_active("https://b.example/");
         let group = h
             .app
             .dispatch_action(Action::CreateGroup {
@@ -490,7 +459,7 @@ mod bar {
 
     #[test]
     fn hidden_bookmarks_hide_the_bookmarks_menu_and_its_items() {
-        let h = Harness::new();
+        let h = Harness::new("menu-marks");
         let shown = native::menu_bar(&native::menu_context(&h.state(), &[]));
         let bookmarks = shown.menus.iter().find(|m| m.title == "Bookmarks").unwrap();
         assert!(!bookmarks.hidden);
@@ -519,8 +488,8 @@ mod bar {
 
     #[test]
     fn a_drawn_menu_bar_greys_what_cannot_run() {
-        let h = Harness::new();
-        h.open("https://no-history.example/");
+        let h = Harness::new("menu-marks");
+        h.open_active("https://no-history.example/");
         let app = h.app.clone();
         let available = move |command: &str, arg: Option<&str>| app.command_enabled(command, arg);
         let mut bar = built(&h);
@@ -581,7 +550,7 @@ mod bar {
 
     #[test]
     fn show_onboarding_is_only_in_debug_builds() {
-        let h = Harness::new();
+        let h = Harness::new("menu-marks");
         let context = native::menu_context(&h.state(), &[]);
         assert_eq!(context.show_onboarding, cfg!(debug_assertions));
     }
@@ -589,7 +558,7 @@ mod bar {
 
 #[test]
 fn menu_folder_actions_need_a_browser_window() {
-    let h = Harness::new();
+    let h = Harness::new("menu-marks");
     let window = h.window();
     assert!(h.app.command_enabled("addFolderToSidebar", Some("folder")));
     assert!(h.app.command_enabled("restoreArcFolders", Some("folder")));
@@ -598,14 +567,14 @@ fn menu_folder_actions_need_a_browser_window() {
         .dispatch(Action::CloseWindow { window })
         .unwrap();
     h.pump();
-    assert!(h.mains().is_empty());
+    assert!(h.windows(WindowKind::Main).is_empty());
     assert!(!h.app.command_enabled("addFolderToSidebar", Some("folder")));
     assert!(!h.app.command_enabled("restoreArcFolders", Some("folder")));
 }
 
 #[test]
 fn menu_folder_actions_are_disabled_in_little_ardia() {
-    let h = Harness::new();
+    let h = Harness::new("menu-marks");
     let main = h.window();
     let little = h
         .app
@@ -630,11 +599,15 @@ fn menu_folder_actions_are_disabled_in_little_ardia() {
 
 #[test]
 fn menu_reopens_a_window_beyond_the_recent_history_limit() {
-    let h = Harness::new();
+    let h = Harness::new("menu-marks");
     let first = h.window();
     h.app.run_command("newWindow", None).unwrap();
     h.pump();
-    let closed_window = h.mains().into_iter().find(|id| *id != first).unwrap();
+    let closed_window = h
+        .windows(WindowKind::Main)
+        .into_iter()
+        .find(|id| *id != first)
+        .unwrap();
     h.app
         .dispatch_action(Action::NewTab {
             window: closed_window.clone(),
@@ -654,7 +627,7 @@ fn menu_reopens_a_window_beyond_the_recent_history_limit() {
         .expect("the closed window")
         .clone();
     for offset in 1..=11 {
-        let tab = h.open(&format!("https://closed-tab-{offset}.example/"));
+        let tab = h.open_active(&format!("https://closed-tab-{offset}.example/"));
         h.app
             .store()
             .dispatch_at(

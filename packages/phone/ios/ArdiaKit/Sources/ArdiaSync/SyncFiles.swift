@@ -44,8 +44,12 @@ struct SyncJournal: Codable, Equatable, Sendable {
   mutating func add(scope: String, batches: [String]) throws {
     for batch in batches {
       let seq = try JSONDecoder().decode(Sequence.self, from: Data(batch.utf8)).seq
-      if entries.contains(where: { $0.scope == scope && $0.seq == seq }) { continue }
-      entries.append(Entry(scope: scope, seq: seq, batch: batch))
+      let entry = Entry(scope: scope, seq: seq, batch: batch)
+      if let index = entries.firstIndex(where: { $0.scope == scope && $0.seq == seq }) {
+        entries[index] = entry
+      } else {
+        entries.append(entry)
+      }
     }
   }
 

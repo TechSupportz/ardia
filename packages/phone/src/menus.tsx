@@ -15,9 +15,11 @@ export type MenuItem = {
   children?: MenuItem[];
 };
 
-export type MenuAppearance = LookColors & { dark?: boolean };
+export type MenuAppearance = LookColors & { dark?: boolean; accent?: string; wash?: string };
 
 export type ContextMenuHandle = { show(pressX?: number, pressY?: number): Promise<void> };
+
+export type TabDragItem = { id: string; url: string; title: string; localOnly?: boolean };
 
 export type ContextMenuProps = ViewProps & {
   ref?: Ref<ContextMenuHandle>;
@@ -29,6 +31,9 @@ export type ContextMenuProps = ViewProps & {
   onClose?: () => void;
   appearance?: MenuAppearance;
   previewRadius?: number;
+  dragItem?: TabDragItem | null;
+  onDragStart?: (id: string) => void;
+  onDragEnd?: (id: string, moved: boolean) => void;
   children?: ReactNode;
 };
 
@@ -42,8 +47,10 @@ type NativeMenus = {
   actionSheet?(options: ActionSheetOptions): Promise<string | null>;
 };
 
-type NativeProps = Omit<ContextMenuProps, "onSelect" | "onOpen" | "onClose"> & {
+type NativeProps = Omit<ContextMenuProps, "onSelect" | "onOpen" | "onClose" | "onDragStart" | "onDragEnd"> & {
   onSelect: (event: NativeSyntheticEvent<{ id: string }>) => void;
+  onDragStart?: (event: NativeSyntheticEvent<{ id: string }>) => void;
+  onDragEnd?: (event: NativeSyntheticEvent<{ id: string; moved: boolean }>) => void;
   onOpen?: () => void;
   onClose?: () => void;
 };
@@ -58,7 +65,7 @@ export const nativeMenusAvailable = (): { contextMenu: boolean; actionSheet: boo
   actionSheet: native?.hasActionSheet === true && typeof native.actionSheet === "function",
 });
 
-export function ContextMenuView({ ref, onSelect, onOpen, onClose, trigger = "longPress", ...rest }: ContextMenuProps) {
+export function ContextMenuView({ ref, onSelect, onOpen, onClose, onDragStart, onDragEnd, dragItem, trigger = "longPress", ...rest }: ContextMenuProps) {
   if (!nativeMenusAvailable().contextMenu) return createElement(View, rest);
   return createElement(view(), {
     ...rest,
@@ -67,6 +74,9 @@ export function ContextMenuView({ ref, onSelect, onOpen, onClose, trigger = "lon
     onSelect: (event: NativeSyntheticEvent<{ id: string }>) => onSelect(event.nativeEvent.id),
     onOpen: onOpen ? () => onOpen() : undefined,
     onClose: onClose ? () => onClose() : undefined,
+    ...(dragItem === undefined ? {} : { dragItem }),
+    onDragStart: onDragStart ? (event: NativeSyntheticEvent<{ id: string }>) => onDragStart(event.nativeEvent.id) : undefined,
+    onDragEnd: onDragEnd ? (event: NativeSyntheticEvent<{ id: string; moved: boolean }>) => onDragEnd(event.nativeEvent.id, event.nativeEvent.moved) : undefined,
   });
 }
 

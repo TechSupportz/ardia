@@ -6,7 +6,10 @@ pub const ARRIVAL_PAIRING_SECONDS: f64 = 1.0;
 pub const HIDDEN_LIMIT_SECONDS: f64 = 0.5;
 pub const HOLD_LIMIT_SECONDS: f64 = 0.8;
 pub const ACTIVATED_WITHOUT_WINDOWS_FLAG: isize = 0x400;
-pub const WINDOW_MANAGER_BUNDLES: [&str; 2] = ["com.apple.dock", "com.apple.WindowManager"];
+pub const WINDOW_MANAGER_EXECUTABLES: [&str; 2] = [
+    "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+    "/System/Library/CoreServices/WindowManager.app/Contents/MacOS/WindowManager",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kept {
@@ -70,9 +73,13 @@ pub fn under_pointer(
     resolve(front_to_back.to_vec(), refresh, clicked_below).0
 }
 
+pub fn window_manager_executable(path: &str) -> bool {
+    WINDOW_MANAGER_EXECUTABLES.contains(&path)
+}
+
 pub fn left_to_window_manager(
     own: i32,
-    window_managers: &HashSet<i32>,
+    mut is_window_manager: impl FnMut(i32) -> bool,
     front_to_back: &[Listed],
     refresh: impl FnMut() -> Vec<Listed>,
     clicked_below: impl FnMut(i64) -> i64,
@@ -84,7 +91,7 @@ pub fn left_to_window_manager(
     let Some(hit) = hit else {
         return false;
     };
-    if window_managers.contains(&hit.owner) {
+    if hit.owner != own && is_window_manager(hit.owner) {
         return true;
     }
     hit.owner == own && list.iter().find(|listed| listed.layer == 0) == Some(&hit)
@@ -147,11 +154,36 @@ pub fn pick_key(has_key: bool, front_to_back: &[KeyCandidate]) -> Option<usize> 
     })
 }
 
+pub fn little_links_possible(
+    links_open_in_little_ardia: bool,
+    air_traffic: &ardia_state::air_traffic::AirTrafficConfig,
+) -> bool {
+    use ardia_state::air_traffic::OpenAs;
+    links_open_in_little_ardia
+        || air_traffic
+            .fallback
+            .as_ref()
+            .is_some_and(|target| target.open == OpenAs::LittleArdia)
+        || air_traffic
+            .rules
+            .iter()
+            .any(|rule| rule.enabled && rule.target.open == OpenAs::LittleArdia)
+}
+
+pub fn listed_for_activation(
+    expected: bool,
+    little_links_possible: impl FnOnce() -> bool,
+    list: impl FnOnce() -> Vec<Listed>,
+) -> Option<Vec<Listed>> {
+    (expected || little_links_possible()).then(list)
+}
+
 pub fn within(since: Option<std::time::Instant>, seconds: f64) -> bool {
     since.is_some_and(|at| at.elapsed().as_secs_f64() < seconds)
 }
 
 impl crate::coordinator::AppCoordinator {
+    #[cfg(target_os = "macos")]
     pub(crate) fn steady_browser_window(&self, window: &ardia_state::WindowId) -> bool {
         let tabbed = self
             .store()
@@ -204,7 +236,6 @@ pub fn little_opened(
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashSet;
     use std::ffi::c_void;
     use std::ptr::NonNull;
     use std::sync::{Arc, Weak as ArcWeak};
@@ -214,13 +245,18 @@ mod mac {
     use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
     use objc2::{class, msg_send, sel};
-    use objc2_foundation::{NSPoint, NSString};
+    use objc2_foundation::NSPoint;
 
     use super::*;
     use crate::coordinator::AppCoordinator;
     use crate::counted::main_queue::{later_on_main, soon_on_main};
     use crate::counted::token;
     use crate::main_thread::mac::{app, app_active, on_main_thread};
+
+    mod stage_manager;
+    mod window_list;
+
+    use window_list::on_screen_windows;
 
     const ON_SCREEN_ONLY: u32 = 1 << 0;
     const EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
@@ -235,12 +271,6 @@ mod mac {
     unsafe extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, window: u32) -> *const AnyObject;
         fn CFRelease(object: *const c_void);
-        fn CFPreferencesAppSynchronize(application: *const c_void) -> u8;
-        fn CFPreferencesGetAppBooleanValue(
-            key: *const c_void,
-            application: *const c_void,
-            valid: *mut u8,
-        ) -> u8;
         fn getpid() -> i32;
     }
 
@@ -287,6 +317,16 @@ mod mac {
         coordinator().is_some_and(|c| c.store().snapshot().settings.open_links_in_little_ardia)
     }
 
+    fn little_links_possible() -> bool {
+        coordinator().is_some_and(|c| {
+            let state = c.store().snapshot();
+            super::little_links_possible(
+                state.settings.open_links_in_little_ardia,
+                &state.air_traffic,
+            )
+        })
+    }
+
     fn steady_browser(window: &AnyObject) -> bool {
         let Some(coordinator) = coordinator() else {
             return false;
@@ -304,6 +344,7 @@ mod mac {
         if INSTALLED.replace(true) {
             return;
         }
+        stage_manager::watch();
         ardia_engine::macos::set_open_urls_observer(link_arrived);
         observe(
             "NSApplicationWillBecomeActiveNotification",
@@ -320,24 +361,13 @@ mod mac {
     }
 
     fn observe(name: &str, handler: fn()) {
-        unsafe {
-            let center: Option<Retained<AnyObject>> =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-            let Some(center) = center else {
-                return;
-            };
-            let block = RcBlock::new(move |_: NonNull<AnyObject>| handler());
-            let name = NSString::from_str(name);
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: nothing,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-        }
+        let block = RcBlock::new(move |_: NonNull<AnyObject>| handler());
+        crate::note_center::observe_forever(
+            crate::note_center::Center::App,
+            name,
+            crate::note_center::Queue::Posting,
+            &block,
+        );
     }
 
     pub fn link_arrived(urls: &[String]) {
@@ -457,25 +487,24 @@ mod mac {
 
     fn will_become_active() {
         release(false, true);
-        let on_screen = on_screen_windows();
-        let placements = placements(&on_screen);
-        let (expected, may_carry) = with(|order| {
+        let expected = with(|order| {
+            within(order.shortcut_at, ARRIVAL_PAIRING_SECONDS) || little_link_expected(order)
+        });
+        let on_screen = listed_for_activation(expected, little_links_possible, on_screen_windows);
+        let placements = on_screen.as_deref().map(placements).unwrap_or_default();
+        let may_carry = with(|order| {
             order.activation += 1;
             order.placements = placements;
             order.activated_at = None;
             order.kept_early = false;
-            let summoned = within(order.shortcut_at, ARRIVAL_PAIRING_SECONDS);
-            (
-                summoned || little_link_expected(order),
-                !order.placements.is_empty(),
-            )
+            !order.placements.is_empty()
         });
         let hold_pending = !expected
             && links_open_in_little_ardia()
             && may_carry
             && activated_without_windows()
             && !stage_manager_orders_windows()
-            && !window_manager_activated(&on_screen);
+            && !window_manager_activated(on_screen.as_deref().unwrap_or_default());
         with(|order| order.hold_pending = hold_pending);
         raise::allow();
         if expected || hold_pending {
@@ -544,24 +573,11 @@ mod mac {
     }
 
     fn stage_manager_orders_windows() -> bool {
-        if !stage_manager_on() {
+        if !stage_manager::on() {
             return false;
         }
         report(Kept::StageManager);
         true
-    }
-
-    fn stage_manager_on() -> bool {
-        let domain = NSString::from_str("com.apple.WindowManager");
-        let key = NSString::from_str("GloballyEnabled");
-        unsafe {
-            CFPreferencesAppSynchronize(Retained::as_ptr(&domain).cast());
-            CFPreferencesGetAppBooleanValue(
-                Retained::as_ptr(&key).cast(),
-                Retained::as_ptr(&domain).cast(),
-                std::ptr::null_mut(),
-            ) != 0
-        }
     }
 
     fn window_manager_activated(on_screen: &[Listed]) -> bool {
@@ -573,14 +589,10 @@ mod mac {
     }
 
     fn left_to_window_manager_now(on_screen: &[Listed]) -> bool {
-        let managers: HashSet<i32> = WINDOW_MANAGER_BUNDLES
-            .iter()
-            .flat_map(|bundle| pids_of(bundle))
-            .collect();
         let pointer: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
         left_to_window_manager(
             unsafe { getpid() },
-            &managers,
+            runs_window_manager,
             on_screen,
             on_screen_windows,
             |below| {
@@ -592,21 +604,15 @@ mod mac {
         )
     }
 
-    fn pids_of(bundle: &str) -> Vec<i32> {
-        let bundle = NSString::from_str(bundle);
-        let apps: Option<Retained<AnyObject>> = unsafe {
-            msg_send![class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: &*bundle]
-        };
-        let Some(apps) = apps else {
-            return Vec::new();
-        };
-        let count: usize = unsafe { msg_send![&*apps, count] };
-        (0..count)
-            .map(|index| {
-                let app: *mut AnyObject = unsafe { msg_send![&*apps, objectAtIndex: index] };
-                unsafe { msg_send![app, processIdentifier] }
-            })
-            .collect()
+    fn runs_window_manager(pid: i32) -> bool {
+        let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let written =
+            unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        usize::try_from(written)
+            .ok()
+            .filter(|&written| written > 0)
+            .and_then(|written| std::str::from_utf8(&path[..written]).ok())
+            .is_some_and(window_manager_executable)
     }
 
     fn hold() {
@@ -829,22 +835,24 @@ mod mac {
     }
 
     fn raise_front_window(placed: &[Retained<AnyObject>], picking_key: bool) {
-        let app = app();
-        if app.is_null() {
-            return;
+        if let Some(app) = unsafe { app().as_ref() } {
+            raise_front_window_in(app, placed, picking_key);
         }
+    }
+
+    fn raise_front_window_in(app: &AnyObject, placed: &[Retained<AnyObject>], picking_key: bool) {
         let main: Option<Retained<AnyObject>> = unsafe { msg_send![app, mainWindow] };
         let key: Option<Retained<AnyObject>> = unsafe { msg_send![app, keyWindow] };
         let has_key = key.is_some();
+        let sender: *const AnyObject = std::ptr::null();
         for window in [main, key].into_iter().flatten() {
             let visible: bool = unsafe { msg_send![&*window, isVisible] };
             let mini: bool = unsafe { msg_send![&*window, isMiniaturized] };
             if visible && !mini {
-                let nothing: *const AnyObject = std::ptr::null();
-                let _: () = unsafe { msg_send![&*window, orderFront: nothing] };
+                let _: () = unsafe { msg_send![&*window, orderFront: sender] };
             }
         }
-        if !picking_key {
+        if !picking_key || has_key {
             return;
         }
         let mut candidates: Vec<Retained<AnyObject>> = placed.to_vec();
@@ -878,55 +886,106 @@ mod mac {
         let Some(picked) = pick_key(has_key, &described) else {
             return;
         };
-        let nothing: *const AnyObject = std::ptr::null();
-        let _: () = unsafe { msg_send![&*candidates[picked], makeKeyAndOrderFront: nothing] };
+        let _: () = unsafe { msg_send![&*candidates[picked], makeKeyAndOrderFront: sender] };
         report(Kept::KeyRestored);
     }
 
-    fn number_for(entry: &AnyObject, key: &str) -> Option<i64> {
-        let key = NSString::from_str(key);
-        let value: Option<Retained<AnyObject>> = unsafe { msg_send![entry, objectForKey: &*key] };
-        value.map(|value| unsafe { msg_send![&*value, longLongValue] })
-    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use objc2::runtime::NSObject;
+        use objc2::{AnyThread, DefinedClass, Message, define_class};
+        use objc2_foundation::NSArray;
 
-    fn string_for(entry: &AnyObject, key: &str) -> Option<String> {
-        let key = NSString::from_str(key);
-        let value: Option<Retained<NSString>> = unsafe { msg_send![entry, objectForKey: &*key] };
-        value.map(|value| value.to_string())
-    }
+        #[derive(Default)]
+        struct Calls {
+            has_key: bool,
+            raises: Cell<usize>,
+            ordered: Cell<usize>,
+            space: Cell<usize>,
+        }
 
-    fn on_screen_windows() -> Vec<Listed> {
-        let list =
-            unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP_ELEMENTS, 0) };
-        if list.is_null() {
-            return Vec::new();
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[name = "ArdiaLinkActivationProbe"]
+            #[ivars = Calls]
+            struct Probe;
+
+            impl Probe {
+                #[unsafe(method_id(mainWindow))]
+                fn main_window(&self) -> Retained<Self> {
+                    self.retain()
+                }
+
+                #[unsafe(method_id(keyWindow))]
+                fn key_window(&self) -> Option<Retained<Self>> {
+                    self.ivars().has_key.then(|| self.retain())
+                }
+
+                #[unsafe(method(orderFront:))]
+                fn order_front(&self, _sender: *const AnyObject) {
+                    let raises = &self.ivars().raises;
+                    raises.set(raises.get() + 1);
+                }
+
+                #[unsafe(method_id(orderedWindows))]
+                fn ordered_windows(&self) -> Retained<NSArray<Self>> {
+                    let ordered = &self.ivars().ordered;
+                    ordered.set(ordered.get() + 1);
+                    NSArray::from_slice(&[self])
+                }
+
+                #[unsafe(method(isOnActiveSpace))]
+                fn on_active_space(&self) -> bool {
+                    let space = &self.ivars().space;
+                    space.set(space.get() + 1);
+                    true
+                }
+
+                #[unsafe(method(isVisible))]
+                fn visible(&self) -> bool {
+                    true
+                }
+
+                #[unsafe(method(isMiniaturized))]
+                fn miniaturized(&self) -> bool {
+                    false
+                }
+
+                #[unsafe(method(level))]
+                fn level(&self) -> isize {
+                    NORMAL_LEVEL
+                }
+
+                #[unsafe(method(canBecomeKeyWindow))]
+                fn can_become_key(&self) -> bool {
+                    true
+                }
+            }
+        );
+
+        #[test]
+        fn only_a_missing_key_window_needs_candidate_queries() {
+            for (has_key, picking_key, expected) in
+                [(false, false, 0), (false, true, 1), (true, true, 0)]
+            {
+                let this = Probe::alloc().set_ivars(Calls {
+                    has_key,
+                    ..Calls::default()
+                });
+                let app: Retained<Probe> = unsafe { msg_send![super(this), init] };
+                raise_front_window_in(&app, &[], picking_key);
+                let calls = app.ivars();
+                let raises = calls.raises.get();
+                let ordered = calls.ordered.get();
+                let space = calls.space.get();
+                eprintln!(
+                    "has_key={has_key} picking_key={picking_key}\norderFront={raises} orderedWindows={ordered} isOnActiveSpace={space}"
+                );
+                assert_eq!(raises, 1 + usize::from(has_key));
+                assert_eq!((ordered, space), (expected, expected));
+            }
         }
-        let list_ref = unsafe { &*list };
-        let count: usize = unsafe { msg_send![list_ref, count] };
-        let mut infos = Vec::with_capacity(count);
-        for index in 0..count {
-            let entry: *mut AnyObject = unsafe { msg_send![list_ref, objectAtIndex: index] };
-            let Some(entry) = (unsafe { entry.as_ref() }) else {
-                continue;
-            };
-            let (Some(number), Some(owner), Some(layer)) = (
-                number_for(entry, "kCGWindowNumber"),
-                number_for(entry, "kCGWindowOwnerPID"),
-                number_for(entry, "kCGWindowLayer"),
-            ) else {
-                continue;
-            };
-            let window_server =
-                string_for(entry, "kCGWindowOwnerName").as_deref() == Some("Window Server");
-            infos.push(Listed {
-                number,
-                owner: owner as i32,
-                layer,
-                window_server,
-            });
-        }
-        unsafe { CFRelease(list.cast()) };
-        infos
     }
 
     fn placements(list: &[Listed]) -> Vec<Placement> {
@@ -1134,8 +1193,8 @@ mod tests {
         }
     }
 
-    fn managers() -> HashSet<i32> {
-        [DOCK, STAGE_MANAGER].into_iter().collect()
+    fn is_manager(pid: i32) -> bool {
+        [DOCK, STAGE_MANAGER].contains(&pid)
     }
 
     fn listed(scene: &[Placed]) -> Vec<Listed> {
@@ -1145,11 +1204,28 @@ mod tests {
     fn left(scene: &[Placed], at: Option<(f64, f64)>) -> bool {
         left_to_window_manager(
             OWN,
-            &managers(),
+            is_manager,
             &listed(scene),
             Vec::new,
             clicked_below(scene, at.unwrap_or(POINTER)),
         )
+    }
+
+    #[test]
+    fn only_the_system_dock_and_stage_manager_executables_are_window_managers() {
+        assert!(window_manager_executable(
+            "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
+        ));
+        assert!(window_manager_executable(
+            "/System/Library/CoreServices/WindowManager.app/Contents/MacOS/WindowManager"
+        ));
+        assert!(!window_manager_executable(
+            "/System/Library/CoreServices/Dock.app/Contents/XPCServices/DockHelper.xpc/Contents/MacOS/DockHelper"
+        ));
+        assert!(!window_manager_executable(
+            "/Applications/WattDock.app/Contents/MacOS/WattDock"
+        ));
+        assert!(!window_manager_executable(""));
     }
 
     #[test]
@@ -1303,7 +1379,7 @@ mod tests {
         let mut refreshes = 0;
         let held = !left_to_window_manager(
             OWN,
-            &managers(),
+            is_manager,
             &listed(&scene),
             || {
                 refreshes += 1;
@@ -1326,7 +1402,7 @@ mod tests {
         let mut refreshes = 0;
         assert!(left_to_window_manager(
             OWN,
-            &managers(),
+            is_manager,
             &listed(&stale),
             || {
                 refreshes += 1;
@@ -1352,7 +1428,7 @@ mod tests {
         let mut index = 0;
         assert!(left_to_window_manager(
             OWN,
-            &managers(),
+            is_manager,
             &listed(&stale),
             || listed(&refreshed),
             |_| {
@@ -1377,7 +1453,7 @@ mod tests {
     fn an_empty_window_list_holds_nothing() {
         assert!(left_to_window_manager(
             OWN,
-            &managers(),
+            is_manager,
             &[],
             Vec::new,
             |_| 0
@@ -1497,5 +1573,60 @@ mod tests {
         for (kept, field) in fields {
             assert_eq!(kept.field(), field, "{kept:?}");
         }
+    }
+
+    #[test]
+    fn activation_lists_windows_only_when_a_little_ardia_link_can_follow() {
+        use std::cell::Cell;
+        for (expected, possible, lists, asks) in [
+            (false, false, 0, 1),
+            (false, true, 1, 1),
+            (true, false, 1, 0),
+            (true, true, 1, 0),
+        ] {
+            let listed = Cell::new(0);
+            let asked = Cell::new(0);
+            let on_screen = listed_for_activation(
+                expected,
+                || {
+                    asked.set(asked.get() + 1);
+                    possible
+                },
+                || {
+                    listed.set(listed.get() + 1);
+                    vec![Listed {
+                        number: 1,
+                        owner: OWN,
+                        layer: 0,
+                        window_server: false,
+                    }]
+                },
+            );
+            assert_eq!(
+                listed.get(),
+                lists,
+                "expected={expected} possible={possible}"
+            );
+            assert_eq!(asked.get(), asks, "expected={expected} possible={possible}");
+            assert_eq!(on_screen.is_some(), lists == 1);
+        }
+    }
+
+    #[test]
+    fn little_links_are_possible_from_the_setting_or_a_little_ardia_route() {
+        use ardia_state::air_traffic::{AirTrafficConfig, OpenAs, Target};
+        let routed = |open| AirTrafficConfig {
+            fallback: Some(Target {
+                profile_id: None,
+                open,
+                group_key: None,
+            }),
+            ..AirTrafficConfig::default()
+        };
+        let none = AirTrafficConfig::default();
+        assert!(!little_links_possible(false, &none));
+        assert!(little_links_possible(true, &none));
+        assert!(!little_links_possible(false, &routed(OpenAs::Tab)));
+        assert!(little_links_possible(false, &routed(OpenAs::LittleArdia)));
     }
 }

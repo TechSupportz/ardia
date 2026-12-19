@@ -9,6 +9,7 @@ import com.ardia.appmodel.SystemLink
 import com.ardia.browser.android.system.SystemDevice
 import com.ardia.browser.android.system.SystemSnapshot
 import com.ardia.browser.android.system.SystemTab
+import com.ardia.phone.PhoneSystemLinks
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -41,8 +42,8 @@ class ShareSheetModel(
     val page: SharedPage,
     val snapshot: SystemSnapshot,
     private val scope: CoroutineScope,
-    private val open: (String) -> Boolean,
-    private val send: suspend (SharedPage, SystemDevice) -> Boolean,
+    private val open: (SystemLink) -> Boolean,
+    private val send: suspend (SharedPage, SystemDevice, String?) -> Boolean,
     private val finish: () -> Unit,
     val cancel: () -> Unit,
     private val syncOffered: Boolean = true,
@@ -74,15 +75,25 @@ class ShareSheetModel(
 
     val opensPage: Boolean get() = page.url != null
 
+    val shareSpaces = if (syncOffered && snapshot.isSyncEnabled && page.url != null) snapshot.shareSpaces else emptyList()
+    var selectedSpaceId by mutableStateOf(snapshot.selectedSpaceId ?: shareSpaces.firstOrNull()?.id)
+        private set
+
     val sendTargets: List<SystemDevice>
-        get() = if (syncOffered && snapshot.isSyncEnabled && page.url != null) snapshot.sendTargets else emptyList()
+        get() = if (syncOffered && snapshot.isSyncEnabled && page.url != null) {
+            shareSpaces.firstOrNull { it.id == selectedSpaceId }?.targets ?: snapshot.sendTargets
+        } else emptyList()
+
+    fun selectSpace(id: String) {
+        if (phase == Phase.Ready && shareSpaces.any { it.id == id }) selectedSpaceId = id
+    }
 
     val offersSyncHint: Boolean get() = syncOffered && page.url != null && !snapshot.isSyncEnabled
 
     val sendsOnlyToMacs: Boolean get() = sendTargets.all { it.isMac }
 
     fun openInArdia() {
-        val link = page.url?.let { SystemLink.Open(it).uri } ?: page.text?.let { SystemLink.Search(it).uri } ?: return
+        val link = page.url?.let { SystemLink.Open(it) } ?: page.text?.let(PhoneSystemLinks::sharedSearch) ?: return
         if (open(link)) finish() else confirm(Message.CouldNotOpen, succeeded = false)
     }
 
@@ -90,7 +101,7 @@ class ShareSheetModel(
         if (phase != Phase.Ready || page.url == null) return
         phase = Phase.Sending(device)
         scope.launch {
-            val sent = runCatching { send(page, device) }.getOrDefault(false)
+            val sent = runCatching { send(page, device, selectedSpaceId) }.getOrDefault(false)
             confirm(if (sent) Message.Sent(device.name) else Message.CouldNotSend(device.name), sent)
         }
     }

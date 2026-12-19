@@ -1,17 +1,14 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::scale::px;
 use ardia_state::tabs::Tab;
 use ardia_state::{BrowserState, TabId, WindowId};
-use gpui::{
-    AnyElement, FontWeight, IntoElement, MouseButton, ParentElement, SharedString, Styled, div,
-    prelude::*,
-};
+use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 
 use crate::content::toolbar::ink_for;
 use crate::host::UiHost;
+use crate::primitives::tokens::space;
 use crate::window::chrome::Chrome;
 use crate::window::layout::{ChromeLayout, Rect};
 
@@ -38,9 +35,9 @@ pub fn toolbar_mode(input: &ModeInput) -> ToolbarMode {
     }
 }
 
-pub const GLIDE: std::time::Duration = std::time::Duration::from_millis(150);
-pub const PEEK_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
-pub const UNPEEK_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+pub const GLIDE: std::time::Duration = crate::primitives::tokens::duration::BASE;
+pub const PEEK_DELAY: std::time::Duration = crate::primitives::tokens::duration::BASE;
+pub const UNPEEK_DELAY: std::time::Duration = crate::primitives::tokens::duration::SLOW;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HideMotion {
@@ -60,7 +57,7 @@ impl HideMotion {
         match self.start {
             Some(at) => {
                 let t = now.saturating_duration_since(at).as_secs_f32() / GLIDE.as_secs_f32();
-                self.from + (to - self.from) * crate::content::load_fill::ease_enter(t)
+                self.from + (to - self.from) * crate::primitives::tokens::ease::out_cubic(t)
             }
             None => to,
         }
@@ -129,28 +126,9 @@ pub fn label_fade(p: f32) -> f32 {
     crate::content::load_fill::stop_at(&[(0.0, 0.0), (0.5, 0.0), (1.0, 1.0)], p)
 }
 
-thread_local! {
-    static SHOWN: RefCell<HashMap<WindowId, TabId>> = RefCell::new(HashMap::new());
-    static MOTION: RefCell<HashMap<WindowId, HideMotion>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &WindowId) {
-    SHOWN.with(|shown| shown.borrow_mut().remove(window));
-    MOTION.with(|motion| motion.borrow_mut().remove(window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &WindowId) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "auto_hide::SHOWN",
-            SHOWN.with(|shown| usize::from(shown.borrow().contains_key(window))),
-        ),
-        (
-            "auto_hide::MOTION",
-            MOTION.with(|motion| usize::from(motion.borrow().contains_key(window))),
-        ),
-    ]
+crate::window::forget::window_state! {
+    static SHOWN: HashMap<WindowId, TabId>;
+    static MOTION: HashMap<WindowId, HideMotion>;
 }
 
 pub fn with_motion<R>(window: &WindowId, f: impl FnOnce(&mut HideMotion) -> R) -> R {
@@ -297,41 +275,44 @@ pub fn collapsed_bar(
                 .top_0()
                 .w_full()
                 .h(px(STRIP_HEIGHT))
-                .px(px(ardia_theme::tokens::space::L))
+                .px(px(
+                    ardia_theme::tokens::space::L + c.layout.toolbar_lights_inset()
+                ))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(4.))
+                .gap(px(space::XS))
                 .opacity(label_fade(p))
                 .child(
-                    div()
-                        .id("toolbar-collapsed-label")
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .w_full()
-                        .h(px(STRIP_HEIGHT))
-                        .cursor_pointer()
-                        .on_hover(move |hovered, window, _| {
-                            with_motion(&enter, |m| {
-                                if *hovered && m.collapsed {
-                                    m.hover_since = Some(crate::sidebar::motion_clock::now());
-                                } else {
-                                    m.hover_since = None;
-                                }
-                            });
-                            window.refresh();
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, _| {
+                    crate::primitives::controls::PushButton::surface(
+                        "toolbar-collapsed-label",
+                        "Show Toolbar",
+                        move |_, window, _| {
                             with_motion(&click_window, |m| m.hover_since = None);
                             host.reveal_toolbar(&reveal);
                             window.refresh();
-                        })
-                        .tooltip(crate::primitives::controls::tooltip(
-                            "Show Toolbar".into(),
-                            c.p,
-                        )),
+                        },
+                    )
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w_full()
+                    .h(px(STRIP_HEIGHT))
+                    .cursor_pointer()
+                    .on_hover(move |hovered, window, _| {
+                        with_motion(&enter, |m| {
+                            if *hovered && m.collapsed {
+                                m.hover_since = Some(crate::sidebar::motion_clock::now());
+                            } else {
+                                m.hover_since = None;
+                            }
+                        });
+                        window.refresh();
+                    })
+                    .tooltip(crate::primitives::controls::tooltip(
+                        "Show Toolbar".into(),
+                        c.p,
+                    )),
                 )
                 .when(show_incognito, |this| {
                     use crate::primitives::a11y::Accessible;
@@ -356,11 +337,10 @@ pub fn collapsed_bar(
                     )
                 })
                 .child(
-                    div()
+                    crate::primitives::tokens::typography::TextRole::CaptionEmphasis
+                        .apply(div())
                         .min_w_0()
                         .truncate()
-                        .text_size(px(crate::primitives::tokens::type_size::caption()))
-                        .font_weight(FontWeight::MEDIUM)
                         .text_color(ink.secondary)
                         .child(SharedString::from(label)),
                 )

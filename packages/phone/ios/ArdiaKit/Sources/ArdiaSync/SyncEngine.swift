@@ -129,7 +129,8 @@ public actor SyncEngine {
   private func script() throws -> ScriptEngine {
     if let loadedScript { return loadedScript }
     let made = try ScriptEngine(scripts: [.sync])
-    host.register(on: made)
+    host.register(on: made, now: now)
+    made.register("now") { [now] _ in String(now().millisecondsSince1970) }
     loadedScript = made
     return made
   }
@@ -172,10 +173,10 @@ public actor SyncEngine {
     try Task.checkCancellation()
     coordination.resume()
     host.timedOut = false
+    host.recoveryCancelled = false
     try load()
     let input = CycleInput(
       name: local.deviceName,
-      now: now().millisecondsSince1970,
       retiring: retiring,
       tabs: local.tabs?.map { .init(u: $0.url, t: $0.title, at: $0.lastActive.millisecondsSince1970, p: $0.profileSyncId) },
       visits: local.visits?.map { .init(u: $0.url, t: $0.title, vt: $0.visitedAt.map(\.millisecondsSince1970), p: $0.profileSyncId) },
@@ -185,6 +186,7 @@ public actor SyncEngine {
     do {
       json = try script().callAsync(.sync, "runCompanionCycle", json: [String(decoding: Self.encoder.encode(input), as: UTF8.self)])
     } catch {
+      if host.recoveryCancelled { throw CancellationError() }
       if host.timedOut { return .offline }
       throw error
     }
@@ -215,16 +217,16 @@ public actor SyncEngine {
     )
   }
 
-  public func send(url: String, title: String, to device: String, profileSyncId: String, key: UUID = UUID()) throws {
+  public func send(url: String, title: String, to device: String, profileSyncId: String, key: UUID = UUID(), createdAt: Date? = nil) throws {
     try checkLive()
     try load()
-    try mutate("companionSend", SendInput(profile: profileSyncId, key: key.uuidString.lowercased(), u: url, t: title, to: device, at: now().millisecondsSince1970))
+    try mutate("companionSend", SendInput(profile: profileSyncId, key: key.uuidString.lowercased(), u: url, t: title, to: device, at: (createdAt ?? now()).millisecondsSince1970))
   }
 
-  public func sendState(key: UUID) throws -> String? {
+  public func sendState(key: UUID, profileSyncId: String? = nil) throws -> String? {
     try checkLive()
     try load()
-    let json = try script().call(.sync, "companionSendPublished", json: [String(decoding: Self.encoder.encode(SendStatusInput(key: key.uuidString.lowercased())), as: UTF8.self)])
+    let json = try script().call(.sync, "companionSendPublished", json: [String(decoding: Self.encoder.encode(SendStatusInput(key: key.uuidString.lowercased(), profile: profileSyncId)), as: UTF8.self)])
     return (try? JSONDecoder().decode(SendPublished.self, from: Data(json.utf8)))?.state
   }
 
@@ -396,6 +398,7 @@ private struct Saved: Decodable {
 
 private struct SendStatusInput: Encodable {
   var key: String
+  var profile: String?
 }
 
 private struct SendPublished: Decodable {
@@ -419,7 +422,6 @@ private struct CycleInput: Encodable {
   }
 
   var name: String
-  var now: Double
   var retiring: Bool
   var tabs: [Tab]?
   var visits: [Visit]?

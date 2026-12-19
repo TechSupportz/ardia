@@ -1,21 +1,21 @@
-use std::cell::RefCell;
+use crate::primitives::tokens::typography::TextRole;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ardia_state::WindowId;
 use ardia_state::model::{EffectiveLayout, TabLayout};
 use ardia_state::shortcuts::{Platform, key_text};
-use ardia_theme::motion::Spring;
+use ardia_theme::motion::{Spring, duration, ease};
 use ardia_theme::tokens::{radius, space};
 use gpui::{
-    AnyElement, App, Bounds, FontWeight, Global, IntoElement, ParentElement, Pixels, SharedString,
-    Styled, Window, canvas, div, prelude::*,
+    AnyElement, App, Bounds, Global, IntoElement, ParentElement, Pixels, SharedString, Styled,
+    Window, canvas, div, prelude::*,
 };
 
 use crate::msg::{Emit, Msg};
-use crate::primitives::controls::{PillButton, panel_shadows};
-use crate::primitives::theme_bridge::hsla;
+use crate::primitives::controls::PillButton;
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use crate::window::chrome::Chrome;
 
 pub const CARD_WIDTH: f32 = 296.0;
@@ -24,10 +24,10 @@ pub const MARGIN: f32 = space::L;
 pub const SCRIM_REACH: f32 = 6000.0;
 pub const RING_OUT: f32 = 3.0;
 pub const RING_WIDTH: f32 = 1.5;
-pub const TOUR_IN: Duration = Duration::from_millis(250);
-pub const TOUR_OUT: Duration = Duration::from_millis(150);
-pub const PULSE_MS: f32 = 1100.0;
-pub const SMOOTH: Spring = Spring::new(0.4, 0.85);
+pub const TOUR_IN: Duration = duration::SLOW;
+pub const TOUR_OUT: Duration = duration::BASE;
+pub const PULSE_PERIOD_MS: f32 = 1100.0;
+pub const SMOOTH: Spring = Spring::SMOOTH;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Anchor {
@@ -64,19 +64,19 @@ pub fn sidebar_body(keys: Option<&str>) -> String {
 
 const LINUX_DONE: &str = "Everything else is in the menu button's menus and in Settings (Ctrl+,). You can take this tour again from the Help menu.";
 
-fn for_platform(mut stop: TourStop, platform: Platform) -> TourStop {
-    if platform == Platform::Linux && stop.id == "done" {
-        stop.body = LINUX_DONE.to_owned();
-    } else {
-        stop.body = key_text(&stop.body, platform).into_owned();
-    }
-    stop
-}
+const DESKTOP_SPLIT: &str = "Drag a tab onto the page to split the window, or press ⌘\\. ⌃⇧] and ⌃⇧[ move between the panes.";
 
 pub fn stops(sidebar_keys: Option<&str>, platform: Platform) -> Vec<TourStop> {
     mac_stops(sidebar_keys)
         .into_iter()
-        .map(|stop| for_platform(stop, platform))
+        .map(|mut stop| {
+            stop.body = match stop.id {
+                "done" if platform == Platform::Linux => LINUX_DONE.to_owned(),
+                "split" if !platform.is_mac() => key_text(DESKTOP_SPLIT, platform).into_owned(),
+                _ => key_text(&stop.body, platform).into_owned(),
+            };
+            stop
+        })
         .collect()
 }
 
@@ -124,14 +124,14 @@ fn mac_stops(sidebar_keys: Option<&str>) -> Vec<TourStop> {
             body: "Everything else is in the menu bar and in Settings (⌘,). You can take this tour again from the Help menu.".to_owned(),
             anchor: None,
             placement: Placement::Below,
-            radius: radius::tile(),
+            radius: radius::control(),
             pad: 4.0,
         },
     ]
 }
 
-thread_local! {
-    static ANCHORS: RefCell<HashMap<(WindowId, Anchor), Rect>> = RefCell::new(HashMap::new());
+crate::window::forget::window_state! {
+    static ANCHORS: HashMap<(WindowId, Anchor), Rect>;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -193,14 +193,6 @@ pub fn window_closed(window: &WindowId, cx: &mut App) {
 
 pub fn anchored(window: &WindowId) -> usize {
     ANCHORS.with(|map| map.borrow().keys().filter(|(w, _)| w == window).count())
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &WindowId) -> Vec<(&'static str, usize)> {
-    vec![(
-        "onboarding::tour::ANCHORS",
-        ANCHORS.with(|map| map.borrow().keys().filter(|(w, _)| w == window).count()),
-    )]
 }
 
 fn anchor_rect(window: &WindowId, anchor: Anchor) -> Option<Rect> {
@@ -339,10 +331,6 @@ impl Sprung {
         self.from + (self.to - self.from) * progress
     }
 
-    fn settled(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start).as_secs_f64() >= SMOOTH.settling_time(0.001)
-    }
-
     fn aim(&mut self, to: f32, now: Instant) {
         if (self.to - to).abs() > 0.01 {
             *self = Sprung {
@@ -380,7 +368,7 @@ impl Default for TourState {
             shown_at: None,
             leaving: None,
             springs: None,
-            pulse_start: Instant::now(),
+            pulse_start: motion_clock::now(),
             card_height: 150.0,
             target: None,
         }
@@ -413,7 +401,7 @@ fn begin(window: WindowId, sidebar_keys: Option<String>, cx: &mut App) {
 }
 
 pub fn end(cx: &mut App) {
-    let now = Instant::now();
+    let now = motion_clock::now();
     let state = cx.default_global::<TourState>();
     if state.window.is_some() && state.leaving.is_none() {
         state.leaving = Some(now);
@@ -452,20 +440,12 @@ pub fn active_for(window: &WindowId, cx: &App) -> bool {
         .is_some_and(|s| s.window.as_ref() == Some(window))
 }
 
-fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(3)
-}
-
-fn ease_in_quad(t: f32) -> f32 {
-    t * t
-}
-
 pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let id = c.window.id.clone();
     if !active_for(&id, cx) {
         return None;
     }
-    let now = Instant::now();
+    let now = motion_clock::now();
     let size = (
         f32::from(window.viewport_size().width) / crate::scale::current(),
         f32::from(window.viewport_size().height) / crate::scale::current(),
@@ -490,9 +470,9 @@ pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Op
                 state.leaving = None;
                 return None;
             }
-            1.0 - ease_in_quad(t)
+            1.0 - ease::in_quad(t)
         }
-        (Some(at), None) => ease_out(
+        (Some(at), None) => ease::out_cubic(
             (now.saturating_duration_since(at).as_secs_f32() / TOUR_IN.as_secs_f32()).min(1.0),
         ),
         (None, None) => return None,
@@ -522,7 +502,7 @@ pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Op
         .saturating_duration_since(state.pulse_start)
         .as_secs_f32()
         * 1000.0
-        / PULSE_MS)
+        / PULSE_PERIOD_MS)
         .rem_euclid(2.0);
     let sine = |t: f32| -(std::f32::consts::PI * t).cos() / 2.0 + 0.5;
     let pulse = if pulse_t < 1.0 {
@@ -534,12 +514,8 @@ pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Op
     let index = state.index;
     let last = index + 1 == count;
     let p = *c.p;
-    let scrim = hsla(if c.look.dark {
-        ardia_theme::RgbaColor::black(0.5)
-    } else {
-        ardia_theme::RgbaColor::black(0.3)
-    });
-    let ring = hsla(ardia_theme::RgbaColor::hexa(0xFFFFFFB3));
+    let scrim = super::parts::shade(if c.look.dark { 0.5 } else { 0.3 });
+    let ring = super::parts::highlight(0.7);
     let height_probe = {
         canvas(
             |bounds, _, cx: &mut App| {
@@ -560,63 +536,55 @@ pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Op
     let next = emit.clone();
     let video = emit.clone();
     let video_tour = last && c.host.video_tour();
-    let buttons = div()
-        .mt(px(space::M))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(space::S))
-        .when(!last, |this| {
-            this.child(
-                div()
-                    .id("tour-skip")
-                    .debug_selector(|| "tour-skip".into())
-                    .cursor_pointer()
-                    .text_size(px(crate::primitives::tokens::type_size::body()))
-                    .text_color(p.text_tertiary)
-                    .on_click(move |_, window, cx| skip.send(Msg::command("tour:end"), window, cx))
-                    .child("Skip Tour"),
-            )
-        })
-        .child(div().flex_1())
-        .when(video_tour, |this| {
-            this.child(div().debug_selector(|| "tour-video".into()).child(
-                PillButton::new("tour-video", "Watch Video Tour", &p).on_click(
-                    move |_, window, cx| {
-                        video.send(Msg::command("tour:close"), window, cx);
-                        video.send(Msg::command("videoTour"), window, cx);
-                    },
+    let buttons =
+        div()
+            .mt(px(space::M))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(space::S))
+            .when(!last, |this| {
+                this.child(
+                    crate::primitives::controls::flow_buttons::text_action(
+                        "tour-skip",
+                        crate::i18n::t("Skip Tour"),
+                        p.text_tertiary,
+                    )
+                    .on_click(move |_, window, cx| skip.send(Msg::command("tour:end"), window, cx)),
+                )
+            })
+            .child(div().flex_1())
+            .when(video_tour, |this| {
+                this.child(div().debug_selector(|| "tour-video".into()).child(
+                    PillButton::new("tour-video", "Watch Video Tour", &p).on_click(
+                        move |_, window, cx| {
+                            video.send(Msg::command("tour:close"), window, cx);
+                            video.send(Msg::command("videoTour"), window, cx);
+                        },
+                    ),
+                ))
+            })
+            .when(index > 0 && !last, |this| {
+                this.child(PillButton::new("tour-back", "Back", &p).on_click(
+                    move |_, window, cx| back.send(Msg::command("tour:back"), window, cx),
+                ))
+            })
+            .child(
+                div().debug_selector(|| "tour-next".into()).child(
+                    PillButton::new("tour-next", if last { "Done" } else { "Next" }, &p)
+                        .primary(true)
+                        .on_click(move |_, window, cx| {
+                            next.send(Msg::command("tour:next"), window, cx)
+                        }),
                 ),
-            ))
-        })
-        .when(index > 0 && !last, |this| {
-            this.child(
-                PillButton::new("tour-back", "Back", &p).on_click(move |_, window, cx| {
-                    back.send(Msg::command("tour:back"), window, cx)
-                }),
-            )
-        })
-        .child(
-            div().debug_selector(|| "tour-next".into()).child(
-                PillButton::new("tour-next", if last { "Done" } else { "Next" }, &p)
-                    .primary(true)
-                    .on_click(move |_, window, cx| {
-                        next.send(Msg::command("tour:next"), window, cx)
-                    }),
-            ),
-        );
-    let coach = crate::content::web_slot::page_hole_shell(div().id("tour-card"), radius::sheet())
+            );
+    let coach = p
+        .popover_panel("tour-card", radius::sheet())
         .debug_selector(|| "tour-card".into())
         .absolute()
         .left(px(cx_))
         .top(px(cy_))
         .w(px(CARD_WIDTH))
-        .occlude()
-        .rounded(px(radius::sheet()))
-        .bg(p.popover_fill)
-        .border(px(0.5))
-        .border_color(p.popover_border)
-        .shadow(panel_shadows(&p))
         .px(px(space::XL))
         .py(px(space::XL))
         .flex()
@@ -624,23 +592,15 @@ pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Op
         .gap(px(space::M))
         .child(height_probe)
         .child(
-            div()
-                .text_size(px(crate::primitives::tokens::type_size::tiny()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_tertiary)
-                .child(SharedString::from(format!("{} OF {count}", index + 1))),
-        )
-        .child(
-            div()
-                .text_size(px(crate::primitives::tokens::type_size::title()))
-                .font_weight(FontWeight::SEMIBOLD)
+            TextRole::Title
+                .apply(div())
                 .text_color(p.text)
                 .child(stop.title),
         )
         .child(
             div()
                 .text_size(px(crate::primitives::tokens::type_size::small()))
-                .line_height(px(17.))
+                .line_height(px(crate::primitives::tokens::line_height::PROSE_SMALL))
                 .text_color(p.text_secondary)
                 .child(SharedString::from(stop.body.clone())),
         )
@@ -709,13 +669,6 @@ pub fn shown(cx: &App) -> Option<Shown> {
     })
 }
 
-pub fn springs_settled(cx: &App) -> bool {
-    let now = Instant::now();
-    cx.try_global::<TourState>()
-        .and_then(|s| s.springs)
-        .is_none_or(|springs| springs.iter().all(|s| s.settled(now)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,7 +687,7 @@ mod tests {
 
     #[test]
     fn a_retargeted_spring_moves_from_where_it_was_to_the_new_place() {
-        let start = Instant::now();
+        let start = motion_clock::now();
         let mut spring = Sprung::at(10.0, start);
         spring.aim(110.0, start);
         assert!((spring.value(start) - 10.0).abs() < 1e-3);
@@ -860,7 +813,7 @@ mod tests {
         );
         assert_eq!(
             linux[3],
-            "Drag a tab onto the page to split the window, or press Super+Shift+=. Super+Shift+] and Super+Shift+[ move between the panes."
+            "Drag a tab onto the page to split the window, or press Ctrl+\\. Super+Shift+] and Super+Shift+[ move between the panes."
         );
         assert_eq!(linux[4], LINUX_DONE);
         let windows = bodies(Platform::Windows);
@@ -870,7 +823,7 @@ mod tests {
         );
         assert_eq!(
             windows[3],
-            "Drag a tab onto the page to split the window, or press Win+Shift+=. Win+Shift+] and Win+Shift+[ move between the panes."
+            "Drag a tab onto the page to split the window, or press Ctrl+\\. Win+Shift+] and Win+Shift+[ move between the panes."
         );
         assert_eq!(
             windows[4],

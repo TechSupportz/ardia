@@ -102,6 +102,7 @@ impl Tx<'_> {
         }
         let w = self.require_window(window)?;
         let active = w.active_tab().cloned();
+        let gone: HashSet<&TabId> = cleared.iter().collect();
         let groups_before: Vec<TabGroup> = self
             .s
             .groups
@@ -113,24 +114,24 @@ impl Tx<'_> {
             .s
             .splits
             .values()
-            .filter(|s| s.tab_ids().iter().any(|t| cleared.contains(t)))
+            .filter(|s| s.tab_ids().iter().any(|t| gone.contains(t)))
             .map(|s| (**s).clone())
             .collect();
         let order_before = w.tab_ids.clone();
-        let selected = active.filter(|a| cleared.contains(a));
-        let entries = self.remove_tabs(&cleared, true);
+        let selected = active.filter(|a| gone.contains(a));
         if refill
-            && self.s.windows.get(window).is_some_and(|w| {
-                !w.tab_ids.iter().any(|t| {
-                    self.s
+            && !w.tab_ids.iter().any(|t| {
+                !gone.contains(t)
+                    && self
+                        .s
                         .tabs
                         .get(t)
                         .is_some_and(|t| t.profile_id == w.profile_id && !t.page.is_asleep())
-                })
             })
         {
-            let _ = self.new_tab(window, NewTab::default());
+            let _ = self.replacement_tab(window, NewTab::default());
         }
+        let entries = self.remove_tabs(&cleared, true);
         let snapshot = ClearedTabs {
             window_id: window.clone(),
             profile_id: w.profile_id.clone(),
@@ -354,7 +355,10 @@ impl Tx<'_> {
                 .cloned()
                 .ok_or(ActionError::Invalid("Little Ardia has no page"))?;
             let snapshot = entry.tab.clone();
+            let container =
+                self.owned_container(&snapshot.profile_id, snapshot.container_id.clone());
             if let Some(t) = self.tab_mut(&first) {
+                t.container_id = container;
                 t.url = snapshot.url;
                 t.title = snapshot.title;
                 t.favicon = snapshot.favicon;
@@ -451,11 +455,8 @@ impl Tx<'_> {
         )?;
         if let Some(t) = self.tab_mut(&id) {
             t.page = TabPage {
-                kind: PageKind::Idle,
                 wake,
-                nav: None,
-                nav_seq: 0,
-                made_by: None,
+                ..TabPage::IDLE
             };
             if let Some(key) = sync_key
                 && t.profile_id == entry.tab.profile_id
@@ -486,6 +487,7 @@ impl Tx<'_> {
                         w.tab_ids.insert(at.min(w.tab_ids.len()), id.clone());
                     }
                 }
+                None if info.auto_ungroup && !info.pinned => {}
                 None => {
                     let gid = if self.s.groups.contains_key(&info.id) {
                         self.ids.group()
@@ -583,7 +585,11 @@ impl Tx<'_> {
         Some(w.tab_ids.len())
     }
 
-    pub(super) fn restore_window(&mut self, entry: &ClosedWindow) -> Result<WindowId, ActionError> {
+    pub(super) fn restore_window(
+        &mut self,
+        entry: &ClosedWindow,
+        mode: WindowRestore,
+    ) -> Result<WindowId, ActionError> {
         self.closed_mut().remove(entry.id.as_str());
         let fallback = ProfileId::new(&self.s.settings.default_profile_id);
         let profile_ok = |p: &ProfileId| {
@@ -623,15 +629,12 @@ impl Tx<'_> {
             );
             tab.apply_snapshot(snapshot, self.now);
             tab.page = TabPage {
-                kind: PageKind::Idle,
                 wake: closed
                     .tab_id
                     .as_ref()
                     .filter(|_| !tab.url.is_empty())
                     .map(crate::model::restore_id),
-                nav: None,
-                nav_seq: 0,
-                made_by: None,
+                ..TabPage::IDLE
             };
             if closed.active || !w.active_tab_ids.contains_key(&tab.profile_id) {
                 w.active_tab_ids
@@ -649,6 +652,7 @@ impl Tx<'_> {
         Arc::make_mut(&mut self.s.focus_order).insert(0, id.clone());
         self.note_window(&id, Topics::WINDOWS | Topics::FOCUS);
         let mut groups = (*self.s.groups).clone();
+        let mut restore_token = TabGroup::chromium_id_restorer(&groups, &entry.extra);
         let mut renamed: Vec<(GroupId, GroupId)> = Vec::new();
         for g in &entry.groups {
             let members: Vec<TabId> = g
@@ -659,11 +663,7 @@ impl Tx<'_> {
             let Some(first) = members.first().and_then(|t| self.s.tabs.get(t)) else {
                 continue;
             };
-            let gid = if groups.contains_key(&g.id) {
-                self.ids.group()
-            } else {
-                g.id.clone()
-            };
+            let gid = TabGroup::reopened_id(&groups, &g.id, self.ids);
             let mut group = TabGroup::new(
                 gid.clone(),
                 id.clone(),
@@ -674,6 +674,7 @@ impl Tx<'_> {
             group.name = g.name.clone();
             group.icon = g.icon.clone();
             group.color = g.color;
+            restore_token(&mut group, &g.id);
             group.collapsed = g.collapsed;
             renamed.push((g.id.clone(), gid.clone()));
             groups.insert(gid, Arc::new(group));
@@ -738,12 +739,12 @@ impl Tx<'_> {
         let shown = pin
             .or_else(|| w.active_tab().cloned())
             .or_else(|| w.tab_ids.first().cloned());
-        match shown {
-            Some(shown) => self.activate(&shown),
-            None => {
-                self.new_tab(&id, NewTab::default())?;
-            }
+        if let Some(shown) = shown {
+            self.activate(&shown);
+        } else {
+            self.new_tab(&id, NewTab::default())?;
         }
+        self.window_restore = Some(mode);
         self.out.window = Some(id.clone());
         Ok(id)
     }
@@ -780,7 +781,7 @@ impl Tx<'_> {
         {
             self.restore_tab(entry, requested)?;
         } else if let Some(entry) = closed.windows.iter().find(|c| c.id == *id) {
-            self.restore_window(entry)?;
+            self.restore_window(entry, WindowRestore::History)?;
         } else if let Some(entry) = closed
             .groups
             .iter()
@@ -804,8 +805,16 @@ impl Tx<'_> {
             .ok_or(ActionError::Invalid("nothing was closed recently"))?;
         let closed = Arc::clone(&self.s.closed);
         let reopened = match closed.newest(|e| e.id() == &id) {
-            Some(ClosedEntry::Tab(entry)) => Reopened::Tab(self.restore_tab(entry, window)?),
-            Some(ClosedEntry::Window(entry)) => Reopened::Window(self.restore_window(entry)?),
+            Some(ClosedEntry::Tab(entry)) => {
+                let tab = self.restore_tab(entry, window)?;
+                self.out
+                    .reopened_tabs
+                    .extend(entry.tab_id.clone().map(|old| (old, tab.clone())));
+                Reopened::Tab(tab)
+            }
+            Some(ClosedEntry::Window(entry)) => {
+                Reopened::Window(self.restore_window(entry, WindowRestore::History)?)
+            }
             Some(ClosedEntry::Group(entry)) => Reopened::Group(self.restore_group(entry, window)?),
             None => return Err(ActionError::Invalid("nothing was closed recently")),
         };

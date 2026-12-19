@@ -9,6 +9,20 @@ export function failureIcon(failure: PageFailure): FailureIcon {
   return failure.reason === "offline" ? "offline" : "network";
 }
 
+export const UNTRUSTED_DETAILS =
+  "Ardia warns you when a website has a certificate that isn’t valid. This may happen if the website is misconfigured or an attacker has compromised your connection.";
+
+export const VISIT_ANYWAY = {
+  title: "Visit This Website?",
+  message: "Its connection isn’t private, so information you send or see there could be read or changed by others.",
+  confirm: "Visit Website",
+} as const;
+
+export const certificateVisitToken = (failure: PageFailure): string | null =>
+  failure.kind === "network" && failure.reason === "notPrivate" && typeof failure.visitToken === "string" && failure.visitToken.length > 0 ? failure.visitToken : null;
+
+export const offersVisitAnyway = (failure: PageFailure) => certificateVisitToken(failure) !== null;
+
 export const retriesWhenOnline = (failure: PageFailure) => failure.kind === "network" && failure.reason !== "notPrivate";
 
 export type FailureHold = { shown: PageFailure | null; sawLoad: boolean; url: string | null };

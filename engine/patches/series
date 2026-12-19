@@ -22,7 +22,6 @@ chromium chromium-side-panel-hook.patch
 chromium chromium-page-prompt-hooks.patch
 chromium chromium-ntp-promo-without-side-panel.patch
 chromium chromium-storage-pressure-bubble-without-browser-view.patch
-chromium chromium-remoting-dialog-without-browser-view.patch
 chromium chromium-action-open-popup-without-active-tab.patch
 chromium chromium-initial-document-access.patch
 chromium chromium-hidden-window-current-window.patch
@@ -59,7 +58,7 @@ chromium chromium-tpm-metrics-off.patch
 chromium chromium-component-extension-restricted-urls.patch
 chromium chromium-component-extension-disk-messages.patch
 chromium chromium-helium-ublock-off.patch
-chromium chromium-component-loader-parsed-manifest.patch linux
+chromium chromium-component-loader-parsed-manifest.patch linux,win
 chromium chromium-helium-onboarding-off.patch
 chromium chromium-helium-services-page-off.patch
 chromium chromium-helium-behavior-switches-off.patch
@@ -67,10 +66,12 @@ chromium chromium-helium-search-assets-off.patch
 chromium chromium-helium-bangs-off.patch
 chromium chromium-helium-web-push-off.patch
 chromium chromium-helium-translate-providers-off.patch
+chromium chromium-spellcheck-dictionary-downloads.patch linux,win
 chromium chromium-helium-rlz-for-cdm-storage-id.patch
 chromium chromium-helium-ntp-third-party.patch
 chromium chromium-helium-context-menu-cast.patch
 chromium chromium-helium-devtools-inspect-shortcut.patch
+chromium chromium-helium-canvas-noise-keeps-channel-limits.patch
 chromium chromium-neterror-game.patch
 chromium chromium-branding.patch
 # Load-bearing for every user's data: the Safe Storage item ("Ardia Safe Storage" / "Ardia") holds the key to
@@ -87,17 +88,19 @@ chromium chromium-os-crypt-decrypt-erase.patch
 chromium chromium-window-docked-devtools.patch
 chromium chromium-window-hosted.patch
 chromium chromium-window-hosted-mac.patch mac
-chromium chromium-mac-secure-input-window-focus.patch mac
 chromium chromium-linux-document-close.patch linux,win
 chromium chromium-linux-devtools-authority.patch linux,win
 chromium chromium-extension-installed-bubble.patch
 chromium chromium-pip-overlay-window.patch
 chromium chromium-tab-sharing-capturer.patch
 chromium chromium-desktop-capture-window-audio.patch
+chromium chromium-desktop-capture-native-picker.patch mac
 chromium chromium-video-super-resolution.patch mac,win
 chromium chromium-keep-old-frame-on-swap.patch mac
 chromium chromium-keep-compositor-on-occlusion.patch mac
+chromium chromium-hold-compositor-for-recent-tabs.patch mac
 chromium chromium-mac-async-root-frame-sink-teardown.patch mac
+chromium chromium-share-picker-finishes-once.patch mac
 chromium chromium-windowless-page-screen-rects.patch mac,win
 chromium chromium-mac-soft-navigation-time-origin.patch mac
 chromium chromium-freeze-spares-live-connections.patch
@@ -130,6 +133,7 @@ chromium chromium-webstore-icon-optional.patch
 chromium chromium-enterprise-context-info.patch
 chromium chromium-password-store-conditional-writes.patch
 chromium chromium-mac-passkey-configured-cached.patch mac
+chromium chromium-mac-window-restoration.patch mac
 chromium chromium-ardia-layer.patch mac
 chromium chromium-session-ending-hook.patch mac
 chromium chromium-ardia-linux-layer.patch linux
@@ -164,6 +168,17 @@ chromium chromium-blink-page-snapshot.patch
 chromium chromium-agent-tab-interceptors.patch
 chromium chromium-lean-mode-loader-hook.patch
 chromium chromium-page-window-drag-listeners.patch mac
+chromium chromium-ardia-container-partitions.patch
+chromium chromium-adaptive-dark-web-content.patch
+chromium chromium-hidden-document-pip-focus.patch
+chromium chromium-extension-tab-opener.patch
+chromium chromium-hidden-window-navigate.patch
+chromium chromium-hosted-link-preview.patch linux
+chromium chromium-idle-timers-off.patch mac,linux
+chromium chromium-isolated-world-trusted-events.patch linux,win
+chromium chromium-lazy-subframe-input-hook.patch linux,win
+chromium chromium-blink-memory-monitor-off.patch
+chromium chromium-selector-token-collector-fast-path.patch
 
 layer engine/chromium
 layer engine/ardiacore mac

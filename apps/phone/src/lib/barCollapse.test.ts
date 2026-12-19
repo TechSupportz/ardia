@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BAR_SHOWN, barShown, bottomBarCollapses, fittedBottom, followScroll, obscuredBottom, pageInsets } from "./barCollapse.ts";
+import { BAR_SHOWN, barShown, bottomBarCollapses, collapsedPillBottom, fittedBottom, followScroll, obscuredBottom, pageInsets } from "./barCollapse.ts";
 
 test("bottom bar collapse defaults on for both phone designs, off for the original, and keeps any explicit choice", () => {
   assert.equal(bottomBarCollapses("material", null), true);
@@ -59,19 +59,39 @@ test("a new page in the same tab, Back included, starts with the bar shown", () 
   assert.equal(followScroll(followScroll(back, "a", "https://zero/", "up", true), "a", "https://zero/", "down", true).hidden, true);
 });
 
-test("where the page view can't scroll past the bar, the page runs under a bar that collapses, and under nothing at all for full-screen video, Find or the search tray", () => {
-  const cover = { insetsScroll: false, bar: 75, collapses: true, cleared: false };
+test("Android reserves the collapsed pill's top edge in both designs for edge, gesture and button navigation", () => {
+  const cases = [
+    { inset: 0, material: 44, redesigned: 51.5 },
+    { inset: 24, material: 68, redesigned: 58 },
+    { inset: 48, material: 92, redesigned: 86 },
+  ];
+  for (const { inset, material, redesigned } of cases) {
+    for (const design of ["material", "redesigned"] as const) {
+      const pill = collapsedPillBottom(inset, design, "android");
+      const top = design === "material" ? material : redesigned;
+      assert.equal(pill, top, `${design}, navigation inset ${inset}`);
+      const cover = { insetsScroll: false, bar: 120, pill, collapses: true, cleared: false };
+      assert.equal(obscuredBottom(cover), top);
+      assert.equal(obscuredBottom({ ...cover, cleared: true }), 0);
+      assert.equal(obscuredBottom({ ...cover, collapses: false }), cover.bar);
+      assert.equal(obscuredBottom({ ...cover, insetsScroll: true }), cover.bar);
+      assert.equal(obscuredBottom({ ...cover, insetsScroll: true, cleared: true }), cover.bar);
+    }
+  }
+});
+
+test("full-screen video, Find and the search tray leave nothing over the page", () => {
+  const cover = { insetsScroll: false, bar: 75, pill: 30, collapses: true, cleared: true };
   assert.equal(obscuredBottom(cover), 0);
-  assert.equal(obscuredBottom({ ...cover, cleared: true }), 0);
-  assert.equal(obscuredBottom({ ...cover, collapses: false, cleared: true }), 0);
+  assert.equal(obscuredBottom({ ...cover, collapses: false }), 0);
 });
 
 test("a bar that never collapses keeps the page above it, so the last lines and fixed footers stay reachable", () => {
-  assert.equal(obscuredBottom({ insetsScroll: false, bar: 75, collapses: false, cleared: false }), 75);
+  assert.equal(obscuredBottom({ insetsScroll: false, bar: 75, pill: 30, collapses: false, cleared: false }), 75);
 });
 
 test("where the page view scrolls past the bar, as on iPhone, the bottom stays the bar's height", () => {
-  assert.equal(obscuredBottom({ insetsScroll: true, bar: 75, collapses: true, cleared: true }), 75);
+  assert.equal(obscuredBottom({ insetsScroll: true, bar: 75, pill: 30, collapses: true, cleared: true }), 75);
 });
 
 const room = { bar: 75, cleared: false, underBar: true, collapses: true, overlap: 12 };

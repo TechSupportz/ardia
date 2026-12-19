@@ -1,6 +1,6 @@
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
-@@ -4746,4 +4746,57 @@ void RenderWidgetHostImpl::CompositorMetricRecorder::TryToRecordMetrics() {
+@@ -4797,6 +4797,59 @@ void RenderWidgetHostImpl::CompositorMetricRecorder::TryToRecordMetrics() {
    }
  }
  
@@ -57,10 +57,12 @@
 +          std::move(callback), blink::mojom::ArdiaHitProbeResultPtr()));
 +}
 +
- }  // namespace content
+ void RenderWidgetHostImpl::AddExpectedUserActivationNotification(
+     const blink::WebInputEvent& event) {
+   if (base::FeatureList::IsEnabled(
 --- a/content/browser/renderer_host/render_widget_host_impl.h
 +++ b/content/browser/renderer_host/render_widget_host_impl.h
-@@ -361,6 +361,19 @@ class CONTENT_EXPORT RenderWidgetHostImpl
+@@ -363,6 +363,19 @@ class CONTENT_EXPORT RenderWidgetHostImpl
    // RenderProcessHostObserver implementation.
    void RenderProcessExited(RenderProcessHost* host,
                             const ChildProcessTerminationInfo& info) override;
@@ -90,7 +92,7 @@
  #include "third_party/perfetto/include/perfetto/tracing/traced_value_forward.h"
  #include "ui/base/dragdrop/mojom/drag_drop_types.mojom-forward.h"
  #include "ui/base/mojom/menu_source_type.mojom-forward.h"
-@@ -415,6 +416,25 @@ class CONTENT_EXPORT RenderWidgetHost {
+@@ -425,6 +426,25 @@ class CONTENT_EXPORT RenderWidgetHost {
    // Otherwise, returns std::nullopt.
    virtual std::optional<GlobalRenderFrameHostId> GetPopupCreatorFrameId()
        const = 0;
@@ -266,7 +268,8 @@
    SetupBrowserRenderInputRouterConnections(
 --- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
 +++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
-@@ -31,5 +31,7 @@
+@@ -30,6 +30,8 @@
+ 
  #include "third_party/blink/renderer/core/frame/web_frame_widget_impl.h"
  
 +#include "ardia/core/ardia_page_snapshot.h"  // nogncheck
@@ -274,7 +277,7 @@
  #include <algorithm>
  #include <memory>
  #include <optional>
-@@ -6295,4 +6297,29 @@ void WebFrameWidgetImpl::RejectAWCPromise(uint64_t id) {
+@@ -6570,4 +6572,29 @@ void WebFrameWidgetImpl::RejectAWCPromise(uint64_t id) {
  
  #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
  
@@ -306,7 +309,7 @@
  }  // namespace blink
 --- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
 +++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
-@@ -520,6 +520,20 @@ class CORE_EXPORT WebFrameWidgetImpl
+@@ -524,6 +524,20 @@ class CORE_EXPORT WebFrameWidgetImpl
        const cc::CompositorCommitData& commit_data) override;
    void ShowContextMenu(ui::mojom::blink::MenuSourceType source_type,
                         const gfx::Point& location) override;
@@ -329,7 +332,7 @@
        override;
 --- a/third_party/blink/renderer/platform/widget/widget_base.cc
 +++ b/third_party/blink/renderer/platform/widget/widget_base.cc
-@@ -2179,4 +2179,28 @@ bool WidgetBase::AreMainFramesPausedOrDeferred() const {
+@@ -2189,4 +2189,28 @@ bool WidgetBase::AreMainFramesPausedOrDeferred() const {
    return host->MainFrameUpdatesAreDeferred() || host->IsRenderingPaused();
  }
  
@@ -391,7 +394,7 @@
  #include "third_party/blink/public/platform/web_input_event_result.h"
  #include "third_party/blink/public/platform/web_text_input_type.h"
  #include "third_party/blink/public/web/web_lifecycle_update.h"
-@@ -248,6 +249,24 @@ class WidgetBaseClient {
+@@ -254,6 +255,24 @@ class WidgetBaseClient {
                                 const gfx::Point& location) {}
    virtual void BindInputTargetClient(
        mojo::PendingReceiver<viz::mojom::blink::InputTargetClient> receiver) {}

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import Animated, { useAnimatedStyle, useSharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { newIncognitoTab, newRegularTab, newTab, openArchive, openSpaces, reopenLastClosed, showDeck } from "../../state/browse/store";
@@ -15,7 +15,8 @@ import { useMaterialTheme } from "../ui/materialTheme";
 import { materialBottomBar, materialDuration, materialMotion, materialMove, materialSize, materialType } from "../ui/materialTokens";
 import { StartMark } from "./StartSpaces";
 import { reducedMotionMs } from "../ui/motion";
-import type { MaterialScheme } from "../../lib/material/schemes";
+import { boundedBottomBarSide } from "../../lib/bottomBarSpan";
+import type { MaterialScheme } from "@ardia/phone-native/src/materialSchemes.ts";
 import { actionWords, destinationWords } from "../../lib/sharedWords";
 import { dotBesideGlyph, NoticeDot, withUpdateWords } from "../settings/UpdateDot";
 import { useUpdateDot } from "../../state/appUpdate/store";
@@ -28,6 +29,7 @@ export function MaterialStart() {
   const { scheme } = useMaterialTheme(incognito);
   const theme = useTheme();
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
   const updateDot = useUpdateDot();
   const searching = useSearchOpen();
   const hasTabs = useHasTabs();
@@ -43,6 +45,7 @@ export function MaterialStart() {
     bar: { isStart: true, scheme, incognito, onSearch: newTab, container: { style: !hasTabs ? styles.emptyBar : null } },
   });
   const side = Math.max(insets.left, insets.right) + materialBottomBar.edge;
+  const barSide = boundedBottomBarSide(width, insets, materialBottomBar.edge);
   const ink = scheme.onSurface;
   const leading: { icon: SymbolName; label: string; onPress: () => void } = hasTabs
     ? { icon: "squareOnSquare", label: "Tabs", onPress: showDeck }
@@ -99,7 +102,7 @@ export function MaterialStart() {
             collapsable: false,
             importantForAccessibility: searching ? "no-hide-descendants" : "auto",
             accessibilityElementsHidden: searching,
-            style: [styles.bottomBar, { bottom: insets.bottom + materialBottomBar.inset, left: side, right: side }, !hasTabs ? styles.emptyBar : null, fade],
+            style: [styles.bottomBar, { bottom: insets.bottom + materialBottomBar.inset, left: barSide, right: barSide }, !hasTabs ? styles.emptyBar : null, fade],
           }}
         />
       )}

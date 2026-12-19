@@ -116,10 +116,23 @@ mod fake {
             }
             matches
         };
+        let profile_operation = call
+            .args
+            .get("op")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         CALLS.lock().unwrap().push(call);
         let answer = match verb.as_str() {
             "tab.show" if reject_slot => json!({ "error": "temporary placement failure" }),
             "tab.create" => json!({ "tab": NEXT_TAB.fetch_add(1, Ordering::Relaxed) }),
+            "profile.op"
+                if matches!(
+                    profile_operation.as_deref(),
+                    Some("container_clear" | "container_delete")
+                ) =>
+            {
+                json!({ "ok": true })
+            }
             "host.info" => json!({
                 "chromium": "149.0.0.0",
                 "chromiumVersion": "149.0.0.0",

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { failureIcon, failureWatch, holdFailure, NO_FAILURE, retriesWhenOnline, type FailureHold } from "./pageFailure.ts";
+import { certificateVisitToken, failureIcon, failureWatch, holdFailure, NO_FAILURE, offersVisitAnyway, retriesWhenOnline, type FailureHold, type PageFailure } from "./pageFailure.ts";
 
 test("a crashed page shows a warning, an offline one the no-wifi mark, any other failure a globe", () => {
   assert.equal(failureIcon({ kind: "crashed", reason: null, title: "This Page Stopped Working", message: "" }), "crashed");
@@ -101,4 +101,14 @@ test("a tab closed while its failure shows takes the screen down without countin
   report(null, false, null, false);
   assert.deepEqual(shown, [timedOut, null]);
   assert.equal(unstuck, 0);
+});
+
+test("only a certificate failure with a visit token offers Visit Website", () => {
+  const network = (reason: PageFailure["reason"], visitToken?: string): PageFailure => ({ kind: "network", reason, title: "t", message: "m", visitToken });
+  assert.equal(certificateVisitToken(network("notPrivate", "tok-1")), "tok-1");
+  assert.equal(offersVisitAnyway(network("notPrivate", "tok-1")), true);
+  assert.equal(offersVisitAnyway(network("notPrivate", "")), false);
+  assert.equal(offersVisitAnyway(network("notPrivate")), false);
+  assert.equal(offersVisitAnyway(network("offline", "tok-1")), false);
+  assert.equal(offersVisitAnyway({ kind: "crashed", reason: null, title: "t", message: "m", visitToken: "tok-1" }), false);
 });

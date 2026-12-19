@@ -2,7 +2,7 @@ import { useMemo, type ReactElement } from "react";
 import type { GestureResponderEvent, StyleProp, ViewStyle } from "react-native";
 import { closeFrontTab, menuOpenedHaptic, recentTabs, switchToTab, tabTitle } from "../../state/browse/tabMenus";
 import type { BrowserTab } from "../../state/tabs/tabModels";
-import type { MenuItem } from "../ui";
+import { floatingBarLayout, type MenuItem } from "../ui";
 import { MenuTrigger, nativeMenus } from "../ui/MenuTrigger";
 
 export function tabsMenuItems(order: readonly BrowserTab[]): MenuItem[] {
@@ -21,7 +21,7 @@ export function TabsMenuTrigger({ order, onTabsMenu, style, children }: { order:
       </MenuTrigger>
     );
   return (
-    <MenuTrigger testID="tabsButtonMenu" items={items} trigger="longPress" frost={null} style={style}>
+    <MenuTrigger testID="tabsButtonMenu" items={items} trigger="longPress" frost={null} previewRadius={floatingBarLayout.control / 2} style={style}>
       {() => children({ screenReaderActions: [{ name: "recentTabs", label: "Recent Tabs", run: onTabsMenu }] })}
     </MenuTrigger>
   );

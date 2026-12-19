@@ -130,7 +130,9 @@ impl LinuxCommon {
         let (power_sender, power_receiver) = calloop::channel::channel();
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let text_system = Arc::new(crate::linux::CosmicTextSystem::new("IBM Plex Sans"));
+        let text_system = Arc::new(crate::linux::CosmicTextSystem::new(
+            &crate::linux::desktop_font::desktop_ui_family(),
+        ));
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
         let text_system = Arc::new(gpui::NoopTextSystem::new());
 
@@ -1566,7 +1568,7 @@ pub(super) fn reveal_path_internal(
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+pub(crate) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bool {
     let diff = a - b;
     diff.x.abs() <= DOUBLE_CLICK_DISTANCE && diff.y.abs() <= DOUBLE_CLICK_DISTANCE
 }
@@ -1609,6 +1611,14 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
         }
     }
     state
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
+    item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::Image(image) => Some(image),
+        gpui::ClipboardEntry::String(_) | gpui::ClipboardEntry::ExternalPaths(_) => None,
+    })
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]

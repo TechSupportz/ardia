@@ -1,8 +1,12 @@
+import json
 import os
 import pathlib
+import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -19,6 +23,7 @@ work_dir=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -e)
+      if [ "$2" = KEEP_APT_ARCHIVES=1 ]; then keep_archives=1; fi
       if [[ "$2" == CHECK=* ]]; then
         bash -n -c "${{2#CHECK=}}" || exit 2
         echo CHECK >> "$SCRIPTS_SEEN"
@@ -30,6 +35,7 @@ while [ $# -gt 0 ]; do
       rest=${{spec#*:}}
       guest=${{rest%%:*}}
       mounts[$guest]=$host
+      if [ "$guest" = /install-test-deps.sh ]; then bash -n "$host" || exit 2; fi
       [ -z "${{MOUNTS_SEEN:-}}" ] || echo "$guest" >> "$MOUNTS_SEEN"
       if [ "$guest" = /work ]; then work_dir=$host; fi
       shift 2 ;;
@@ -38,6 +44,11 @@ while [ $# -gt 0 ]; do
     bash)
       if [ "$2" = -c ]; then
         bash -n -c "$3" || exit 2
+        if [ -n "${{mounts[/pkg/ardia.deb]:-}}" ]; then
+          if [ -n "${{mounts[/var/cache/apt/archives]:-}}" ]; then [ "${{keep_archives:-}}" = 1 ] || exit 64; fi
+          echo "${{mounts[/var/cache/apt/archives]:-}}" > "$HOME/$image.cache"
+          printf '%s' "$3" > "$HOME/$image.check"
+        fi
         echo bash -c >> "$SCRIPTS_SEEN"
         if [ -n "$work_dir" ] && [[ "$3" == *test-repo-build.sh* ]]; then
           mkdir -p "$work_dir/served/good/v1.0.0" "$work_dir/served/older" "$work_dir/served/keys"
@@ -61,7 +72,7 @@ while [ $# -gt 0 ]; do
     python3)
       echo python3 >> "$SCRIPTS_SEEN"
       exit 0 ;;
-    *) shift ;;
+    *) image=$1; shift ;;
   esac
 done
 exit 64
@@ -73,7 +84,7 @@ SCRIPTS = {
 }
 
 
-def run_with_stub_engine(script, package, root, repo=False):
+def run_with_stub_engine(script, package, root, repo=False, **env):
     tools = root / 'bin'
     tools.mkdir()
     for name in HOST_TOOLS:
@@ -95,7 +106,7 @@ def run_with_stub_engine(script, package, root, repo=False):
     result = subprocess.run(
         ['/usr/bin/env', 'bash', str(script), str(root / package)],
         cwd=root,
-        env={'PATH': str(tools), 'HOME': str(root), 'SCRIPTS_SEEN': str(seen), 'MOUNTS_SEEN': str(mounts)},
+        env={'PATH': str(tools), 'HOME': str(root), 'SCRIPTS_SEEN': str(seen), 'MOUNTS_SEEN': str(mounts), **env},
         capture_output=True,
         text=True,
         timeout=60,
@@ -112,12 +123,97 @@ class InstallTestScriptTests(unittest.TestCase):
     def setUp(self):
         self.assertEqual(MISSING_TOOLS, [], 'ARDIA_REQUIRE_HOST_TOOLS=1 but the host lacks these tools')
 
+    def test_dnf_cache_only_install_and_mirror_fallback(self):
+        command = '''
+source "$1" rpm
+dnf() {
+  echo "$*" >> calls
+  if [ "$1" = --cacheonly ]; then return "$offline"; fi
+  return "$online"
+}
+install findutils
+install which
+'''
+        for hit, offline, online, modes in (
+            ('true', 0, 1, ['--cacheonly', '--cacheonly']),
+            ('true', 1, 0, ['--cacheonly', '--refresh', 'online']),
+            ('true', 1, 42, ['--cacheonly', '--refresh']),
+            ('false', 1, 0, ['online', 'online']),
+        ):
+            with self.subTest(hit=hit, offline=offline, online=online), tempfile.TemporaryDirectory() as scratch:
+                env = dict(PATH=scratch, ARDIA_TOOLS_READY='1', ARDIA_DNF_CACHE_HIT=hit, offline=str(offline), online=str(online))
+                result = subprocess.run([shutil.which('bash'), '-c', command, 'test', HERE / 'install-test-deps.sh'],
+                                        cwd=scratch, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 42 if online == 42 else 0, result.stderr)
+                calls = (pathlib.Path(scratch) / 'calls').read_text().splitlines()
+                self.assertEqual([next((arg for arg in line.split() if arg in ('--cacheonly', '--refresh')), 'online')
+                                  for line in calls], modes)
+                for line in calls:
+                    self.assertIn('--setopt=tsflags=nodocs', line)
+                    self.assertIn('--setopt=keepcache=True', line)
+
     def test_every_script_the_install_tests_run_in_a_container_parses(self):
         for name, (package, expected) in SCRIPTS.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as scratch:
-                result, seen, _ = run_with_stub_engine(HERE / name, package, pathlib.Path(scratch))
+                result, seen, mounts = run_with_stub_engine(HERE / name, package, pathlib.Path(scratch))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(sorted(seen), sorted(expected), result.stdout + result.stderr)
+                if name == 'deb-install-test.sh':
+                    self.assertNotIn('/var/cache/apt/archives', mounts)
+                else:
+                    self.assertIn('/install-test-deps.sh', mounts)
+
+    def test_deb_apt_archives_are_kept_separately_for_each_image(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            cache = root / 'apt archives'
+            result, _, _ = run_with_stub_engine(HERE / 'deb-install-test.sh', 'ardia.deb', root, ARDIA_DEB_APT_CACHE_DIR=str(cache))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for image in ('debian:13', 'ubuntu:24.04'):
+                archives = cache / image.replace(':', '-')
+                self.assertEqual((root / f'{image}.cache').read_text().strip(), str(archives.resolve()))
+                self.assertTrue(archives.is_dir())
+                check = (root / f'{image}.check').read_text()
+                setup, install = check.split('apt-get update -qq')
+                self.assertIn('force-unsafe-io > /etc/dpkg/dpkg.cfg.d/99-unsafe-io', setup)
+                self.assertIn('rm -f /etc/apt/apt.conf.d/docker-clean', setup)
+                self.assertIn('APT::Keep-Downloaded-Packages "true";', setup.splitlines())
+                self.assertIn('Binary::apt::APT::Keep-Downloaded-Packages "true";', setup.splitlines())
+                self.assertLess(install.index('apt-get satisfy'), install.index('snapshot >/tmp/before'))
+                self.assertIn('diff -u /tmp/before /tmp/after', install)
+
+    @unittest.skipUnless(shutil.which('flatpak'), 'needs flatpak')
+    def test_release_bundles_the_exported_flatpak_and_writes_its_checksum(self):
+        for cpu, arch in (('x64', 'x86_64'), ('arm64', 'aarch64')):
+            with self.subTest(cpu), tempfile.TemporaryDirectory() as scratch:
+                root = pathlib.Path(scratch)
+                build = root / 'build'
+                (build / 'files').mkdir(parents=True)
+                (build / 'export').mkdir()
+                (build / 'metadata').write_text(f'[Application]\nname=dev.ardia.Ardia\nruntime=org.freedesktop.Platform/{arch}/25.08\n')
+                repo = root / 'repo'
+                subprocess.run(['flatpak', 'build-export', f'--arch={arch}', repo, build, 'stable'], check=True, stdout=subprocess.DEVNULL)
+                scripts = root / 'scripts/linux'
+                scripts.mkdir(parents=True)
+                (scripts / 'linux_formats.py').symlink_to(HERE / 'linux_formats.py')
+                (scripts / 'flatpak-install-test.sh').symlink_to('/usr/bin/true')
+                env = dict(os.environ, CPU=cpu, VERSION='0.3.0', GITHUB_RUN_ID='42', GITHUB_STEP_SUMMARY=str(root / 'summary'))
+                subprocess.run([HERE / 'bundle-release.sh', repo, root], cwd=root, env=env, check=True, timeout=30)
+                package = root / f'Ardia-0.3.0-linux-{cpu}.flatpak'
+                self.assertGreater(package.stat().st_size, 0)
+                subprocess.run(['sha256sum', '--check', package.name + '.sha256'], cwd=root, check=True)
+                self.assertEqual((root / 'flatpak-provenance.txt').read_text(), 'flatpak ' + (root / (package.name + '.sha256')).read_text())
+                if cpu == 'x64':
+                    (scripts / 'flatpak-install-test.sh').unlink()
+                    (scripts / 'flatpak-install-test.sh').symlink_to('/usr/bin/false')
+                    subprocess.run([HERE / 'bundle-release.sh', repo, root], cwd=root, env=env, check=True, capture_output=True, timeout=30)
+                    self.assertFalse(package.exists())
+                    self.assertFalse((root / (package.name + '.sha256')).exists())
+                    self.assertIn('flatpak dropped: it failed scripts/linux/flatpak-install-test.sh', (root / 'flatpak-provenance.txt').read_text())
+
+    def test_the_flatpak_test_initializes_the_system_repo_for_fedora(self):
+        script = (HERE / 'flatpak-install-test.sh').read_text()
+        self.assertIn('flatpak remote-add --system --if-not-exists flathub', script)
 
     def test_the_flatpak_test_installs_a_bundle_or_an_exported_repo(self):
         for package, repo, guest, absent in (('ardia.flatpak', False, '/pkg/ardia.flatpak', '/pkg/ardia-repo'),
@@ -148,6 +244,7 @@ class InstallTestScriptTests(unittest.TestCase):
                 root = pathlib.Path(scratch)
                 broken = root / name
                 shutil.copy2(HERE / 'widevine-check.html', root / 'widevine-check.html')
+                shutil.copy2(HERE / 'install-test-deps.sh', root / 'install-test-deps.sh')
                 text = (HERE / name).read_text()
                 if "\ncheck='\n" in text:
                     broken.write_text(text.replace("\ncheck='\n", "\ncheck='\n}\n", 1))
@@ -159,6 +256,66 @@ class InstallTestScriptTests(unittest.TestCase):
                 result, _, _ = run_with_stub_engine(broken, package, root)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("syntax error near unexpected token `}'", result.stdout + result.stderr)
+
+    def test_flatpak_control_driver_retries_transient_startup_timeouts(self):
+        script = (HERE / 'flatpak-install-test.sh').read_text()
+        match = re.search(r'cat >"\$box/control\.py" <<"PY"\n(.*?)\nPY\n', script, re.S)
+        self.assertIsNotNone(match)
+        control_source = match.group(1).replace('\'"\'"\'', "'")
+        with tempfile.TemporaryDirectory() as scratch:
+            box = pathlib.Path(scratch)
+            control = box / 'control.py'
+            control.write_text(control_source)
+            sock_path = box / 'ArdiaControl.sock'
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(str(sock_path))
+            server.listen(1)
+            seen = []
+
+            def serve():
+                conn, _ = server.accept()
+                with conn, conn.makefile('r') as reader:
+                    counts = {'hello': 0, 'status': 0}
+                    for line in reader:
+                        req = json.loads(line)
+                        method = req['method']
+                        seen.append(method)
+                        if method in counts:
+                            counts[method] += 1
+                            if counts[method] == 1:
+                                reply = {'id': req['id'], 'error': {'code': 'failed', 'message': "Ardia didn't answer in time; the request may still run."}}
+                            elif method == 'hello':
+                                reply = {'id': req['id'], 'result': {'app': 'Ardia', 'version': '0.2.51', 'protocol': 4}}
+                            else:
+                                reply = {'id': req['id'], 'result': {'started': True, 'windows': 1}}
+                        elif method == 'new_tab':
+                            reply = {'id': req['id'], 'result': {'tab': 'tab-1'}}
+                        elif method == 'list_tabs':
+                            tabs = [
+                                {'id': 'tab-1', 'url': 'file://' + str(box / 'page.html'), 'title': 'ardia', 'loading': False},
+                                {'id': 'tab-2', 'url': 'file://' + str(box / 'second.html'), 'title': 'second', 'loading': False},
+                            ]
+                            reply = {'id': req['id'], 'result': tabs}
+                        elif method == 'quit':
+                            reply = {'id': req['id'], 'result': {'quitting': True}}
+                        else:
+                            reply = {'id': req['id'], 'result': {}}
+                        conn.sendall((json.dumps(reply) + '\n').encode())
+                        if method == 'quit':
+                            break
+                server.close()
+
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            (box / 'second').write_text('')
+            (box / 'quit').write_text('')
+            result = subprocess.run(['python3', str(control), str(box), str(sock_path)], capture_output=True, text=True, timeout=30)
+            worker.join(timeout=5)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr + (box / 'failed').read_text() if (box / 'failed').exists() else result.stdout + result.stderr)
+            self.assertEqual(seen.count('hello'), 2)
+            self.assertEqual(seen.count('status'), 2)
+            self.assertTrue((box / 'loaded').exists())
+            self.assertTrue((box / 'quitting').exists())
 
 
 if __name__ == '__main__':

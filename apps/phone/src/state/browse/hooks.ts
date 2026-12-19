@@ -1,4 +1,5 @@
-import { shownPageTone, usePages, type PageState, type PageTone } from "../pages/store";
+import { pageLoadGeneration, shownPageTone, usePages, type PageState, type PageTone } from "../pages/store";
+import { pageIsInsecure } from "../../lib/addressSecurity";
 import { failureWatch, type PageFailure } from "../page/pageFailure";
 import { usePullBar } from "./deckPull";
 import { useBrowse } from "./store";
@@ -15,6 +16,9 @@ export const useSheet = () => useBrowse((s) => s.sheet);
 export const useNavigation = <T>(id: string | null, select: (navigation: PageState | null) => T) =>
   usePages((s) => select(id ? s.navigation[id] ?? null : null));
 
+export const usePageInsecure = (id: string | null, url: string | null) =>
+  usePages((s) => (url ? pageIsInsecure(url, id ? s.navigation[id] ?? null : null) : false));
+
 export const usePageTone = (id: string | null): PageTone | null => usePages((s) => (id ? shownPageTone(s, id) : null));
 
 export const usePageTopTone = (id: string | null, stored: string | null): string | null => usePages((s) => (id ? (shownPageTone(s, id)?.top ?? stored) : null));
@@ -22,6 +26,10 @@ export const usePageTopTone = (id: string | null, stored: string | null): string
 export const useFrozenOrder = () => useBrowse((s) => s.frozenOrder);
 
 export const useOpeningTab = () => useBrowse((s) => s.opening);
+
+export const useDeckOpeningPage = (id: string) => useBrowse((s) => s.surface === "deck" && s.opening === id);
+
+export const usePrimedTab = () => useBrowse((s) => s.primed);
 
 export const usePageVeiled = (id: string) => useBrowse((s) => s.veiled === id);
 
@@ -47,18 +55,22 @@ export function watchPageFailure(id: string, show: (failure: PageFailure | null)
   return usePages.subscribe(read);
 }
 
-export function watchPageLoad(id: string, show: (progress: number, isLoading: boolean) => void): () => void {
-  const read = () => usePages.getState().navigation[id] ?? null;
-  let progress = read()?.progress ?? 0;
-  let isLoading = read()?.isLoading ?? true;
-  show(progress, isLoading);
+export function watchPageLoad(id: string, show: (progress: number, isLoading: boolean, loadId?: number) => void): () => void {
+  const read = (state: ReturnType<typeof usePages.getState>) => state.navigation[id] ?? null;
+  const initial = read(usePages.getState());
+  let progress = initial?.progress ?? 0;
+  let isLoading = initial?.isLoading ?? true;
+  let loadId = pageLoadGeneration(id);
+  show(progress, isLoading, loadId);
   return usePages.subscribe((state) => {
-    const now = state.navigation[id] ?? null;
+    const now = read(state);
     const nextProgress = now?.progress ?? 0;
     const nextLoading = now?.isLoading ?? true;
-    if (nextProgress === progress && nextLoading === isLoading) return;
+    const nextLoadId = pageLoadGeneration(id);
+    if (nextProgress === progress && nextLoading === isLoading && nextLoadId === loadId) return;
     progress = nextProgress;
     isLoading = nextLoading;
-    show(progress, isLoading);
+    loadId = nextLoadId;
+    show(progress, isLoading, loadId);
   });
 }

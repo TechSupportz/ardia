@@ -10,6 +10,14 @@ export function sheetProgress(offset: number, height: number): number {
   return Math.min(1, Math.max(0, 1 - offset / height));
 }
 
+export function fullSheetStyle(offset: number, height: number, fade: number, fullScreen: boolean, reduceMotion: boolean) {
+  "worklet";
+  return {
+    opacity: fade * (fullScreen && !reduceMotion ? sheetProgress(offset, height) : 1),
+    transform: [{ translateY: fullScreen ? 0 : offset }],
+  };
+}
+
 export function draggedOffset(start: number, translation: number, height: number): number {
   "worklet";
   return Math.min(Math.max(start + translation, 0), Math.max(height, 0));
@@ -32,7 +40,12 @@ export function rowDeletes(translation: number, velocity: number): boolean {
   return -translation >= ROW_DELETE_DISTANCE;
 }
 
+export const ROW_STRETCH_LIMIT = 24;
+
+const RUBBER_BAND = 0.55;
+
 export function rowOffset(translation: number): number {
   "worklet";
-  return Math.min(0, translation);
+  if (translation <= 0) return translation;
+  return ROW_STRETCH_LIMIT * (1 - 1 / ((translation * RUBBER_BAND) / ROW_STRETCH_LIMIT + 1));
 }

@@ -30,15 +30,12 @@ def make_fake_engine(directory):
 
 
 class LinuxGpuiPackageTests(unittest.TestCase):
-    def test_packages_libardia_app_plugin_host_and_ublock_without_legacy_ui(self):
+    def test_packages_libardia_app_and_ublock_without_legacy_ui(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = pathlib.Path(scratch)
             engine = make_fake_engine(root / 'engine')
             app_lib = root / 'libardia_app_host.so'
             app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            plugin_host = root / 'ardia-plugin-host'
-            plugin_host.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            plugin_host.chmod(0o755)
             ubo = root / 'ubo'
             (ubo / 'js').mkdir(parents=True)
             (ubo / '_metadata').mkdir()
@@ -51,12 +48,11 @@ class LinuxGpuiPackageTests(unittest.TestCase):
                 root / 'Ardia-0.2.50-linux-x64.tar.xz',
                 content_blocker=ubo,
                 version='0.2.50',
-                plugin_host=plugin_host,
             )
             with tarfile.open(archive) as packed:
                 names = set(packed.getnames())
                 self.assertIn('ardia/lib/ardia/libardia_app.so', names)
-                self.assertIn('ardia/lib/ardia/ardia-plugin-host', names)
+                self.assertFalse(any('ardia-plugin' in name for name in names))
                 self.assertIn('ardia/lib/ardia/Resources/Extensions/ublock/manifest.json', names)
                 self.assertIn('ardia/lib/ardia/Resources/Extensions/ublock.fingerprint', names)
                 self.assertIn('ardia/lib/ardia/VERSION', names)
@@ -94,7 +90,7 @@ class LinuxGpuiPackageTests(unittest.TestCase):
             (engine / 'chrome').write_bytes(b'x' * ((1 << 20) - 5) + package.HAND_OFF_MARKER)
             self.assertTrue(package.package(engine, app_lib, root / 'new-engine.tar.xz').is_file())
 
-    def test_refuses_missing_app_lib_or_retired_ui_or_non_executable_plugin_host(self):
+    def test_refuses_missing_app_lib_or_retired_ui(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = pathlib.Path(scratch)
             engine = make_fake_engine(root / 'engine')
@@ -104,16 +100,11 @@ class LinuxGpuiPackageTests(unittest.TestCase):
                 package.package(engine, empty_lib, root / 'empty.tar.xz')
             app_lib = root / 'libardia_app_host.so'
             app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            bad_host = root / 'ardia-plugin-host'
-            bad_host.write_bytes(b'not-exec')
-            bad_host.chmod(0o644)
-            with self.assertRaisesRegex(ValueError, 'no executable ardia-plugin-host'):
-                package.package(engine, app_lib, root / 'badhost.tar.xz', plugin_host=bad_host)
             (engine / 'ardia-ui').mkdir()
             with self.assertRaisesRegex(ValueError, 'retired ardia-ui'):
                 package.package(engine, app_lib, root / 'legacy.tar.xz')
 
-    def test_refuses_an_app_library_or_plugin_host_that_needs_a_newer_glibc(self):
+    def test_refuses_an_app_library_that_needs_a_newer_glibc(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = pathlib.Path(scratch)
             engine = make_fake_engine(root / 'engine')
@@ -121,13 +112,41 @@ class LinuxGpuiPackageTests(unittest.TestCase):
             new_glibc.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.39'))
             with self.assertRaisesRegex(ValueError, 'needs glibc 2.39, newer than the 2.28'):
                 package.package(engine, new_glibc, root / 'new.tar.xz')
-            old_glibc = root / 'old.so'
-            old_glibc.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            host = root / 'ardia-plugin-host'
-            host.write_bytes(elf_fixture.elf_needing('GLIBC_2.34'))
-            host.chmod(0o755)
-            with self.assertRaisesRegex(ValueError, 'ardia-plugin-host needs glibc 2.34'):
-                package.package(engine, old_glibc, root / 'host.tar.xz', plugin_host=host)
+            with self.assertRaisesRegex(ValueError, 'needs glibc 2.39, newer than the 2.28'):
+                package.package(engine, new_glibc, root / 'strict.tar.xz', allow_host_glibc=False)
+            with self.assertRaisesRegex(ValueError, 'needs glibc 2.39, newer than the 2.28'):
+                package.stage_runtime(engine, new_glibc, root / 'strict/ardia')
+            self.assertFalse((root / 'new.tar.xz').exists())
+            self.assertFalse((root / 'strict.tar.xz').exists())
+
+    def test_allow_host_glibc_packages_a_fast_ci_app_library_that_needs_the_host_glibc(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            host_glibc = root / 'libardia_app_host.so'
+            host_glibc.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.39'))
+            staged = package.stage_runtime(engine, host_glibc, root / 'staged/ardia', allow_host_glibc=True)
+            self.assertEqual((staged / 'lib/ardia/libardia_app.so').read_bytes(), host_glibc.read_bytes())
+            self.assertTrue(package.package(engine, host_glibc, root / 'host.tar.xz', allow_host_glibc=True).is_file())
+
+    def test_cli_allows_the_host_glibc_only_with_allow_host_glibc(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            host_glibc = root / 'libardia_app_host.so'
+            host_glibc.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.39'))
+            command = [sys.executable, '-IB', str(HERE / 'package.py'), '--out', str(engine), '--app-lib', str(host_glibc)]
+            strict = subprocess.run(command + ['--stage-only', str(root / 'strict')], capture_output=True, text=True)
+            self.assertEqual(strict.returncode, 2)
+            self.assertIn('needs glibc 2.39, newer than the 2.28', strict.stderr)
+            self.assertFalse((root / 'strict').exists())
+            allowed = subprocess.run(command + ['--stage-only', str(root / 'allowed'), '--allow-host-glibc'], capture_output=True, text=True)
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertTrue((root / 'allowed/lib/ardia/libardia_app.so').is_file())
+            from_stage = subprocess.run([sys.executable, '-IB', str(HERE / 'package.py'), '--from-stage', str(root / 'allowed'),
+                                         '--destination', str(root / 'packed.tar.xz'), '--allow-host-glibc'], capture_output=True, text=True)
+            self.assertEqual(from_stage.returncode, 2)
+            self.assertIn('--allow-host-glibc has no effect with --from-stage', from_stage.stderr)
 
     def test_refuses_glibc_tags_that_are_not_plain_versions_and_files_that_are_not_elf(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -139,11 +158,10 @@ class LinuxGpuiPackageTests(unittest.TestCase):
                 package.package(engine, relr, root / 'relr.tar.xz')
             app_lib = root / 'old.so'
             app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            host = root / 'ardia-plugin-host'
-            host.write_bytes(elf_fixture.elf_needing('GLIBC_2.17', 'GLIBC_PRIVATE', library='ld-linux-x86-64.so.2'))
-            host.chmod(0o755)
-            with self.assertRaisesRegex(ValueError, 'ardia-plugin-host needs GLIBC_PRIVATE'):
-                package.package(engine, app_lib, root / 'private.tar.xz', plugin_host=host)
+            private = root / 'private.so'
+            private.write_bytes(elf_fixture.elf_needing('GLIBC_2.17', 'GLIBC_PRIVATE', library='ld-linux-x86-64.so.2'))
+            with self.assertRaisesRegex(ValueError, 'private.so needs GLIBC_PRIVATE'):
+                package.package(engine, private, root / 'private.tar.xz')
             text = root / 'text.so'
             text.write_bytes(b'GLIBC_2.2.5\x00')
             with self.assertRaisesRegex(ValueError, 'not a 64-bit little-endian ELF file'):
@@ -248,6 +266,35 @@ class LinuxGpuiPackageTests(unittest.TestCase):
                     package.package(engine, app_lib, root / f'{name}.tar.xz', fast=fast)
                     self.assertEqual(write_archive.call_args.args[2], level)
 
+    def test_arm64_package_rejects_x64_gpui_and_engine_binaries(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            app_lib = root / 'libardia_app_host.so'
+            x64 = elf_fixture.elf_needing('GLIBC_2.17')
+            app_lib.write_bytes(x64)
+            with self.assertRaisesRegex(ValueError, 'libardia_app_host.so is not an ELF for arm64'):
+                package.package(engine, app_lib, root / 'ardia.tar.xz', cpu='arm64')
+            app_lib.write_bytes(x64[:18] + bytes([183, 0]) + x64[20:])
+            (engine / 'chrome').write_bytes(x64 + package.HAND_OFF_MARKER)
+            with self.assertRaisesRegex(ValueError, 'chrome is not an ELF for arm64'):
+                package.package(engine, app_lib, root / 'ardia.tar.xz', cpu='arm64')
+
+    def test_appimage_uses_the_host_compressor_and_target_runtime(self):
+        with tempfile.TemporaryDirectory() as cache:
+            folder = pathlib.Path(cache) / linux_formats.APPIMAGE_TOOLS['folder']
+            compressor = folder / 'linux/arm64/mksquashfs'
+            runtime = folder / 'runtimes/runtime-x64'
+            for path in (compressor, runtime):
+                path.parent.mkdir(parents=True)
+                path.touch()
+            with mock.patch.object(linux_formats.platform, 'system', return_value='Linux'), \
+                    mock.patch.object(linux_formats.platform, 'machine', return_value='aarch64'):
+                self.assertEqual(linux_formats.appimage_tools(cache), {'runtime': runtime, 'mksquashfs': compressor})
+                arm_runtime = folder / 'runtimes/runtime-arm64'
+                arm_runtime.touch()
+                self.assertEqual(linux_formats.appimage_tools(cache, cpu='arm64'), {'runtime': arm_runtime, 'mksquashfs': compressor})
+
     def test_a_flatpak_repo_is_exported_without_building_the_bundle(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = pathlib.Path(scratch)
@@ -259,9 +306,33 @@ class LinuxGpuiPackageTests(unittest.TestCase):
                     mock.patch.object(package.linux_formats, 'build_flatpak_from_dir') as bundle:
                 package.package(engine, app_lib, root / 'ardia.tar.xz', version='0.3.0', fast=True, flatpak_repo=root / 'flatpak-repo')
             self.assertEqual(export.call_args.args[1:], (root / 'flatpak-repo', '0.3.0'))
+            self.assertEqual(export.call_args.kwargs['cpu'], 'x64')
+            self.assertTrue(export.call_args.kwargs['fast'])
             bundle.assert_not_called()
             with self.assertRaisesRegex(ValueError, 'needs --version'):
                 package.package(engine, app_lib, root / 'other.tar.xz', flatpak_repo=root / 'other-repo')
+
+    def test_stage_only_and_from_stage_pack_the_staged_runtime_tree(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            app_lib = root / 'libardia_app_host.so'
+            app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            staged = package.stage_runtime(engine, app_lib, root / 'staged/ardia', version='0.3.0')
+            self.assertTrue((staged / 'lib/ardia/ardia').is_file())
+            self.assertEqual((staged / 'lib/ardia/VERSION').read_text(), '0.3.0\n')
+            destination = root / 'Ardia-0.3.0-linux-x64.tar.xz'
+            package.pack_staged(staged, destination, version='0.3.0', fast=True)
+            self.assertTrue(destination.is_file())
+            with tarfile.open(destination, 'r:xz') as archive:
+                names = set(archive.getnames())
+            self.assertIn('ardia/lib/ardia/ardia', names)
+            self.assertIn('ardia/lib/ardia/libardia_app.so', names)
+            self.assertIn('ardia/lib/ardia/VERSION', names)
+            with self.assertRaisesRegex(ValueError, 'is not an ELF for arm64'):
+                package.pack_staged(staged, root / 'wrong-cpu.tar.xz', version='0.3.0', fast=True, cpu='arm64')
+            with self.assertRaisesRegex(ValueError, 'staged tree holds VERSION 0.3.0, not 0.4.0'):
+                package.pack_staged(staged, root / 'wrong-ver.tar.xz', version='0.4.0', fast=True)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,4 @@
 import { create } from "zustand";
-import { haptics } from "../app/haptics";
 import { closeSettings, openSettings } from "../settings/nav";
 import { defaultBrowserStatus, refreshDefaultBrowser } from "../settings/defaultBrowser";
 import { keepRestorable, restoredValue } from "../../platform/restorable";
@@ -32,7 +31,6 @@ export function advanceOnboarding() {
     finishOnboarding();
     return;
   }
-  haptics.selection();
   useOnboarding.setState({ step: next, forward: true });
 }
 
@@ -54,7 +52,6 @@ export function showOnboardingFromSettings() {
 }
 
 export function finishOnboarding() {
-  if (useOnboarding.getState().showing) haptics.success();
   setPreference("hasFinishedOnboarding", true);
   useOnboarding.setState({ showing: false });
 }

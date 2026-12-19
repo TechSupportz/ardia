@@ -9,13 +9,13 @@ use ardia_state::omnibox::url::display_url;
 use ardia_state::tabs::Tab;
 use ardia_state::{TabId, WindowId};
 use gpui::{
-    AnyElement, App, Bounds, DevicePixels, FontWeight, ForeignWindowShade, IntoElement, NativeView,
+    AnyElement, App, Bounds, DevicePixels, ForeignWindowShade, IntoElement, NativeView,
     ParentElement, Pixels, SharedString, Styled, Window, canvas, div, prelude::*, relative,
 };
 
 use crate::look::Palette;
 use crate::primitives::controls::spinner;
-use crate::primitives::favicon::render_favicon;
+use crate::primitives::{favicon::render_favicon, tokens::space};
 use crate::window::chrome::{Chrome, tab_title};
 
 #[derive(Default)]
@@ -79,7 +79,7 @@ impl PageSlots {
         let tab = tab.clone();
         canvas(
             move |bounds, window, _| {
-                let bounds = bounds.intersect(&window.content_mask().bounds);
+                let bounds = window.visible_native_view_bounds(bounds);
                 if let Some(frame) = device_frame(bounds, window.scale_factor()) {
                     measured.borrow_mut().frames.push((tab, frame));
                 }
@@ -554,14 +554,6 @@ impl gpui::Element for PageHoleCover {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
     fn request_layout(
         &mut self,
         _id: Option<&gpui::GlobalElementId>,
@@ -843,7 +835,7 @@ pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(10.))
+        .gap(px(space::ML))
         .when(loading, |this| {
             this.child(
                 div()
@@ -857,11 +849,10 @@ pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
         })
         .child(render_favicon(&c.favicon(tab), 32., p))
         .child(
-            div()
+            crate::primitives::tokens::typography::TextRole::Title
+                .apply(div())
                 .max_w(px(520.))
-                .px(px(24.))
-                .text_size(px(crate::primitives::tokens::type_size::title()))
-                .font_weight(FontWeight::SEMIBOLD)
+                .px(px(space::XXXL))
                 .text_color(p.text)
                 .truncate()
                 .child(tab_title(tab)),
@@ -869,7 +860,7 @@ pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
         .child(
             div()
                 .max_w(px(520.))
-                .px(px(24.))
+                .px(px(space::XXXL))
                 .text_size(px(crate::primitives::tokens::type_size::small()))
                 .text_color(p.text_tertiary)
                 .truncate()
@@ -1082,16 +1073,15 @@ mod tests {
         );
         browser
             .handle
-            .update(cx, |view, _, _| view.dock.snap(0.0))
+            .update(cx, |view, _, _| view.snap_dock(0.0))
             .unwrap();
         let closed = frames(cx);
         assert!(closed[0].1.width > open[0].1.width);
         browser.act(
             cx,
-            Action::UpdateSettings {
-                patch: ardia_state::settings::SettingsPatch::new().set("autoHideTabs", true),
-                from_sync: false,
-            },
+            crate::settings::panes::update_settings(
+                ardia_state::settings::SettingsPatch::new().set("autoHideTabs", true),
+            ),
         );
         let auto_hidden = frames(cx);
         browser.act(
@@ -1119,6 +1109,10 @@ mod tests {
                 layout: TabLayout::Top,
             },
         );
+        browser
+            .handle
+            .update(cx, |view, _, _| view.snap_dock(view.dock.target()))
+            .expect("the window is open");
         let top = frames(cx);
         assert_ne!(top, resized);
         let second = browser.new_tab(cx, "https://second.example/");
@@ -1443,12 +1437,7 @@ mod tests {
             .p;
             let case = self.case;
             let shell = match case.shell {
-                ProbeShell::Popover => crate::primitives::controls::glass_panel(
-                    "bordered-panel",
-                    false,
-                    10.0,
-                    &palette,
-                ),
+                ProbeShell::Popover => palette.solid_panel("bordered-panel", 10.0),
                 ProbeShell::AsymmetricBorder => page_hole_shell(
                     div()
                         .id("bordered-panel")
@@ -2178,6 +2167,7 @@ mod tests {
             let slots = PageSlots::collect(&self.host, &WindowId::new("probe"), window, cx)
                 .expect("the mock host tracks page slots");
             let chrome = crate::window::chrome::Chrome {
+                drag_source: Default::default(),
                 state: &self.state,
                 window: &self.browser,
                 look: &self.look,
@@ -2191,13 +2181,7 @@ mod tests {
                 sections: &self.sections,
                 toast_focus: None,
             };
-            let source = crate::window::panes::ChromeSource {
-                state: &self.state,
-                window: &self.browser,
-                sections: &self.sections,
-                chrome: &chrome,
-            };
-            let pane = self.pane.place(&source, &CardSpec, cx);
+            let pane = self.pane.place(&chrome, &CardSpec, cx);
             div()
                 .size_full()
                 .relative()
@@ -2451,11 +2435,9 @@ mod tests {
         let browser = crate::tests::support::Browser::open(cx);
         browser.act(
             cx,
-            Action::UpdateSettings {
-                patch: ardia_state::settings::SettingsPatch::new()
-                    .set("tabSwitcherOrder", "inOrder"),
-                from_sync: false,
-            },
+            crate::settings::panes::update_settings(
+                ardia_state::settings::SettingsPatch::new().set("tabSwitcherOrder", "inOrder"),
+            ),
         );
         let first = browser.active();
         for i in 0..3 {

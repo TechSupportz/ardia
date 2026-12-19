@@ -1,9 +1,9 @@
-import type { IncomingLink } from "./linkRules";
+import { queueHeldLink, type IncomingLink } from "./linkRules";
 
 let held: IncomingLink[] = [];
 
 export const holdLink = (link: IncomingLink) => {
-  held = [...held, link];
+  held = queueHeldLink(held, link);
 };
 
 export const heldLinks = (): readonly IncomingLink[] => held;

@@ -2956,6 +2956,47 @@ fn a_cached_view_is_built_again_unless_only_cached_views_in_it_changed() {
     nested.assert_full_redraw_draws(&drawn);
 }
 
+#[test]
+fn a_spliced_cached_view_keeps_its_clean_children_subscribed_to_window() {
+    let mut nested = Nested::new();
+    let (first, second, panel) = (
+        nested.cells[0].clone(),
+        nested.cells[1].clone(),
+        nested.panel.clone(),
+    );
+    let root = nested.window.root(&mut nested.cx).unwrap();
+    let before = nested.builds();
+    nested.cx.update(|cx| {
+        root.update(cx, |_, cx| cx.notify());
+        first.update(cx, |_, cx| cx.notify());
+    });
+    assert_eq!(
+        nested.builds(),
+        [before[0], before[1], before[2] + 1, before[3], before[4]],
+        "both cached ancestors were spliced around the notified cell"
+    );
+
+    second.update(&mut nested.cx, |_, cx| cx.notify());
+    assert_eq!(
+        nested.builds(),
+        [
+            before[0],
+            before[1],
+            before[2] + 1,
+            before[3] + 1,
+            before[4]
+        ],
+        "the clean sibling stayed subscribed and spliced the cached ancestors"
+    );
+
+    panel.update(&mut nested.cx, |_, cx| cx.notify());
+    assert_eq!(
+        nested.builds()[..4],
+        [before[0], before[1] + 1, before[2] + 1, before[3] + 1],
+        "the spliced cached parent stayed subscribed"
+    );
+}
+
 struct TextLeaf {
     builds: Rc<Cell<usize>>,
 }
@@ -3362,4 +3403,212 @@ fn a_cached_view_in_a_deferred_draw_stays_cached_while_its_root_is_rebuilt() {
     assert_eq!(builds.get(), before + 1, "the changed child was not built");
     assert_ne!(changed, reused);
     assert_eq!(changed, fresh(&mut cx));
+}
+
+struct FocusReader {
+    focus: crate::FocusHandle,
+    builds: Rc<Cell<usize>>,
+}
+
+impl Render for FocusReader {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.builds.set(self.builds.get() + 1);
+        let label = if self.focus.is_focused(window) {
+            "focused"
+        } else {
+            "blurred"
+        };
+        div().size_full().child(label)
+    }
+}
+
+struct FocusBlind {
+    builds: Rc<Cell<usize>>,
+}
+
+impl Render for FocusBlind {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.builds.set(self.builds.get() + 1);
+        div().size_full().child("plain")
+    }
+}
+
+struct FocusPair {
+    builds: Rc<Cell<usize>>,
+    reader: Entity<FocusReader>,
+    blind: Entity<FocusBlind>,
+}
+
+impl Render for FocusPair {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.builds.set(self.builds.get() + 1);
+        div()
+            .child(
+                self.reader
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(100.)).h(px(20.))),
+            )
+            .child(
+                self.blind
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(100.)).h(px(20.))),
+            )
+    }
+}
+
+#[test]
+fn moving_focus_rebuilds_only_the_views_that_read_it() {
+    let mut cx = TestAppContext::single();
+    let parent_builds = Rc::new(Cell::new(0));
+    let reader_builds = Rc::new(Cell::new(0));
+    let blind_builds = Rc::new(Cell::new(0));
+    let window = cx.add_window({
+        let builds = parent_builds.clone();
+        let (reader_builds, blind_builds) = (reader_builds.clone(), blind_builds.clone());
+        move |_, cx| FocusPair {
+            builds,
+            reader: cx.new(|cx| FocusReader {
+                focus: cx.focus_handle(),
+                builds: reader_builds,
+            }),
+            blind: cx.new(|_| FocusBlind {
+                builds: blind_builds,
+            }),
+        }
+    });
+    let handle = window
+        .update(&mut cx, |view, _, cx| view.reader.read(cx).focus.clone())
+        .unwrap();
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.describe_rendered_frame()
+        })
+        .unwrap()
+    };
+    let builds = || (reader_builds.get(), blind_builds.get());
+
+    draw(&mut cx);
+    assert_eq!(builds(), (1, 1));
+
+    let other = cx.update(|cx| cx.focus_handle());
+    cx.update_window(window.into(), |_, window, cx| window.focus(&other, cx))
+        .unwrap();
+    draw(&mut cx);
+    assert_eq!(builds(), (1, 1), "the reader's handle is still blurred");
+
+    let refreshing = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.focus(&handle, cx);
+            window.refreshing
+        })
+        .unwrap();
+    assert!(
+        !refreshing,
+        "moving focus does not refresh the whole window"
+    );
+    draw(&mut cx);
+    assert_eq!(
+        builds(),
+        (2, 1),
+        "the view that read the focus is built again, the other is reused"
+    );
+
+    draw(&mut cx);
+    assert_eq!(
+        parent_builds.get(),
+        1,
+        "the frame after focus reuses the parent"
+    );
+
+    cx.update_window(window.into(), |_, window, cx| window.blur(cx))
+        .unwrap();
+    draw(&mut cx);
+    assert_eq!(builds(), (3, 1), "blurring rebuilds only the reader too");
+
+    draw(&mut cx);
+    assert_eq!(
+        parent_builds.get(),
+        1,
+        "the frame after blur reuses the parent"
+    );
+
+    window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+    draw(&mut cx);
+    assert_eq!(builds(), (3, 1), "an unrelated frame reuses both");
+}
+
+struct KeysReader {
+    builds: Rc<Cell<usize>>,
+}
+
+impl Render for KeysReader {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.builds.set(self.builds.get() + 1);
+        let label = if window.modifiers().shift {
+            "shifted"
+        } else {
+            "plain"
+        };
+        div().size_full().child(label)
+    }
+}
+
+struct KeysHolder {
+    reader: Entity<KeysReader>,
+}
+
+impl Render for KeysHolder {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().child(
+            self.reader
+                .clone()
+                .cached(StyleRefinement::default().w(px(100.)).h(px(20.))),
+        )
+    }
+}
+
+#[test]
+fn activation_rebuilds_views_that_read_keys_released_while_inactive() {
+    let mut cx = TestAppContext::single();
+    let builds = Rc::new(Cell::new(0));
+    let window = cx.add_window({
+        let builds = builds.clone();
+        move |_, cx| KeysHolder {
+            reader: cx.new(|_| KeysReader { builds }),
+        }
+    });
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    };
+    let mut platform_window = cx.test_window(window.into());
+
+    draw(&mut cx);
+    assert_eq!(builds.get(), 1);
+    platform_window.simulate_input(crate::PlatformInput::ModifiersChanged(
+        crate::ModifiersChangedEvent {
+            modifiers: crate::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            capslock: Default::default(),
+        },
+    ));
+    draw(&mut cx);
+    assert_eq!(builds.get(), 2, "pressing shift rebuilds the reader");
+
+    platform_window.simulate_active_status_change(true);
+    draw(&mut cx);
+    assert!(
+        cx.update_window(window.into(), |_, window, _| !window.modifiers().shift)
+            .unwrap()
+    );
+    assert_eq!(
+        builds.get(),
+        3,
+        "shift released while inactive rebuilds the reader on activation"
+    );
 }

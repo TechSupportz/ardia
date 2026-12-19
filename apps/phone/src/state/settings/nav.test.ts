@@ -1,11 +1,40 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { closeSettings, closeSettingsFrom, followSettingsPath, offerAppIconPage, offerBrowseForMePage, offerSyncPages, openSettings, pushSettings, settingsDestinationKeys, settingsNav, settingsPath, settingsRouteFromKey, settingsRouteKey, type SettingsRoute } from "./nav.ts";
+import { closeSettings, closeSettingsFrom, followSettingsPath, offerAppIconPage, offerBrowseForMePage, offerSyncPages, openSettings, popSettings, popSettingsIf, pushSettings, requestCloseSettings, selectSettingsCategory, setSettingsLeaveGuard, settingsCategoryFor, settingsDestinationKeys, settingsNav, settingsPath, settingsRouteFromKey, settingsRouteKey, type SettingsRoute } from "./nav.ts";
 
 test("every settings route turns into a path key and back, a filter list keeping its id", () => {
   const routes: SettingsRoute[] = [{ page: "appearance" }, { page: "siteSettings" }, { page: "filterList", id: "easylist:v2" }, { page: "syncConnect" }, { page: "whatsSent" }];
   for (const route of routes) assert.deepEqual(settingsRouteFromKey(settingsRouteKey(route)), route);
   assert.equal(settingsRouteFromKey("nowhere"), null);
+});
+
+test("switching sidebar categories replaces the detail history within the same Settings opening", () => {
+  openSettings();
+  const generation = settingsNav().generation;
+  assert.equal(settingsCategoryFor(settingsNav().stack), null);
+  selectSettingsCategory("search");
+  pushSettings({ page: "searchEngine" });
+  assert.equal(settingsCategoryFor(settingsNav().stack), "search");
+  selectSettingsCategory("appearance");
+  assert.equal(settingsNav().generation, generation);
+  assert.deepEqual(settingsPath(settingsNav().stack), ["appearance"]);
+  pushSettings({ page: "theme" });
+  popSettings();
+  assert.deepEqual(settingsPath(settingsNav().stack), ["appearance"]);
+  popSettings();
+  assert.equal(settingsCategoryFor(settingsNav().stack), null);
+  closeSettings();
+});
+
+test("a direct settings link highlights its category and selecting a new category restores the list as the back destination", () => {
+  openSettings({ page: "filterList", id: "easylist" }, { direct: true });
+  assert.equal(settingsCategoryFor(settingsNav().stack), "siteSettings");
+  selectSettingsCategory("general");
+  assert.deepEqual(settingsPath(settingsNav().stack), ["general"]);
+  popSettings();
+  assert.equal(settingsNav().open, true);
+  assert.deepEqual(settingsNav().stack, [{ page: "root" }]);
+  closeSettings();
 });
 
 test("the native stack's path is the store's stack under the root, and a native pop leaves the store where the stack is", () => {
@@ -57,12 +86,15 @@ test("Browse for Me's page opens only where the phone offers it, as on iPhone, a
 test("the pages a Settings screen links to are mounted before the tap, so a pushed pane has its title from its first frame", () => {
   offerSyncPages(() => true);
   offerBrowseForMePage(() => false);
-  assert.deepEqual(settingsDestinationKeys([{ page: "root" }]), ["sync", "general", "tabs", "appearance", "search", "siteSettings", "experimental"]);
+  assert.deepEqual(settingsDestinationKeys([{ page: "root" }]), ["sync", "general", "passwords", "tabs", "appearance", "search", "siteSettings", "experimental"]);
   assert.deepEqual(settingsDestinationKeys([{ page: "root" }, { page: "general" }]), ["general", "defaultBrowser", "clearData", "whatsSent", "about"]);
+  assert.deepEqual(settingsDestinationKeys([{ page: "root" }, { page: "passwords" }]), ["passwords", "sync"]);
   assert.deepEqual(settingsDestinationKeys([{ page: "root" }, { page: "siteSettings" }, { page: "filterLists" }, { page: "filterList", id: "easylist" }]), ["siteSettings", "filterLists", "filterList:easylist"]);
   assert.deepEqual(settingsDestinationKeys([{ page: "root" }, { page: "experimental" }]), ["experimental"]);
   offerSyncPages(() => false);
   assert.equal(settingsDestinationKeys([{ page: "root" }]).includes("sync"), false);
+  assert.equal(settingsDestinationKeys([{ page: "root" }]).includes("passwords"), true);
+  assert.deepEqual(settingsDestinationKeys([{ page: "root" }, { page: "passwords" }]), ["passwords"]);
   offerSyncPages(() => true);
 });
 
@@ -96,4 +128,32 @@ test("the App Icon page opens from Appearance only where the phone offers icons 
   assert.deepEqual(settingsPath(settingsNav().stack), ["appearance", "appIcon"]);
   closeSettings();
   offerAppIconPage(() => false);
+});
+
+test("category switching and sidebar dismissal defer to an active leave guard, and stale page pops leave another detail intact", () => {
+  openSettings({ page: "siteSettings" });
+  pushSettings({ page: "filterLists" });
+  pushSettings({ page: "myFilters" });
+  let pending: (() => void) | null = null;
+  setSettingsLeaveGuard((proceed) => {
+    pending = proceed;
+    return true;
+  });
+  selectSettingsCategory("appearance");
+  assert.deepEqual(settingsPath(settingsNav().stack), ["siteSettings", "filterLists", "myFilters"]);
+  requestCloseSettings();
+  assert.equal(settingsNav().open, true);
+  assert.notEqual(pending, null);
+  setSettingsLeaveGuard(null);
+  pending!();
+  assert.equal(settingsNav().open, false);
+
+  openSettings({ page: "search" });
+  pushSettings({ page: "searchEngine" });
+  assert.equal(popSettingsIf("syncConnect"), false);
+  assert.equal(popSettingsIf("clearData"), false);
+  assert.deepEqual(settingsPath(settingsNav().stack), ["search", "searchEngine"]);
+  assert.equal(popSettingsIf("searchEngine"), true);
+  assert.deepEqual(settingsPath(settingsNav().stack), ["search"]);
+  closeSettings();
 });

@@ -3,7 +3,7 @@ import ObjectiveC
 import UIKit
 import WebKit
 
-final class FindReportingWebView: WKWebView {
+class FindReportingWebView: WKWebView {
   var onFindSessionChange: ((Bool) -> Void)?
 
   @objc(findInteraction:didBeginFindSession:)

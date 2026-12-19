@@ -1,20 +1,27 @@
+import { Platform } from "react-native";
 import { trayMaxHeight } from "../../lib/trayMotion";
+import { GLASS_SHEET_TOP_GAP } from "../../lib/sheetFrame";
 import { browseLayout, capsule, controlSize, floatingBarLayout, floatingPanelLayout, font, glyphSlot, space, stroke } from "../ui/tokens";
+
+const FIELD_TEXT_INSET = Platform.OS === "ios" ? 3 : 0;
+const FIELD_LEADING = space.xl;
+const FIELD_EDGE = stroke.chrome;
 
 export const searchPanel = {
   fieldHeight: browseLayout.searchFieldHeight,
   accessorySlot: controlSize.hitTarget,
   fieldInset: space.l,
-  fieldLeading: space.xl,
+  dockGap: space.s,
+  fieldLeading: FIELD_LEADING,
   fieldTrailing: space.s,
-  fieldEdge: stroke.chrome,
+  fieldEdge: FIELD_EDGE,
   maxTextScale: floatingBarLayout.maxTextScale,
   rowsTop: 5,
   rowPitch: 51,
   rowsShown: 4,
-  bottom: space.s,
+  bottom: space.l,
   rowInset: space.l,
-  rowLeading: 10,
+  rowLeading: FIELD_EDGE + FIELD_LEADING + FIELD_TEXT_INSET,
   rowTrailing: 10,
   iconSlot: glyphSlot.field,
   iconGap: 9,
@@ -26,7 +33,7 @@ export const searchPanel = {
   incognitoLabel: font.footnote.fontSize,
   eyes: 26,
   eyesGap: 5,
-  gapAboveNewTab: 28,
+  gapAboveNewTab: GLASS_SHEET_TOP_GAP,
   light: { tint: "rgba(255,255,255,0.62)", solid: "#F2F2F4", field: "rgba(118,118,128,0.17)", fieldEdge: "rgba(0,0,0,0.07)" },
   dark: { tint: "rgba(30,30,32,0.6)", solid: "#1C1C1E", field: "rgba(118,118,128,0.3)", fieldEdge: "rgba(255,255,255,0.05)" },
   incognito: { tint: "rgba(14,14,16,0.86)", solid: "#121214", field: "rgba(118,118,128,0.28)", fieldEdge: "rgba(255,255,255,0.05)", caption: "rgba(235,235,245,0.5)", label: "rgba(235,235,245,0.55)" },

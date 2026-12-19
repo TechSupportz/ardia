@@ -1,9 +1,10 @@
 import type { SqlDatabase } from "../../lib/sqlDatabase";
-import { openMemoryDatabase, openSqlDatabase, WAL_SAFE_COMMITS } from "../../platform/database";
+import { browserDatabaseRecoveryPending, openExistingSqlDatabase, openMemoryDatabase, openSqlDatabase, setAsideDatabase, SYNCED_COMMITS, WAL_SAFE_COMMITS } from "../../platform/database";
 import { newUuid } from "../../lib/ids";
 import { demoSeed } from "../app/demoSeed";
 import { isDemoSession, launchArguments } from "../app/launchFlags";
 import { writeImport } from "./browserDatabase";
+import { openStore, type StoreHealth } from "./opening";
 import { DATABASE_FILE, migrate } from "./schema";
 
 const DEMO_MARKER = "demo.seeded";
@@ -11,12 +12,20 @@ const DEMO_MARKER = "demo.seeded";
 let opened: SqlDatabase | null = null;
 let demo: SqlDatabase | null = null;
 let tabs: SqlDatabase | null = null;
+let status: { health: StoreHealth; migrated?: boolean; quarantined?: boolean } = { health: "durable" };
 let durable = false;
 
 export const browserDatabaseIsDurable = () => {
   browserDatabase();
   return durable;
 };
+
+export const browserDatabaseStatus = () => {
+  browserDatabase();
+  return status;
+};
+
+export const browserDatabaseHealth = (): StoreHealth => browserDatabaseStatus().health;
 
 function demoDatabase(): SqlDatabase {
   if (demo) return demo;
@@ -33,15 +42,21 @@ export function browserDatabase(): SqlDatabase {
     opened = demoDatabase();
     return opened;
   }
-  const file = openSqlDatabase(DATABASE_FILE);
-  if ("refused" in migrate(file)) {
-    const memory = openMemoryDatabase();
-    migrate(memory);
-    opened = memory;
-  } else {
-    opened = file;
-    durable = true;
-  }
+  const store = openStore({
+    open: () => openSqlDatabase(DATABASE_FILE),
+    openReadOnly: () => openExistingSqlDatabase(DATABASE_FILE),
+    prepare: (db) => {
+      db.exec("PRAGMA journal_mode = WAL");
+      db.exec(SYNCED_COMMITS);
+    },
+    openMemory: openMemoryDatabase,
+    setAside: (stamp) => setAsideDatabase(DATABASE_FILE, stamp),
+    recoveryPending: browserDatabaseRecoveryPending,
+  });
+  opened = store.db;
+  const { health, migrated, quarantined } = store;
+  status = { health, migrated, quarantined };
+  durable = store.durable;
   return opened;
 }
 
@@ -50,3 +65,5 @@ export function relaxBrowserDatabase() {
 }
 
 export const tabDatabase = (): SqlDatabase => (tabs ??= isDemoSession() ? demoDatabase() : browserDatabase());
+
+export const isDurableTabDatabase = (db: SqlDatabase) => db === opened && durable;

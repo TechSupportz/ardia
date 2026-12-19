@@ -4,7 +4,7 @@ import { Button, ConfirmationDialog, Form, HStack, Image, Label, LabeledContent,
 import { accessibilityElement, accessibilityHidden, font, foregroundStyle, frame, padding, refreshable, submitLabel, textInputAutocapitalization, tint } from "@expo/ui/swift-ui/modifiers";
 import { destinationWords, syncWords } from "../../lib/sharedWords";
 import { copy } from "../../lib/platformCopy";
-import { haptics } from "../../state/app/haptics";
+import { haptic } from "../../state/app/haptics";
 import { settingsRouteKey, pushSettings } from "../../state/settings/nav";
 import { acknowledgeSyncReset, changeSyncFolder, setDeviceName, stopSyncing, syncNow } from "../../state/sync/actions";
 import { useSyncStatus, useSyncView } from "../../state/sync/hooks";
@@ -55,10 +55,9 @@ export function ExpoSyncPage() {
     await syncNow();
     setSyncing(false);
     const feedback = syncNowFeedback(useSync.getState().status.phase);
-    if (feedback) haptics[feedback]();
+    if (feedback) haptic(feedback);
   };
   const stop = async () => {
-    haptics.warning();
     setStopping(true);
     await stopSyncing();
     setStopping(false);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startingTheme, themeUnderColor, themeLayerAlpha, themeUnderlayAlpha, themeGrainAlpha, readableDark, opaqueThemeTint, type ProfileTheme } from "@ardia/core/src/theme.ts";
-import { activeCustomLook, backdropStops, choiceAfterMatchToggle, customLook, lookGlassTint, lookForApp, lookOf, nativeLookColors, presetLook, showsTheme, spaceTone, themedScheme, themeLookFor, windowTintStops } from "./profileLook.ts";
+import { activeCustomLook, backdropStops, choiceAfterMatchToggle, customLook, lookGlassTint, lookForApp, plusGlassTint, lookOf, nativeLookColors, presetLook, showsTheme, spaceTone, themedScheme, themeLookFor, windowTintStops } from "./profileLook.ts";
 
 const presets = [
   { key: "plum", swatch: "#C07A98", tint: "#B25B6B" },
@@ -206,4 +206,11 @@ test("the native look is the one shown for the view's light or dark, kept dark w
 
 test("turning Match My Mac off keeps the Mac's full theme as Custom", () => {
   assert.equal(choiceAfterMatchToggle(false, lookForApp(null, true, macFull, presets, "plum"), "plum"), "custom");
+});
+
+test("the + glass follows the look unless a tint is chosen, and Incognito ignores both", () => {
+  assert.equal(plusGlassTint(false, undefined, "rgba(1, 2, 3, 0.15)"), "rgba(1, 2, 3, 0.15)");
+  assert.equal(plusGlassTint(false, null, "rgba(1, 2, 3, 0.15)"), undefined);
+  assert.equal(plusGlassTint(false, "#336699", "rgba(1, 2, 3, 0.15)"), "#336699");
+  assert.equal(plusGlassTint(true, "#336699", "rgba(1, 2, 3, 0.15)"), undefined);
 });

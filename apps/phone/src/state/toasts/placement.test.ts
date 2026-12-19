@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { FLOATING_BAR_PLACE, floatingBarCenter } from "../../lib/deckGeometry.ts";
-import { floatingBarClearance, floatingPillClearance, materialPillClearance, pageBarClearance, shownBarClearance, toastBottom, toastDragDismisses, toastPlace, toastSideInset } from "./placement.ts";
+import { floatingBarClearance, floatingPillClearance, materialPillClearance, pageBarClearance, shownBarClearance, toastBottom, toastCorner, toastDragDismisses, toastInnerCorner, toastMotionStyle, toastPlace, toastSideInset } from "./placement.ts";
 
 const base = { keyboardLift: null, safeBottom: 24, barClearance: 64, hostBottomY: 2400 / 2.75, barTopY: null, covered: false, gap: 8 };
 
@@ -82,4 +82,24 @@ test("with a full sheet in front (Settings, Library, Archive, Spaces) the toast 
 test("the card spans the bar's width: its edges sit at the bar's side inset, past the wider safe side", () => {
   assert.equal(toastSideInset(24, 0), 24);
   assert.equal(toastSideInset(16, 44), 60);
+});
+
+test("a toast's corner is the display corner minus its side inset, between a card floor and a capsule", () => {
+  assert.equal(toastCorner(62, 24, 16, 52), 26);
+  assert.equal(toastCorner(44, 24, 16, 52), 20);
+  assert.equal(toastCorner(0, 24, 16, 52), 16);
+});
+
+test("content inset evenly inside a capsule toast nests as a circle", () => {
+  assert.equal(toastInnerCorner(toastCorner(62, 24, 16, 52), 12), (52 - 2 * 12) / 2);
+  assert.equal(toastInnerCorner(10, 12), 0);
+});
+
+test("a reduced-motion toast fades in place, follows a direct drag and still dims on press", () => {
+  assert.deepEqual(toastMotionStyle(0.5, 0, 1, false, true), { opacity: 0.5, transform: [{ translateY: 0 }] });
+  assert.deepEqual(toastMotionStyle(0.5, 20, 1, true, true), { opacity: 0.5, transform: [{ translateY: 20 }] });
+  for (const reduced of [true, false]) {
+    assert.deepEqual(toastMotionStyle(1, 0, 0.8, false, reduced), { opacity: 0.8, transform: [{ translateY: 0 }] });
+  }
+  assert.deepEqual(toastMotionStyle(0.5, 20, 1, true, false), { opacity: 0.5, transform: [{ translateY: 28 }] });
 });

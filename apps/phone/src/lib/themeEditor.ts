@@ -1,4 +1,4 @@
-import { colorHex, padColor, requestedDarkFor, resolveTheme, shownLook, withStopAt, type ProfileTheme, type ThemeLook, type ThemeMode } from "@ardia/core/src/theme.ts";
+import { colorHex, hexColor, padColor, requestedDarkFor, resolveTheme, shownLook, withStopAt, type ProfileTheme, type ThemeLook, type ThemeMode } from "@ardia/core/src/theme.ts";
 
 export type PadPoint = { x: number; y: number };
 
@@ -19,11 +19,20 @@ export function padPoint(x: number, y: number, side: number): PadPoint {
 }
 
 export function stopAt(theme: ThemeLook, x: number, y: number, side: number, reach: number): number {
-  const p = { x: x / side, y: y / side };
-  return theme.stops.findIndex((s) => Math.hypot((s.x - p.x) * side, (s.y - p.y) * side) <= reach);
+  let nearest = -1;
+  let nearestDistance = Infinity;
+  for (const [index, stop] of theme.stops.entries()) {
+    const distance = Math.hypot(stop.x * side - x, stop.y * side - y);
+    if (distance <= reach && distance < nearestDistance) {
+      nearest = index;
+      nearestDistance = distance;
+    }
+  }
+  return nearest;
 }
 
 export function dialAngle(dx: number, dy: number, snap: number, notch: number): number {
+  "worklet";
   const degrees = ((Math.atan2(dx, -dy) * 180) / Math.PI + 360) % 360;
   const nearest = Math.round(degrees / notch) * notch;
   return (Math.abs(degrees - nearest) <= snap ? nearest : Math.round(degrees)) % 360;
@@ -72,6 +81,11 @@ export function padWedges(count: number, side: number): { path: string; fill: st
 export function demoTheme(): ProfileTheme {
   const stop = (x: number, y: number) => ({ color: padColor(x, y), x, y });
   return { stops: [stop(0.86, 0.42), stop(0.3, 0.18), stop(0.62, 0.88)], intensity: 0.8, grain: 0.7, texture: "sand", translucency: 0.5, angle: 225, mode: "auto" };
+}
+
+export function solidTheme(hex: string): ProfileTheme {
+  const color = hexColor(hex);
+  return { stops: [{ color, x: 0.2, y: 0.5 }, { color, x: 0.8, y: 0.5 }], intensity: 1, grain: 0, texture: "grain", translucency: 1, angle: 225, mode: "auto" };
 }
 
 export const padCentre = () => colorHex(padColor(0.5, 0.5));

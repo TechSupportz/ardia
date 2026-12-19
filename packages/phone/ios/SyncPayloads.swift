@@ -110,7 +110,7 @@ enum SyncPayloads {
   }
 
   @MainActor
-  static func view(_ sync: SyncService) -> [String: Any?] {
+  static func view(_ sync: SyncService, selectionSequence: Int) -> [String: Any?] {
     let snapshot = sync.snapshot
     return [
       "devices": ordered(snapshot.devices).map(device),
@@ -128,6 +128,7 @@ enum SyncPayloads {
       "syncedAt": milliseconds(snapshot.syncedAt),
       "selectedProfileId": sync.selectedProfileId,
       "shownProfileId": sync.selectedProfile?.syncId,
+      "selectionSequence": selectionSequence,
       "cacheRead": sync.hasReadCache,
       "receivers": sync.devicesThatReceiveTabs.map(device),
     ]

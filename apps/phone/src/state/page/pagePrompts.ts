@@ -21,6 +21,7 @@ export type RequestKind =
   | { kind: "openExternal"; url: string; app: string }
   | { kind: "httpAuthentication"; realm: string | null; isProxy: boolean; failedBefore: boolean; isSecure: boolean }
   | { kind: "permission"; permission: SitePermission }
+  | { kind: "download"; fileName: string; canView: boolean }
   | {
       kind: "fileChooser";
       acceptTypes: string[];
@@ -87,6 +88,8 @@ export function requestPlan(request: Request): RequestPlan {
       return { kind: "dialog", dialog: { ...base, field: "credentials", confirm: "Sign In" } };
     case "permission":
       return { kind: "dialog", dialog: { ...base, confirm: "Allow", cancel: "Don’t Allow" } };
+    case "download":
+      return { kind: "dialog", dialog: { ...base, confirm: "Download", cancel: request.canView ? "View" : dismissWords.cancel } };
   }
 }
 

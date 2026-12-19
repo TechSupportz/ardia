@@ -31,6 +31,20 @@ impl AsyncApp {
             .upgrade()
             .expect("app was released before async operation completed")
     }
+
+    pub(crate) fn peek_window<R>(
+        &self,
+        window: AnyWindowHandle,
+        read: impl FnOnce(&Window) -> R,
+    ) -> Option<R> {
+        let app = self.app.upgrade()?;
+        let lock = app.app.try_borrow().ok()?;
+        if lock.quitting {
+            return None;
+        }
+        let window = lock.windows.get(window.id)?.as_deref()?;
+        Some(read(window))
+    }
 }
 
 impl AppContext for AsyncApp {
@@ -221,7 +235,7 @@ impl AsyncApp {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor.spawn(
+        self.foreground_executor.spawn_boxed(
             poll_while_app_unborrowed(self.app.clone(), async move { f(&mut cx).await })
                 .boxed_local(),
         )
@@ -370,7 +384,7 @@ impl AsyncWindowContext {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor.spawn(
+        self.foreground_executor.spawn_boxed(
             poll_while_app_unborrowed(self.app.app.clone(), async move { f(&mut cx).await })
                 .boxed_local(),
         )

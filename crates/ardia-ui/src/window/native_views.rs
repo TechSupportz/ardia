@@ -208,6 +208,7 @@ impl NativeViews {
         }
         match existing {
             Some((owner, view)) if owner == me => {
+                view.set_background(background, cx);
                 self.slots.insert(slot, pointer);
                 return Some(view);
             }
@@ -219,7 +220,12 @@ impl NativeViews {
             None => {}
         }
         let raw = NonNull::new(handle.as_ptr().cast::<c_void>())?;
-        let view = match unsafe { NativeView::new(raw, window, cx) } {
+        let attached =
+            NativeView::try_adopt_staged(raw, window, cx).and_then(|adopted| match adopted {
+                Some(view) => Ok(view),
+                None => unsafe { NativeView::new(raw, window, cx) },
+            });
+        let view = match attached {
             Ok(view) => view,
             Err(error) => {
                 if self.refused.insert(pointer) {
@@ -369,11 +375,31 @@ impl NativeViews {
         gone
     }
 
-    pub fn release_retired(&mut self, owner: WindowId, cx: &mut App) -> Vec<usize> {
+    pub fn retain_handing_focus_to(
+        &mut self,
+        owner: WindowId,
+        keep: impl Fn(&TabId) -> bool,
+        fallback: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let released_held_focus = self
+            .slots
+            .iter()
+            .filter(|((tab, _), _)| !keep(tab))
+            .any(|(_, &pointer)| view_holds_focus(pointer, window, cx));
+        if released_held_focus {
+            window.focus(fallback, cx);
+        }
+        self.retain(owner, keep, cx);
+        released_held_focus
+    }
+
+    pub fn release_retired(&mut self, owner: WindowId, cx: &mut App) {
         let (latest, retired) = retired_since(self.retired_seen);
         self.retired_seen = latest;
         if retired.is_empty() {
-            return Vec::new();
+            return;
         }
         self.refused.retain(|pointer| !retired.contains(pointer));
         let gone: Vec<usize> = self
@@ -393,7 +419,6 @@ impl NativeViews {
                 released as u64,
             );
         }
-        gone
     }
 
     pub fn release_all(&mut self, owner: WindowId, cx: &mut App) {
@@ -402,11 +427,11 @@ impl NativeViews {
         }
     }
 
-    pub fn attached(&self) -> impl Iterator<Item = (&TabId, usize)> {
+    pub fn attached(&self) -> impl Iterator<Item = &TabId> {
         self.slots
             .iter()
             .filter(|((_, devtools), _)| !devtools)
-            .map(|((tab, _), pointer)| (tab, *pointer))
+            .map(|((tab, _), _)| tab)
     }
 
     pub fn len(&self) -> usize {

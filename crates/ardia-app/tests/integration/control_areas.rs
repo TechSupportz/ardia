@@ -16,11 +16,11 @@ use ardia_engine::{
 #[cfg(not(target_os = "macos"))]
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
+use ardia_state::{TabId, WindowId};
 use serde_json::{Value, json};
+
+use crate::common::fresh_store;
 
 struct Rig {
     app: Arc<AppCoordinator>,
@@ -44,13 +44,7 @@ impl Rig {
         let dir = tempfile::tempdir().expect("dir");
         let engine = Arc::new(MockBrowserEngine::started());
         let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("areas"),
-        ));
+        let store = Arc::new(fresh_store("areas"));
         let config = CoordinatorConfig {
             data_dir: Some(dir.path().to_path_buf()),
             background,
@@ -405,6 +399,7 @@ fn settings_answer_like_the_old_socket() {
         .iter()
         .find(|r| r["key"] == "cliControl")
         .expect("cliControl row");
+    assert_eq!(cli["default"], true);
     assert_eq!(cli["writable"], false);
     assert_eq!(
         cli["why"],
@@ -534,6 +529,40 @@ fn search_engines_answer_like_the_old_socket() {
             .iter()
             .any(|e| e["id"] == id)
     );
+}
+
+#[test]
+fn first_bookmark_folder_reply_can_parent_a_link() {
+    let mut rig = Rig::new();
+    rig.engine.gate().hold_services(&["ac_bookmarks_tree"]);
+    let profile = rig.result("profiles.create", json!({ "name": "Work" }));
+    let folder = rig.result(
+        "bookmarks.addFolder",
+        json!({ "profile": profile["id"], "title": "Gmail" }),
+    );
+    assert_eq!(folder["title"], "Gmail");
+    let link = rig.result(
+        "bookmarks.add",
+        json!({ "parent": folder["id"], "url": "https://mail.example/" }),
+    );
+    let tree = rig.result("bookmarks.tree", json!({ "profile": profile["id"] }));
+    assert_eq!(folder["parent"], tree["bar"]["id"]);
+    let stored = &tree["bar"]["children"][0];
+    assert_eq!(folder["id"], stored["id"]);
+    assert_eq!(link, stored["children"][0]);
+}
+
+#[test]
+fn first_bookmark_link_reply_is_the_stored_link() {
+    let mut rig = Rig::new();
+    rig.engine.gate().hold_services(&["ac_bookmarks_tree"]);
+    let profile = rig.result("profiles.create", json!({ "name": "Work" }));
+    let link = rig.result(
+        "bookmarks.add",
+        json!({ "profile": profile["id"], "url": "https://mail.example/" }),
+    );
+    let tree = rig.result("bookmarks.tree", json!({ "profile": profile["id"] }));
+    assert_eq!(link, tree["bar"]["children"][0]);
 }
 
 #[test]

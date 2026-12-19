@@ -13,7 +13,7 @@ import { useTabs } from "../../state/tabs/store";
 import { usePreferences } from "../../state/settings/hooks";
 import { setClearsDataOnExit } from "../../state/privacy/store";
 import { CLEAR_ON_EXIT_COPY } from "../../state/privacy/copy";
-import { popSettings, pushSettings, settingsRouteOffered, type SettingsRoute } from "../../state/settings/nav";
+import { popSettings, pushSettings, type SettingsCategory } from "../../state/settings/nav";
 import { AUTO_ARCHIVE_INTERVALS, autoArchiveTitle, type AutoArchiveInterval } from "../../state/tabs/tabModels";
 import { PHONE_SHARING_COPY } from "../../lib/telemetryCopy";
 import { TABS_STYLE_FOOTER } from "../../lib/appearance";
@@ -28,25 +28,21 @@ import { refreshPageSummariesEnabled, usePageSummariesEnabled } from "../../stat
 import { settingsTint, type SymbolName } from "../ui";
 import { CheckRow } from "./AppearancePage";
 import { Group, NavRow, PickerRow, SettingsPage, ToggleRow } from "./SettingsKit";
+import { visibleSettingsPaneGroups, type SettingsPanePage } from "./settingsRootPanes";
 import { useUpdateDot } from "../../state/appUpdate/store";
 
-type PanePage = Extract<SettingsRoute["page"], "general" | "tabs" | "pictureInPicture" | "appearance" | "search" | "siteSettings" | "experimental">;
-
-type PaneLook = { page: PanePage; title: string; icon: SymbolName; tint: string };
-
-export const SETTINGS_PANES: readonly PaneLook[] = [
-  { page: "general", title: "General", icon: "gearshapeFill", tint: settingsTint.neutral },
-  { page: "tabs", title: "Tabs", icon: "squareOnSquareFill", tint: settingsTint.orange },
-  { page: "pictureInPicture", title: PICTURE_IN_PICTURE_COPY.title, icon: "video", tint: settingsTint.green },
-  { page: "appearance", title: "Appearance", icon: "circleLefthalfFill", tint: settingsTint.nightShade },
-  { page: "search", title: "Search", icon: "magnifyingglass", tint: settingsTint.blue },
-  { page: "siteSettings", title: "Site settings", icon: "globe", tint: settingsTint.bottomBar },
-  { page: "experimental", title: "Experimental", icon: "sparkles", tint: settingsTint.purple },
-];
+const PANE_ICONS: Record<SettingsPanePage, SymbolName> = {
+  general: "gearshapeFill",
+  passwords: "lockFill",
+  tabs: "squareOnSquareFill",
+  pictureInPicture: "video",
+  appearance: "circleLefthalfFill",
+  search: "magnifyingglass",
+  siteSettings: "globe",
+  experimental: "sparkles",
+};
 
 export const experimentalPaneOffered = () => browseForMeOffered() || pageSummaryChoiceOffered();
-
-const paneShown = (pane: PaneLook) => (pane.page === "experimental" ? experimentalPaneOffered() : pane.page === "pictureInPicture" ? settingsRouteOffered({ page: "pictureInPicture" }) : true);
 
 const SKIP_LENGTHS = MEDIA_SKIP_CHOICES.map((choice) => ({ id: String(choice), title: PICTURE_IN_PICTURE_COPY.seconds(choice) }));
 
@@ -57,15 +53,19 @@ const APP_LINKS = [
 
 const INTERVALS = (Object.keys(AUTO_ARCHIVE_INTERVALS) as AutoArchiveInterval[]).map((id) => ({ id, title: autoArchiveTitle(id) }));
 
-export function SettingsPaneList() {
-  const panes = SETTINGS_PANES.filter(paneShown);
+export function SettingsPaneList({ sidebar, selected, onSelect }: { sidebar: boolean; selected: SettingsCategory | null; onSelect: (page: SettingsCategory) => void }) {
+  const groups = visibleSettingsPaneGroups(experimentalPaneOffered);
   const updateDot = useUpdateDot();
   return (
-    <Group>
-      {panes.map((pane, index) => (
-        <NavRow key={pane.page} title={pane.title} icon={pane.icon} tint={pane.tint} dot={pane.page === "general" && updateDot} divider={index < panes.length - 1} onPress={() => pushSettings({ page: pane.page })} />
+    <>
+      {groups.map((panes) => (
+        <Group key={panes[0]!.page}>
+          {panes.map((pane, index) => (
+            <NavRow key={pane.page} title={pane.title} icon={PANE_ICONS[pane.page]} tint={settingsTint[pane.tint]} dot={pane.page === "general" && updateDot} chevron={!sidebar} selected={sidebar ? pane.page === selected : undefined} divider={index < panes.length - 1} onPress={() => onSelect(pane.page)} />
+          ))}
+        </Group>
       ))}
-    </Group>
+    </>
   );
 }
 

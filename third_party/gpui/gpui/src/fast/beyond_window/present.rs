@@ -172,6 +172,7 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
             },
             &moved,
         );
+        moved.clear();
         popups.scene = moved;
         popups.shown.0.insert(
             band,

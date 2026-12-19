@@ -1,3 +1,5 @@
+mod common;
+
 #[cfg(not(target_os = "macos"))]
 fn main() {}
 
@@ -28,9 +30,13 @@ mod macos {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
+    use crate::common::native::{Run, pump as run_loop};
+
     const SITE: &str = "http://127.0.0.1:9/";
     const PINNED: &str = "http://127.0.0.1:9/home";
     const CHROMIUM: &str = "http://localhost:9/";
+    const LIVE_PAGE: &str = "<title>Live</title><script>const load = Number(sessionStorage.load || 0) + 1; sessionStorage.load = load; let n = 0; const tick = setInterval(() => { n += 1; document.title = `(${n}) Live ${load}`; if (n >= 8) { clearInterval(tick); const icon = document.createElement(\"link\"); icon.rel = \"icon\"; icon.href = \"/live.png\"; document.head.appendChild(icon); } }, 120);</script>";
+    const SHOP_PAGE: &str = "<title>Shop</title><link rel=\"icon\" href=\"/shop.png\"><script>addEventListener(\"pageshow\", (event) => { if (event.persisted) { document.title = \"Shop again\"; history.pushState({}, \"\", \"/shop/item\"); } });</script>";
 
     struct Harness {
         app: Arc<AppCoordinator>,
@@ -150,15 +156,6 @@ mod macos {
         }
     }
 
-    fn run_loop(slice: Duration) {
-        unsafe {
-            let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop];
-            let until: *mut AnyObject =
-                msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: slice.as_secs_f64()];
-            let _: () = msg_send![run_loop, runUntilDate: until];
-        }
-    }
-
     fn store_of(tab: &TabId) -> Option<usize> {
         let web = page::web_of(tab)?;
         let store = unsafe { web.configuration().websiteDataStore() };
@@ -177,23 +174,6 @@ mod macos {
 
     fn closed(web: &objc2_web_kit::WKWebView) -> bool {
         unsafe { msg_send![web, _isClosed] }
-    }
-
-    struct Run {
-        failures: Vec<String>,
-        passed: usize,
-    }
-
-    impl Run {
-        fn check(&mut self, name: &str, ok: bool) {
-            if ok {
-                self.passed += 1;
-                eprintln!("ok {name}");
-            } else {
-                eprintln!("FAILED {name}");
-                self.failures.push(name.to_owned());
-            }
-        }
     }
 
     fn a_moved_tab_reopens_in_the_new_profiles_store(run: &mut Run) {
@@ -292,17 +272,24 @@ mod macos {
                 && url.as_deref().is_none_or(|url| url == PINNED),
         );
         let current_sink = sink_of(&tab).expect("the reopened WebKit sink");
+        current_sink(
+            tab.clone(),
+            WebKitEvent::Committed {
+                url: PINNED.to_owned(),
+                finished_pending: false,
+            },
+        );
         current_sink(tab.clone(), WebKitEvent::Media { audible: false });
         old_sink(tab.clone(), WebKitEvent::Media { audible: true });
-        h.pump();
+        h.app.pump();
         run.check(
             "retired WebKit media does not mark the reopened pin audible",
             h.state()
                 .tab(tab.as_str())
-                .is_some_and(|tab| !tab.live.audible),
+                .is_some_and(|tab| !tab.live.discarded && !tab.live.audible),
         );
         current_sink(tab.clone(), WebKitEvent::Media { audible: true });
-        h.pump();
+        h.app.pump();
         run.check(
             "the reopened WebKit page can report audible media",
             h.state()
@@ -583,6 +570,8 @@ mod macos {
                         "/opener" => {
                             "<title>opener</title><script>window.open(\"/popup\");</script>"
                         }
+                        "/live" => LIVE_PAGE,
+                        "/shop" => SHOP_PAGE,
                         _ => "<title>page</title>",
                     };
                     let head = format!(
@@ -681,6 +670,87 @@ mod macos {
             "a private tab's history is never written to disk, even after its page closed",
             written.is_empty(),
         );
+    }
+
+    fn a_webkit_page_that_retitles_itself_keeps_one_history_visit_per_load(run: &mut Run) {
+        let h = Harness::new();
+        let base = serve();
+        h.app
+            .set_website_engine(&format!("{base}/"), Some(PageEngine::Webkit));
+        let url = format!("{base}/live");
+        let tab = h.new_tab(&url);
+        let state = h.state();
+        let profile = state.engine_profile(&state.tab(tab.as_str()).expect("tab").profile_id);
+        let row = || {
+            h.state().history.get(&profile).and_then(|history| {
+                history.get(&url).map(|entry| {
+                    let row = entry.row();
+                    (
+                        row.visits,
+                        row.title.to_owned(),
+                        row.favicon.map(str::to_owned),
+                    )
+                })
+            })
+        };
+        let visits = || row().map(|(visits, _, _)| visits);
+        let retitled = until(&h, 15, || title_of(&tab).as_deref() == Some("(8) Live 1"));
+        h.pump();
+        run.check(
+            "a WebKit page that retitles itself eight times keeps one History visit",
+            retitled && visits() == Some(1),
+        );
+        let icon = format!("{base}/live.png");
+        let refined = until(&h, 15, || {
+            row() == Some((1, "(8) Live 1".into(), Some(icon.clone())))
+        });
+        run.check(
+            "the WebKit visit takes the page's last title and its own icon without a new visit",
+            refined,
+        );
+        page::reload(&tab, false);
+        let reloaded = until(&h, 15, || title_of(&tab).as_deref() == Some("(8) Live 2"));
+        h.pump();
+        run.check(
+            "reloading the WebKit page adds exactly one more History visit",
+            reloaded && visits() == Some(2),
+        );
+        page::close(&tab);
+    }
+
+    fn an_in_page_visit_after_back_from_the_cache_keeps_the_sites_icon(run: &mut Run) {
+        let h = Harness::new();
+        let base = serve();
+        h.app
+            .set_website_engine(&format!("{base}/"), Some(PageEngine::Webkit));
+        let shop = format!("{base}/shop");
+        let tab = h.new_tab(&shop);
+        let state = h.state();
+        let profile = state.engine_profile(&state.tab(tab.as_str()).expect("tab").profile_id);
+        let icon_of = |url: &str| {
+            h.state().history.get(&profile).and_then(|history| {
+                history
+                    .get(url)
+                    .and_then(|entry| entry.row().favicon.map(str::to_owned))
+            })
+        };
+        let icon = format!("{base}/shop.png");
+        let loaded = until(&h, 15, || icon_of(&shop) == Some(icon.clone()));
+        page::load(&tab, &format!("{base}/elsewhere"));
+        let left = until(&h, 15, || title_of(&tab).as_deref() == Some("page"));
+        page::go_back(&tab);
+        let restored = until(&h, 15, || title_of(&tab).as_deref() == Some("Shop again"));
+        run.check(
+            "the WebKit page comes back from the back/forward cache instead of reloading",
+            loaded && left && restored,
+        );
+        let item = format!("{base}/shop/item");
+        let kept = until(&h, 15, || icon_of(&item) == Some(icon.clone()));
+        run.check(
+            "an in-page visit in a page back from the back/forward cache keeps the site's icon",
+            kept,
+        );
+        page::close(&tab);
     }
 
     fn a_close_the_webkit_page_queued_before_a_switch_to_chromium_leaves_the_tab_open(
@@ -827,6 +897,8 @@ mod macos {
         a_close_the_webkit_page_queued_before_a_switch_to_chromium_leaves_the_tab_open(&mut run);
         a_closing_page_answers_its_waiting_popup_decision(&mut run);
         a_private_tab_closed_right_after_loading_writes_no_tab_history(&mut run);
+        a_webkit_page_that_retitles_itself_keeps_one_history_visit_per_load(&mut run);
+        an_in_page_visit_after_back_from_the_cache_keeps_the_sites_icon(&mut run);
         eprintln!("{} passed, {} failed", run.passed, run.failures.len());
         i32::from(!run.failures.is_empty())
     }

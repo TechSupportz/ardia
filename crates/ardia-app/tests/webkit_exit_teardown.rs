@@ -1,3 +1,5 @@
+mod common;
+
 #[cfg(not(target_os = "macos"))]
 fn main() {}
 
@@ -20,16 +22,20 @@ mod macos {
     use std::time::{Duration, Instant};
 
     use ardia_app::webkit::WebKitEvent;
+    use ardia_app::webkit::answer::Answer;
     use ardia_app::webkit::downloads;
     use ardia_app::webkit::page::{self, PageSpec};
+    use ardia_app::webkit::site_settings;
     use ardia_engine::NativeViewHandle;
     use ardia_state::TabId;
     use block2::RcBlock;
     use objc2::rc::{Retained, Weak};
     use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
+    use objc2::{MainThreadMarker, class, msg_send};
     use objc2_foundation::{NSString, NSURL, NSURLRequest};
-    use objc2_web_kit::WKWebView;
+    use objc2_web_kit::{WKNavigationActionPolicy, WKWebView, WKWebpagePreferences};
+
+    use crate::common::native::pump_until;
 
     const CHILD_SCRATCH: &str = "ARDIA_WEBKIT_EXIT_TEARDOWN_SCRATCH";
     const CHILD_SCENARIO: &str = "ARDIA_WEBKIT_EXIT_TEARDOWN_SCENARIO";
@@ -42,6 +48,12 @@ mod macos {
     const NOTHING_WAS_OBSERVED: i32 = 42;
     const NO_PAGE_VIEW: i32 = 43;
     const DOWNLOAD_NEVER_STREAMED: i32 = 44;
+    const PAGES_LEFT_AFTER_CLOSE: i32 = 45;
+    const PAGE_OPENED_AFTER_CLOSE: i32 = 46;
+    const OBSERVED_AFTER_CLOSE: i32 = 47;
+    const NAVIGATION_NEVER_WAITED: i32 = 48;
+    const WAITING_NAVIGATION_NOT_CANCELLED: i32 = 49;
+    const WAITING_NAVIGATION_ANSWERED_AGAIN: i32 = 50;
     const CHILD_DEADLINE: Duration = Duration::from_secs(120);
 
     struct Survivor {
@@ -62,16 +74,25 @@ mod macos {
     #[derive(Clone, Copy)]
     enum Scenario {
         Pages,
+        CloseMainPump,
         InFlightDownload,
+        WaitingNavigation,
     }
 
     impl Scenario {
-        const ALL: [Scenario; 2] = [Scenario::Pages, Scenario::InFlightDownload];
+        const ALL: [Scenario; 4] = [
+            Scenario::Pages,
+            Scenario::CloseMainPump,
+            Scenario::InFlightDownload,
+            Scenario::WaitingNavigation,
+        ];
 
         fn name(self) -> &'static str {
             match self {
                 Scenario::Pages => "pages",
+                Scenario::CloseMainPump => "close-main-pump",
                 Scenario::InFlightDownload => "in-flight-download",
+                Scenario::WaitingNavigation => "waiting-navigation",
             }
         }
 
@@ -86,8 +107,14 @@ mod macos {
                 Scenario::Pages => {
                     "exit with open and retiring WebKit pages tears them down without live KVO observers"
                 }
+                Scenario::CloseMainPump => {
+                    "close_main_pump drains open, held, and retiring WebKit pages and refuses new ones before exit"
+                }
                 Scenario::InFlightDownload => {
                     "exit with a WebKit download in flight drops its NSProgress KVO observer"
+                }
+                Scenario::WaitingNavigation => {
+                    "close_main_pump cancels a navigation waiting on site settings once, on the main thread, and its late lookup touches nothing"
                 }
             }
         }
@@ -97,8 +124,14 @@ mod macos {
                 Scenario::Pages => {
                     "exit with WebKit pages still open crashed (NSKVODeallocate during TLS teardown)"
                 }
+                Scenario::CloseMainPump => {
+                    "close_main_pump with open WebKit pages crashed during exit"
+                }
                 Scenario::InFlightDownload => {
                     "exit with a WebKit download in flight crashed (NSKVODeallocate during TLS teardown)"
+                }
+                Scenario::WaitingNavigation => {
+                    "close_main_pump with a navigation waiting on site settings crashed during exit"
                 }
             }
         }
@@ -137,15 +170,6 @@ mod macos {
         unsafe { _exit(status) }
     }
 
-    fn pump(slice: Duration) {
-        unsafe {
-            let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop];
-            let until: *mut AnyObject =
-                msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: slice.as_secs_f64()];
-            let _: () = msg_send![run_loop, runUntilDate: until];
-        }
-    }
-
     fn spec(tab: &TabId) -> PageSpec {
         PageSpec {
             tab: tab.clone(),
@@ -177,14 +201,13 @@ mod macos {
         let (Some(open), Some(retiring)) = (open, retiring) else {
             return Err(NO_PAGE_VIEW);
         };
-        pump(Duration::from_millis(300));
-        Ok([open, retiring]
-            .into_iter()
-            .map(|object| Survivor {
-                object,
-                key_path: PAGE_KEY_PATH,
-            })
-            .collect())
+        let pages = [open, retiring].map(|object| Survivor {
+            object,
+            key_path: PAGE_KEY_PATH,
+        });
+        pump_until(5, || pages.iter().all(Survivor::still_observed))
+            .then(|| Vec::from(pages))
+            .ok_or(NOTHING_WAS_OBSERVED)
     }
 
     fn trickle(mut stream: TcpStream) {
@@ -231,7 +254,9 @@ mod macos {
         let web = page::open(spec(&tab))
             .and_then(|handle| unsafe { Retained::retain(handle.0.cast::<WKWebView>()) })
             .ok_or(NO_PAGE_VIEW)?;
-        pump(Duration::from_millis(300));
+        if !pump_until(5, || observed(&web, PAGE_KEY_PATH)) {
+            return Err(NOTHING_WAS_OBSERVED);
+        }
         let url = serve_unfinished_download().ok_or(DOWNLOAD_NEVER_STREAMED)?;
         let target =
             NSURL::URLWithString(&NSString::from_str(&url)).ok_or(DOWNLOAD_NEVER_STREAMED)?;
@@ -251,26 +276,73 @@ mod macos {
             let _: () =
                 msg_send![&*web, startDownloadUsingRequest: &*request, completionHandler: &*block];
         }
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
+        if !pump_until(20, || {
             let streaming = started
                 .borrow()
                 .as_ref()
                 .and_then(Weak::load)
                 .is_some_and(|progress| completed_units(&progress) > 0);
-            if streaming && downloads::count() == 1 {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(DOWNLOAD_NEVER_STREAMED);
-            }
-            pump(Duration::from_millis(100));
+            streaming && downloads::count() == 1
+        }) {
+            return Err(DOWNLOAD_NEVER_STREAMED);
         }
         let object = started.borrow_mut().take().ok_or(DOWNLOAD_NEVER_STREAMED)?;
         Ok(vec![Survivor {
             object,
             key_path: DOWNLOAD_KEY_PATH,
         }])
+    }
+
+    fn waiting_navigation() -> i32 {
+        let tab = TabId::new("exit-teardown-waiting");
+        let web = page::open(spec(&tab))
+            .and_then(|handle| unsafe { Retained::retain(handle.0.cast::<WKWebView>()) });
+        let (Some(mtm), Some(web)) = (MainThreadMarker::new(), web) else {
+            return NO_PAGE_VIEW;
+        };
+        let preferences = unsafe { WKWebpagePreferences::new(mtm) };
+        let park = || {
+            let answers: Rc<RefCell<Vec<(WKNavigationActionPolicy, bool)>>> = Rc::default();
+            let heard = answers.clone();
+            let answer = Answer::new(WKNavigationActionPolicy::Cancel, move |policy| {
+                heard
+                    .borrow_mut()
+                    .push((policy, MainThreadMarker::new().is_some()));
+            });
+            let id = site_settings::park(
+                &web,
+                &preferences,
+                PROFILE,
+                "https://waiting.example/",
+                Box::new(move || answer.give(WKNavigationActionPolicy::Allow)),
+            );
+            (id, answers)
+        };
+        let cancelled_once = |answers: &Rc<RefCell<Vec<(WKNavigationActionPolicy, bool)>>>| {
+            *answers.borrow() == [(WKNavigationActionPolicy::Cancel, true)]
+        };
+        let (drained, answers) = park();
+        if site_settings::waiting_count() != 1 || !answers.borrow().is_empty() {
+            return NAVIGATION_NEVER_WAITED;
+        }
+        page::close_main_pump();
+        if site_settings::waiting_count() != 0 || !cancelled_once(&answers) {
+            return WAITING_NAVIGATION_NOT_CANCELLED;
+        }
+        let (later, later_answers) = park();
+        site_settings::finish_waiting(drained);
+        if later == drained
+            || answers.borrow().len() != 1
+            || site_settings::waiting_count() != 1
+            || !later_answers.borrow().is_empty()
+        {
+            return WAITING_NAVIGATION_ANSWERED_AGAIN;
+        }
+        site_settings::drain_on_exit();
+        if site_settings::waiting_count() != 0 || !cancelled_once(&later_answers) {
+            return WAITING_NAVIGATION_NOT_CANCELLED;
+        }
+        0
     }
 
     fn child(scenario: Scenario, scratch: PathBuf) -> i32 {
@@ -281,7 +353,54 @@ mod macos {
         page::set_history_dir(Some(scratch.join("Chromium")));
         let survivors = match scenario {
             Scenario::Pages => page_survivors(),
+            Scenario::CloseMainPump => {
+                let mut survivors = match page_survivors() {
+                    Ok(survivors) => survivors,
+                    Err(status) => return status,
+                };
+                if let Some((_, web)) = page::hold_worker_window(PROFILE, "about:blank")
+                    && let Some(object) =
+                        weak_web(NativeViewHandle(Retained::as_ptr(&web).cast_mut().cast()))
+                {
+                    survivors.push(Survivor {
+                        object,
+                        key_path: PAGE_KEY_PATH,
+                    });
+                } else {
+                    return NO_PAGE_VIEW;
+                }
+                if !survivors.iter().all(Survivor::still_observed) {
+                    return NOTHING_WAS_OBSERVED;
+                }
+                let alive: Vec<Retained<AnyObject>> = survivors
+                    .iter()
+                    .filter_map(|survivor| survivor.object.load())
+                    .collect();
+                page::close_main_pump();
+                if alive.iter().any(|web| observed(web, PAGE_KEY_PATH)) {
+                    return OBSERVED_AFTER_CLOSE;
+                }
+                drop(alive);
+                if page::count() != 0
+                    || !page::retiring_tabs().is_empty()
+                    || page::held_count() != 0
+                    || page::popup_decisions_waiting() != 0
+                {
+                    return PAGES_LEFT_AFTER_CLOSE;
+                }
+                if page::open(spec(&TabId::new("exit-teardown-after-close"))).is_some()
+                    || page::hold_worker_window(PROFILE, "about:blank").is_some()
+                    || page::count() != 0
+                    || page::held_count() != 0
+                {
+                    return PAGE_OPENED_AFTER_CLOSE;
+                }
+                SURVIVORS.store(Box::into_raw(Box::new(survivors)), Ordering::Release);
+                unsafe { atexit(check_after_thread_locals_are_gone) };
+                return 0;
+            }
             Scenario::InFlightDownload => download_survivors(&scratch),
+            Scenario::WaitingNavigation => return waiting_navigation(),
         };
         let survivors = match survivors {
             Ok(survivors) => survivors,
@@ -302,6 +421,7 @@ mod macos {
         let mut child = Command::new(std::env::current_exe()?)
             .env(CHILD_SCRATCH, scratch)
             .env(CHILD_SCENARIO, scenario.name())
+            .env("ARDIA_DATA_DIR", scratch)
             .env("ARDIA_BACKGROUND", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -372,6 +492,24 @@ mod macos {
             Some(DOWNLOAD_NEVER_STREAMED) => {
                 Some("the WebKit download never started streaming from the local server")
             }
+            Some(PAGES_LEFT_AFTER_CLOSE) => {
+                Some("close_main_pump left live, held, or retiring WebKit pages in TLS")
+            }
+            Some(OBSERVED_AFTER_CLOSE) => {
+                Some("close_main_pump left KVO observers on a WebKit view it drained")
+            }
+            Some(PAGE_OPENED_AFTER_CLOSE) => {
+                Some("a WebKit page opened after close_main_pump drained them for exit")
+            }
+            Some(NAVIGATION_NEVER_WAITED) => {
+                Some("site_settings::park left no navigation waiting, so the drain proved nothing")
+            }
+            Some(WAITING_NAVIGATION_NOT_CANCELLED) => Some(
+                "close_main_pump did not cancel the waiting navigation exactly once on the main thread",
+            ),
+            Some(WAITING_NAVIGATION_ANSWERED_AGAIN) => Some(
+                "finishing a drained site settings lookup answered a navigation or reused its id",
+            ),
             _ => Some(scenario.crashed()),
         };
         match verdict {

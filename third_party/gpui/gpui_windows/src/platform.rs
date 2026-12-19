@@ -229,6 +229,7 @@ impl WindowsPlatform {
     }
 
     pub fn new(headless: bool) -> Result<Self> {
+        crate::fast::winrt_factory::keep_factories_loaded();
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
@@ -488,7 +489,17 @@ impl WindowsPlatform {
                     &directx_device.device,
                 );
                 while crate::fast::frame_schedule::Worker::wait(&fast_worker, &stop) {
-                    let signal_source = crate::fast::frame_schedule::next(&vsync_provider);
+                    let shown_demand = all_windows.upgrade().is_some_and(|windows| {
+                        crate::fast::frame_schedule::shown_demand(
+                            windows
+                                .read()
+                                .iter()
+                                .map(|window| (window.as_raw(), &*window.fast_frame_request)),
+                            is_shown_and_not_minimized,
+                        )
+                    });
+                    let signal_source =
+                        crate::fast::frame_schedule::next(&vsync_provider, shown_demand);
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -855,10 +866,13 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
-        crate::window_frame::choose_chrome_appearance(appearance);
+        if !crate::window_frame::choose_chrome_appearance(appearance) {
+            return;
+        }
         let system = system_appearance().log_err().unwrap_or_default();
+        let build = crate::window_frame::windows_build();
         for window in self.raw_window_handles.read().iter() {
-            configure_dwm_dark_mode(window.handle.as_raw(), system);
+            configure_dwm_dark_mode(window.handle.as_raw(), system, build);
         }
     }
 
@@ -977,6 +991,35 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn trim_memory(&self) {
+        if self.inner.state.draw_coordinator.is_drawing() {
+            return;
+        }
+        let handles: Vec<HWND> = self
+            .raw_window_handles
+            .read()
+            .iter()
+            .map(|window| window.as_raw())
+            .collect();
+        for hwnd in handles {
+            let Some(window) = window_from_hwnd(hwnd) else {
+                continue;
+            };
+            let Ok(mut renderer) = window.state.renderer.try_borrow_mut() else {
+                continue;
+            };
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                renderer.release_for_minimize();
+            } else {
+                renderer.release_cached_resources();
+            }
+        }
+        if let Some(devices) = self.inner.state.directx_devices.borrow().as_ref() {
+            unsafe { devices.device_context.Flush() };
+            crate::directx_renderer::trim_dxgi_device(&devices.device);
+        }
+    }
+
     fn on_power_mode_change(&self, callback: Box<dyn FnMut()>) {
         self.inner
             .state
@@ -1011,6 +1054,7 @@ impl Platform for WindowsPlatform {
         } {
             log::warn!("failed to set the process AppUserModelID: {error}");
         }
+        crate::taskbar_icon::use_app_id(identifier);
         *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
     }
 

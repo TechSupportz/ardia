@@ -2,6 +2,9 @@ use super::*;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+#[cfg(target_os = "linux")]
+pub use super::os::launcher_fixtures;
+
 pub struct Scratch {
     pub dir: tempfile::TempDir,
     pub root: PathBuf,
@@ -107,7 +110,7 @@ fn run_from_path(s: &Scratch, program: &str) -> String {
 
 #[cfg(windows)]
 fn runnable_path(path: &Path) -> String {
-    crate::plugins::process::strip_verbatim_str(&path.to_string_lossy())
+    crate::plugins::os_fs::strip_verbatim_str(&path.to_string_lossy())
 }
 
 #[cfg(windows)]
@@ -212,6 +215,104 @@ fn conflicts_are_refused_with_the_old_copy() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn both_path_orders_reach_ardias_own_launcher() {
+    use os::launcher_fixtures::{executable, installed_stub, runtime};
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    let counted = || {
+        ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref())
+            .get("plugin_programs_left_to_ardia_launcher")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    counted();
+    let mut s = scratch();
+    let in_bin = |s: &Scratch| std::fs::symlink_metadata(bin_entry(s, "ardia")).is_ok();
+    let managed = |s: &Scratch| {
+        std::fs::read_to_string(s.places.plugin_store("cli").join(CURRENT).join("bin/ardia"))
+            .unwrap()
+    };
+    install_version(&s, "cli", "0.9.0", &["ardia"]).unwrap();
+    assert!(run_from_path(&s, "ardia").contains("ardia 0.9.0"));
+    assert_eq!(
+        counted(),
+        0,
+        "with no launcher of its own the plugin's ardia is linked"
+    );
+    let system = s.root.join("system");
+    let launch = runtime(&s.root.join("usr"));
+    std::fs::create_dir_all(&system).unwrap();
+    std::os::unix::fs::symlink(&launch, system.join("ardia")).unwrap();
+    let isolated = install_version(&s, "cli", "0.9.1", &["ardia"]).unwrap();
+    assert!(isolated.refused.is_empty());
+    assert!(run_from_path(&s, "ardia").contains("ardia 0.9.1"));
+    s.places.confined = None;
+    let left = install_version(&s, "cli", "1.0.0", &["ardia"]).unwrap();
+    assert_eq!(left.linked, vec!["ardia".to_owned()]);
+    assert!(left.refused.is_empty(), "{:?}", left.refused);
+    assert_eq!(
+        std::fs::canonicalize(bin_entry(&s, "ardia")).unwrap(),
+        launch
+    );
+    assert!(managed(&s).contains("ardia 1.0.0"));
+    assert_eq!(counted(), 1);
+    std::fs::remove_file(system.join("ardia")).unwrap();
+    std::fs::remove_file(&launch).unwrap();
+    let launch = runtime(&s.root.join("new-prefix"));
+    executable(
+        &system.join("ardia"),
+        &installed_stub(&s.root.join("new-prefix")),
+    );
+    let stub = install_version(&s, "cli", "1.1.0", &["ardia"]).unwrap();
+    assert_eq!(stub.linked, vec!["ardia".to_owned()]);
+    assert_eq!(
+        std::fs::canonicalize(bin_entry(&s, "ardia")).unwrap(),
+        launch
+    );
+    assert!(managed(&s).contains("ardia 1.1.0"));
+    withdraw_all_but(
+        &BTreeSet::new(),
+        &s.places,
+        &BTreeSet::from(["cli".to_owned()]),
+    );
+    assert!(!in_bin(&s));
+    assert!(link_target(&s.places.plugin_store("cli").join(CURRENT)).is_none());
+    assert!(
+        std::fs::symlink_metadata(s.places.plugin_store("cli").join(launcher::BROWSER)).is_err()
+    );
+    assert!(s.places.plugin_store("cli").join(&stub.version).is_dir());
+    withdraw("cli", &s.places, false);
+    assert!(!in_bin(&s));
+    write_script(
+        &bin_entry(&s, "ardia"),
+        "someone else's ardia in the bin folder",
+    );
+    let taken = install_version(&s, "cli", "1.1.0", &["ardia"]).unwrap();
+    assert_eq!(taken.refused["ardia"].cause, Cause::Taken);
+    assert!(run_from_path(&s, "ardia").contains("someone else's ardia in the bin folder"));
+    std::fs::remove_file(bin_entry(&s, "ardia")).unwrap();
+    let other_system = s.root.join("other-system");
+    std::fs::create_dir_all(&other_system).unwrap();
+    let hidden = other_system.join("ardia");
+    write_script(&hidden, "someone else's ardia");
+    let mut places = s.places.clone();
+    places.shadowable = vec![system, other_system];
+    let s = Scratch { places, ..s };
+    counted();
+    let refused = install_version(&s, "cli", "1.2.0", &["ardia"]).unwrap();
+    assert_eq!(refused.refused["ardia"].cause, Cause::Shadowed);
+    assert_eq!(
+        refused.refused["ardia"].reason,
+        format!(
+            "ardia would hide {}, so it isn't put on PATH",
+            hidden.display()
+        )
+    );
+    assert!(!in_bin(&s));
+    assert_eq!(counted(), 0);
+}
+
 #[test]
 fn updates_keep_the_previous_version_and_a_refused_update_keeps_the_old_one() {
     let s = scratch();
@@ -247,7 +348,7 @@ fn programs_that_go_away_are_unlinked_and_withdraw_and_remove_clean_up() {
     assert!(bin_target(&s, "kit-helper").is_some());
     install_version(&s, "kit", "1.1.0", &["kit"]).unwrap();
     assert!(bin_target(&s, "kit-helper").is_none());
-    install_version(&s, "tool", "1.0.0", &["tool"]).unwrap();
+    let tool = install_version(&s, "tool", "1.0.0", &["tool"]).unwrap();
     withdraw("kit", &s.places, false);
     assert!(bin_target(&s, "kit").is_none());
     assert!(link_target(&s.places.plugin_store("kit").join(CURRENT)).is_none());
@@ -260,7 +361,14 @@ fn programs_that_go_away_are_unlinked_and_withdraw_and_remove_clean_up() {
         &BTreeSet::from(["tool".to_owned()]),
     );
     assert!(bin_target(&s, "tool").is_none());
-    assert!(link_target(&s.places.plugin_store("tool").join(CURRENT)).is_some());
+    assert!(link_target(&s.places.plugin_store("tool").join(CURRENT)).is_none());
+    assert!(s.places.plugin_store("tool").join(&tool.version).is_dir());
+    let reenabled = install_version(&s, "tool", "1.0.0", &["tool"]).unwrap();
+    assert_eq!(reenabled.version, tool.version);
+    assert_eq!(
+        link_target(&s.places.plugin_store("tool").join(CURRENT)),
+        Some(tool.version)
+    );
 }
 
 #[cfg(unix)]
@@ -927,6 +1035,69 @@ fn a_launcher_replaced_between_the_check_and_the_swap_is_never_overwritten() {
         "{:?}",
         hidden_leftovers(&s)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_pointer_swap_preserves_the_live_link_and_leaves_no_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    assert!(pointer::swap(folder, CURRENT, "original"));
+    assert!(!pointer::swap(folder, CURRENT, "invalid\0target"));
+    assert_eq!(pointer::read(folder, CURRENT).as_deref(), Some("original"));
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+}
+
+#[test]
+fn concurrent_readers_always_find_the_launcher_and_both_version_pointers() {
+    use std::sync::mpsc::{TrySendError, sync_channel};
+
+    let s = scratch();
+    let store = s.places.plugin_store("kit");
+    let programs = ["kit", "other"];
+    let versions = ["1.0.0", "2.0.0"].map(|version| {
+        install_version(&s, "kit", version, &programs)
+            .unwrap()
+            .version
+    });
+    let bin = Bin::open(&s.places, false).unwrap();
+    let targets = programs.map(|name| bin.target_bytes(name).unwrap());
+    let entry = bin.entry("kit");
+    let check = || {
+        #[cfg(unix)]
+        let target = os::path_bytes(&std::fs::read_link(&entry).expect("PATH link vanished"));
+        #[cfg(windows)]
+        let target = os::read_launcher(&entry, &bin.store).expect("missing or partial PATH shim");
+        assert!(targets.contains(&target));
+        for name in [CURRENT, PREVIOUS] {
+            let version = pointer::read(&store, name).expect("version pointer vanished");
+            assert!(versions.contains(&version));
+        }
+        #[cfg(unix)]
+        std::fs::metadata(&entry).expect("PATH link stopped resolving");
+    };
+    std::thread::scope(|scope| {
+        let (ready, reads) = sync_channel(1);
+        let reader = scope.spawn(move || {
+            loop {
+                check();
+                if let Err(TrySendError::Disconnected(())) = ready.try_send(()) {
+                    break;
+                }
+            }
+        });
+        for i in 0..256 {
+            let old = i % 2;
+            let new = 1 - old;
+            reads.recv().unwrap();
+            assert!(pointer::swap(&store, PREVIOUS, &versions[new]));
+            assert!(pointer::swap(&store, CURRENT, &versions[old]));
+            assert_eq!(bin.swap("kit", &targets[old], &targets[new]), Swapped::Done);
+        }
+        drop(reads);
+        reader.join().unwrap();
+    });
+    assert!(hidden_leftovers(&s).is_empty());
 }
 
 #[test]

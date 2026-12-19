@@ -10,21 +10,21 @@ const pressedOpacityOf: Record<Exclude<PressKind, "row">, number> = { text: pres
 
 const pressedScaleOf: Record<Exclude<PressKind, "row">, number> = { text: press.textScale, icon: press.iconScale, filled: press.filledScale };
 
-export function pressedLook(kind: PressKind, pressed: boolean, disabled: boolean, rowPressed: string, reduceMotion = false): ViewStyle | null {
+export function pressedLook(kind: PressKind, pressed: boolean, disabled: boolean, rowPressed: string, reduceMotion = false, scales = true): ViewStyle | null {
   if (disabled) return { opacity: press.disabledOpacity };
   if (!pressed) return null;
   if (kind === "row") return { backgroundColor: rowPressed };
-  return reduceMotion ? { opacity: pressedOpacityOf[kind] } : { opacity: pressedOpacityOf[kind], transform: [{ scale: pressedScaleOf[kind] }] };
+  return reduceMotion || !scales ? { opacity: pressedOpacityOf[kind] } : { opacity: pressedOpacityOf[kind], transform: [{ scale: pressedScaleOf[kind] }] };
 }
 
 type StyleOrState = StyleProp<ViewStyle> | ((state: PressableStateCallbackType) => StyleProp<ViewStyle>);
 
-export function usePressStyle(kind: PressKind, { disabled = false, style }: { disabled?: boolean; style?: StyleOrState } = {}) {
+export function usePressStyle(kind: PressKind, { disabled = false, scales = true, style }: { disabled?: boolean; scales?: boolean; style?: StyleOrState } = {}) {
   const { rowPressed } = useTheme();
   const reduceMotion = useReduceMotion();
   return useCallback(
-    (state: PressableStateCallbackType): StyleProp<ViewStyle> => [typeof style === "function" ? style(state) : style, pressedLook(kind, state.pressed, disabled, rowPressed, reduceMotion)],
-    [kind, disabled, style, rowPressed, reduceMotion],
+    (state: PressableStateCallbackType): StyleProp<ViewStyle> => [typeof style === "function" ? style(state) : style, pressedLook(kind, state.pressed, disabled, rowPressed, reduceMotion, scales)],
+    [kind, disabled, scales, style, rowPressed, reduceMotion],
   );
 }
 
@@ -38,6 +38,7 @@ type TappableProps = {
   selected?: boolean;
   disabled?: boolean;
   busy?: boolean;
+  scales?: boolean;
   onPress: () => void;
   onLongPress?: () => void;
   onPressIn?: () => void;
@@ -47,9 +48,9 @@ type TappableProps = {
   children: ReactNode;
 };
 
-export function Tappable({ kind, label, hint, role = "button", selected, disabled = false, busy = false, onPress, onLongPress, onPressIn, hitSlop, style, testID, children }: TappableProps) {
+export function Tappable({ kind, label, hint, role = "button", selected, disabled = false, busy = false, scales = true, onPress, onLongPress, onPressIn, hitSlop, style, testID, children }: TappableProps) {
   const blocked = disabled || busy;
-  const pressStyle = usePressStyle(kind, { disabled, style });
+  const pressStyle = usePressStyle(kind, { disabled, scales, style });
   return (
     <Pressable
       testID={testID}

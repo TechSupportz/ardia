@@ -4,6 +4,15 @@ public enum PageProcessOutcome: String, Sendable {
   case gone
   case recovered
   case failed
+
+  public var clearsFullscreen: Bool {
+    switch self {
+    case .gone, .failed:
+      true
+    case .recovered:
+      false
+    }
+  }
 }
 
 public struct PageProcessRecovery: Equatable, Sendable {

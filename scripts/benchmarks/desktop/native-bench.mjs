@@ -129,6 +129,10 @@
 //                                                        app's index.js and its imports)
 //   launch → first page painted             launchRun   the seed tab's first-contentful-paint (PerformanceObserver)
 //   launch → first page's first frame       launchRun   the seed tab's first requestAnimationFrame callback
+//   launch: process start → libraries       launchRun   acmark's constructor: the process's start time (proc_pidinfo) to
+//     loaded, before main() / off-CPU                   the moment dyld has mapped every image and runs initializers,
+//                                                        less its CPU time for the off-CPU share (premain.mjs); a framework
+//                                                        pulled into pre-main loading shows here, cold with --fresh-copy
 //   idle CPU / idle wakeups/s (…)           sessionRun  idle: idleWindow(), acperf rusage over the process tree --idle
 //                                                        secs apart with the channel paused, at 1 tab (--launch-settle
 //                                                        secs after the first page paints) and at 20
@@ -181,10 +185,12 @@ import { waitForUboEngine } from "./ubo-cache.mjs";
 import { launchedTree, listenerPid, quitTargets, signalIfSame, stopTree, survivors } from "./processes.mjs";
 import { componentsMismatch, componentsState, jointProblems, templateProblems, templateSizes, waitForStartupComponents } from "./template-state.mjs";
 import { parseSettings, profileSeed } from "./profile-seed.mjs";
+import { closeSample, countWindows, swipeStats } from "./vitals/invariants.mjs";
 import { frameTable, framesLibrary, framesRun } from "./frames-phase.mjs";
 import { LOADING_FIXTURE, summary } from "./native-summary.mjs";
 import { appIdentity, copyCachedTemplate, defaultCacheDir, fileSha256, keyProblems, lookupTemplate, sourceChanged, storePair, TEMPLATE_MAX_AGE_HOURS, templateKey, cachedAgeHours } from "./template-cache.mjs";
 import { sideLaunchEnv } from "./launch-env.mjs";
+import { premainOf } from "./premain.mjs";
 import { GpuiControl, gpuiOps, gpuiPhaseProblems, gpuiSeedSession, isGpuiApp, readyForGpui, socketPathProblem, writeGpuiAccess } from "./gpui-driver.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -827,6 +833,7 @@ async function launchRun(side, i) {
       js: app.jsStart - app.t0,
       firstPaint: (page?.fcp ?? NaN) - app.t0,
       firstFrame: (page?.frame ?? NaN) - app.t0,
+      ...premainOf(app.marks(), app.t0),
       load: Math.round(loadavg()[0] * 10) / 10,
     };
     if (opt.seed) r.pageTargets = (await app.cdp.targets()).length;
@@ -1200,11 +1207,10 @@ async function profileSwipes(app, count) {
     await sleep(300);
   }
   const turns = await readTurns(app);
-  const inSwipes = turns.filter(([start]) => swipes.some((w) => start >= w.at && start < w.at + QUICK.swipeWindowMs)).map(([, ms]) => ms).sort((a, b) => b - a);
-  const frames = Math.round((swipes.length * QUICK.swipeWindowMs * 60) / 1000);
-  const rank = Math.max(1, Math.ceil(frames * 0.01));
-  const p99 = turns.length ? (inSwipes[rank - 1] ?? 0) : NaN;
-  return { p99, max: inSwipes[0] ?? NaN, turns: inSwipes.length, frames, switched: swipes.filter((w) => w.switched).length, swipes: swipes.length };
+  const completed = swipes.filter((w) => w.switched);
+  const inSwipes = turns.filter(([start]) => completed.some((w) => start >= w.at && start < w.at + QUICK.swipeWindowMs)).map(([, ms]) => ms);
+  const { displayHz } = JSON.parse(acperf("display").out);
+  return { ...swipeStats(inSwipes, completed.length * QUICK.swipeWindowMs, displayHz), switched: completed.length, swipes: swipes.length };
 }
 
 const ENERGY_TABS = 3;
@@ -1322,6 +1328,7 @@ async function sessionRun(side, i, parts) {
   try {
     await app.launch();
     await app.pageState("id=seed", 30_000, (s) => s.fcp);
+    const seed = has("memory") ? await app.cdp.find("id=seed") : null;
     if (has("idle") || has("memory")) await sleep(+opt["launch-settle"] * 1000);
     if (has("idle")) r.idle.tabs1 = await idleWindow(app, secs);
     if (has("memory")) r.memory.tabs1 = footprint(usage(app.pid)), r.heap.tabs1 = await jsHeap(app);
@@ -1369,7 +1376,12 @@ async function sessionRun(side, i, parts) {
       r.processes.tabs20 = usage(app.pid).length;
       await ops.closeToSeed(app);
       await sleep(+opt["close-settle"] * 1000);
-      r.memory.closed = footprint(usage(app.pid));
+      const pages = await app.cdp.targets();
+      const windows = JSON.parse(acperf("windows", String(app.pid)).out);
+      r.memory.closed = closeSample(footprint(usage(app.pid)), {
+        pageCount: pages.length, windowCount: countWindows(windows),
+        seedSelected: !!seed && pages[0]?.id === seed.id && pages[0].url === seed.url && (await app.cdp.state(seed))?.visibility === "visible",
+      });
       r.heap.closed = await jsHeap(app);
       r.processes.closed = r.memory.closed.processes;
     }

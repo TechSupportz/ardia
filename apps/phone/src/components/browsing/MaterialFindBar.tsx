@@ -1,7 +1,8 @@
 import { useEffect, useRef } from "react";
-import { Keyboard, StyleSheet, Text, View } from "react-native";
+import { Keyboard, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { useAnimatedKeyboard, useAnimatedStyle } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { boundedBottomBarSide } from "../../lib/bottomBarSpan";
 import { MaterialSearchBar, type MaterialSearchBarHandle } from "../../platform/completingField";
 import { closeFind, findNext, findPrevious, typeFind } from "../../state/page/actions";
 import { useFindQuery, useFindResult } from "../../state/page/hooks";
@@ -16,7 +17,8 @@ import { materialBottomBar, materialShape, materialType } from "../ui/materialTo
 export function MaterialFindBar({ tabId }: { tabId: string }) {
   const { dark, scheme } = useMaterialTheme();
   const insets = useSafeAreaInsets();
-  const side = Math.max(insets.left, insets.right) + materialBottomBar.edge;
+  const { width } = useWindowDimensions();
+  const side = boundedBottomBarSide(width, insets, materialBottomBar.edge);
   const keyboard = useAnimatedKeyboard({ isStatusBarTranslucentAndroid: true, isNavigationBarTranslucentAndroid: true });
   const fallbackKeyboard = useKeyboardHeight();
   const position = useAnimatedStyle(() => ({

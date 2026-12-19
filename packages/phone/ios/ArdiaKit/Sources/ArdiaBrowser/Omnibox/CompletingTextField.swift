@@ -6,6 +6,8 @@ open class CompletingTextField: UITextField {
   public var editor = InlineCompletionEditor()
   public var completionColor = UIColor.systemBlue.withAlphaComponent(0.3)
   public var onSuffixChange: ((String) -> Void)?
+  public var onHeldDeleteBackward: (() -> Bool)?
+  public var onHeldMarkedText: (() -> Void)?
   public private(set) var isApplyingCompletion = false
   public var wantsFocus = false
   public var typedLength: Int { (editor.typed as NSString).length }
@@ -35,6 +37,14 @@ open class CompletingTextField: UITextField {
   }
 
   private var still: UIView?
+
+  public func caretAtStart() {
+    selectedTextRange = textRange(from: beginningOfDocument, to: beginningOfDocument)
+    UIView.performWithoutAnimation {
+      layoutIfNeeded()
+      for scroller in Self.scrollers(in: self) { scroller.setContentOffset(.zero, animated: false) }
+    }
+  }
 
   public func selectAllShowingStart() {
     selectedTextRange = textRange(from: beginningOfDocument, to: endOfDocument)
@@ -175,6 +185,16 @@ open class CompletingTextField: UITextField {
     return offset(from: beginningOfDocument, to: selection.start) == typedLength
   }
 
+  override open func deleteBackward() {
+    if onHeldDeleteBackward?() == true { return }
+    super.deleteBackward()
+  }
+
+  override open func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+    if markedText != nil, markedTextRange == nil { onHeldMarkedText?() }
+    super.setMarkedText(markedText, selectedRange: selectedRange)
+  }
+
   public func reset(to value: String) {
     editor.reset(to: value)
     isApplyingCompletion = true
@@ -234,9 +254,16 @@ public final class CompletingFieldEditing: NSObject, UITextFieldDelegate {
   public var onTyped: (String) -> Void = { _ in }
   public var onSubmit: (String) -> Void = { _ in }
   public var onFocusChange: (Bool) -> Void = { _ in }
+  public var onEdit: (() -> Void)?
   public var selectsAllOnFocus = false
   public var maxLength: Int?
-  private var didSelectAllOnFocus = false
+  public var selectionGate = FocusSelectionGate()
+  public var holdsSelection: Bool {
+    get { selectionGate.holdsSelection }
+    set {
+      if newValue { selectionGate.hold() } else { selectionGate.cancelHold() }
+    }
+  }
 
   public override init() {
     super.init()
@@ -245,6 +272,14 @@ public final class CompletingFieldEditing: NSObject, UITextFieldDelegate {
   public func attach(_ field: CompletingTextField) {
     field.delegate = self
     field.addTarget(self, action: #selector(editingChanged(_:)), for: .editingChanged)
+    field.onHeldDeleteBackward = { [weak self, weak field] in
+      guard let self, let field else { return false }
+      return self.handleHeldDeleteBackward(in: field)
+    }
+    field.onHeldMarkedText = { [weak self, weak field] in
+      guard let self, let field else { return }
+      self.handleHeldMarkedText(in: field)
+    }
   }
 
   private func push(_ field: CompletingTextField) {
@@ -252,7 +287,10 @@ public final class CompletingFieldEditing: NSObject, UITextFieldDelegate {
   }
 
   @objc public func editingChanged(_ field: CompletingTextField) {
-    guard field.markedTextRange == nil, !field.isApplyingCompletion else { return }
+    guard !field.isApplyingCompletion else { return }
+    selectionGate.noteEdit()
+    onEdit?()
+    guard field.markedTextRange == nil else { return }
     field.editor.syncTyped(field.text ?? "")
     push(field)
   }
@@ -270,7 +308,21 @@ public final class CompletingFieldEditing: NSObject, UITextFieldDelegate {
 
   public func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
     guard let field = textField as? CompletingTextField, !field.isApplyingCompletion else { return true }
+    switch selectionGate.consumeHeldReplacement(isFirstResponder: field.isFirstResponder, text: field.text ?? "", hasMarkedText: field.markedTextRange != nil, replacement: string, maxLength: maxLength) {
+    case .replace(let replaced):
+      field.reset(to: replaced)
+      field.render()
+      push(field)
+      onEdit?()
+      return false
+    case .reject:
+      return false
+    case .passthrough:
+      break
+    }
     if let maxLength, !string.isEmpty, field.typedLength - min(range.length, field.typedLength) + (string as NSString).length > maxLength { return false }
+    selectionGate.noteEdit()
+    onEdit?()
     guard field.markedTextRange == nil, !field.usesComposingInput else { return true }
     if string.isEmpty {
       guard field.editor.deleteBackward() == .consumed else { return true }
@@ -308,9 +360,55 @@ public final class CompletingFieldEditing: NSObject, UITextFieldDelegate {
 
   public func textFieldDidBeginEditing(_ textField: UITextField) {
     onFocusChange(true)
-    if selectsAllOnFocus, !didSelectAllOnFocus, !(textField.text ?? "").isEmpty {
-      didSelectAllOnFocus = true
-      DispatchQueue.main.async { (textField as? CompletingTextField)?.selectAllShowingStart() ?? textField.selectAll(nil) }
+    guard case .selectAsync(let token) = selectionGate.beginEditing(selectsAllOnFocus: selectsAllOnFocus, text: textField.text ?? "") else { return }
+    scheduleSelection(token, in: textField)
+  }
+
+  public func requestReplaceSelection(in field: CompletingTextField) {
+    guard case .selectAsync(let token) = selectionGate.requestReplaceSelection(text: field.text ?? "") else { return }
+    scheduleSelection(token, in: field)
+  }
+
+  public func showStart(in field: CompletingTextField) {
+    guard selectionGate.canShowStart(isFirstResponder: field.isFirstResponder, text: field.text ?? "", hasMarkedText: field.markedTextRange != nil) else { return }
+    field.caretAtStart()
+  }
+
+  public func releaseSelection(in field: CompletingTextField) {
+    guard selectionGate.releaseSelection(isFirstResponder: field.isFirstResponder, text: field.text ?? "", hasMarkedText: field.markedTextRange != nil) else { return }
+    field.selectAllShowingStart()
+  }
+
+  public func cancelHeldSelection() {
+    selectionGate.cancelHold()
+  }
+
+  public func handleHeldDeleteBackward(in field: CompletingTextField) -> Bool {
+    guard !field.isApplyingCompletion else { return false }
+    guard case .replace(let replaced) = selectionGate.consumeHeldReplacement(isFirstResponder: field.isFirstResponder, text: field.text ?? "", hasMarkedText: field.markedTextRange != nil, replacement: "", maxLength: maxLength) else { return false }
+    field.reset(to: replaced)
+    field.render()
+    push(field)
+    onEdit?()
+    return true
+  }
+
+  public func handleHeldMarkedText(in field: CompletingTextField) {
+    guard !field.isApplyingCompletion else { return }
+    guard case .replace = selectionGate.consumeHeldReplacement(isFirstResponder: field.isFirstResponder, text: field.text ?? "", hasMarkedText: field.markedTextRange != nil, replacement: "", maxLength: nil) else { return }
+    field.reset(to: "")
+    onEdit?()
+  }
+
+  public func noteExternalReset() {
+    selectionGate.noteExternalReset()
+  }
+
+  private func scheduleSelection(_ token: UInt64, in textField: UITextField) {
+    DispatchQueue.main.async { [weak self, weak textField] in
+      guard let self, let textField else { return }
+      guard self.selectionGate.shouldSelectAsync(generation: token, isFirstResponder: textField.isFirstResponder, text: textField.text ?? "", hasMarkedText: textField.markedTextRange != nil) else { return }
+      (textField as? CompletingTextField)?.selectAllShowingStart() ?? textField.selectAll(nil)
     }
   }
 
@@ -322,6 +420,7 @@ public final class CompletingFieldEditing: NSObject, UITextFieldDelegate {
   }
 
   public func textFieldDidEndEditing(_ textField: UITextField) {
+    selectionGate.noteEndEditing()
     if let field = textField as? CompletingTextField, field.editor.hasSuffix {
       field.editor.dropSuffix()
       field.render()

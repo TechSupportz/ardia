@@ -664,7 +664,7 @@ index 7bd15cd04453e5c197a930e608de9098c3566377..7c359e1a46a3e91a285ac7cba8ed43eb
  }  // namespace
  
  namespace component_updater {
-@@ -340,11 +348,8 @@ update_client::CrxComponent CrxUpdateService::ToCrxComponent(
+@@ -341,11 +349,8 @@ update_client::CrxComponent CrxUpdateService::ToCrxComponent(
        component.allow_updates_on_metered_connection;
  
    crx.brand = brand_;
@@ -677,7 +677,7 @@ index 7bd15cd04453e5c197a930e608de9098c3566377..7c359e1a46a3e91a285ac7cba8ed43eb
  
    bool component_updates_enabled =
        config_->GetPrefService()->GetBoolean(prefs::kComponentUpdatesEnabled);
-@@ -520,8 +525,9 @@ void CrxUpdateService::GetCrxComponents(
+@@ -526,8 +531,9 @@ void CrxUpdateService::GetCrxComponents(
    std::vector<std::optional<CrxComponent>> crxs;
    for (std::optional<ComponentRegistration> item :
         component_updater::GetCrxComponents(components_, ids)) {
@@ -701,7 +701,7 @@ index 6b4d65b66baa2c545777519cd7b89b82499703c7..db18f8519aa29ed27547edc83a35d5c9
  #include "base/test/metrics/histogram_tester.h"
  #include "base/test/task_environment.h"
  #include "base/test/test_future.h"
-@@ -757,4 +758,57 @@ TEST_F(ComponentUpdaterTest,
+@@ -757,6 +758,59 @@ TEST_F(ComponentUpdaterTest,
    EXPECT_TRUE(item.component);
  }
  
@@ -758,7 +758,9 @@ index 6b4d65b66baa2c545777519cd7b89b82499703c7..db18f8519aa29ed27547edc83a35d5c9
 +  EXPECT_EQ(ssl_error_assistant, crxs[5]->app_id);
 +}
 +
- }  // namespace component_updater
+ TEST_F(ComponentUpdaterTest, Cancel) {
+   const std::string id = "jebgalgnebhfojomionfpkfelancnnkf";
+   EXPECT_CALL(update_client(), Cancel(id)).WillOnce(Return(true));
 diff --git a/components/update_client/net/network_chromium.h b/components/update_client/net/network_chromium.h
 index 5b6e59df5553cc50d6e2e0ef84b4a4169ad8ffac..98ddada1e46c75bc61941cd6d859816e032ef691 100644
 --- a/components/update_client/net/network_chromium.h

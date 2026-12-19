@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
-use super::old;
-use super::schema::{id, obj, text};
-use super::table::{Run, SocketMethod};
+use super::kit::{no_window, refused};
+use super::schema::{empty, id, obj, text};
+use super::table::{SocketMethod, method};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
@@ -71,65 +71,42 @@ fn menu_schema() -> Value {
 }
 
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "menus.open",
-        mutates: false,
-        description: "Page context menus captured in a hidden Ardia, each with the tab and window it came from and its items' enabled and checked state. No other menu is listed: one on screen (a page's, a <select> popup's, Ardia's own, WebKit's) has no proven source",
-        params: || old::params("menus.open"),
-        result: "[{id, kind, window, tab, items}]",
-        run: Run::Now(open),
-        wait: None,
+    method! {
+        "menus.open", false, Now(open), "[{id, kind, window, tab, items}]",
+        "Page context menus captured in a hidden Ardia, each with the tab and window it came from and its items' enabled and checked state. No other menu is listed: one on screen (a page's, a <select> popup's, Ardia's own, WebKit's) has no proven source",
+        empty()
     },
-    SocketMethod {
-        name: "menus.choose",
-        mutates: true,
-        description: "Hidden from methods. Refused for a captured page menu until the engine runs its items; any other id is unknown",
-        params: || {
-            obj(
-                json!({ "menu": menu_schema(), "path": path_schema(), "ref": ref_schema() }),
-                &["menu", "path"],
-            )
-        },
-        result: "{ok, menu, kind, title}",
-        run: Run::Now(unknown_menu),
-        wait: None,
+    method! {
+        "menus.choose", true, Now(unknown_menu), "{ok, menu, kind, title}",
+        "Hidden from methods. Refused for a captured page menu until the engine runs its items; any other id is unknown",
+        obj(
+            json!({ "menu": menu_schema(), "path": path_schema(), "ref": ref_schema() }),
+            &["menu", "path"],
+        )
     },
-    SocketMethod {
-        name: "menus.dismiss",
-        mutates: true,
-        description: "Drop a captured page menu from the list; any other id is unknown",
-        params: || old::params("menus.dismiss"),
-        result: "{ok}",
-        run: Run::Now(unknown_menu),
-        wait: None,
+    method! {
+        "menus.dismiss", true, Now(unknown_menu), "{ok}",
+        "Drop a captured page menu from the list; any other id is unknown",
+        obj(json!({ "menu": menu_schema() }), &["menu"])
     },
-    SocketMethod {
-        name: "menus.bar",
-        mutates: false,
-        description: "A static catalog of the menu bar, built from its definition: every menu and item with its path, ref, title, shortcut, and its command when run takes it, or its action. Menus built from open windows, profiles, pages or history are one dynamic row each. Refused while any private window is open",
-        params: || old::params("menus.bar"),
-        result: "[{path, ref, title, separator, key?, command?, arg?, action?, dynamic?, submenu?}]",
-        run: Run::Now(bar),
-        wait: None,
+    method! {
+        "menus.bar", false, Now(bar), "[{path, ref, title, separator, key?, command?, arg?, action?, dynamic?, submenu?}]",
+        "A static catalog of the menu bar, built from its definition: every menu and item with its path, ref, title, shortcut, and its command when run takes it, or its action. Menus built from open windows, profiles, pages or history are one dynamic row each. Refused while any private window is open",
+        empty()
     },
-    SocketMethod {
-        name: "menus.runBar",
-        mutates: true,
-        description: "Run a menu bar item from menus.bar: an Ardia command goes through run and its policy (refused when it needs the person, such as Open File or Print); a window item (Minimize, Zoom, Enter Full Screen, Minimize All, Arrange in Front) goes to the named key window or the app, with no menu validation. In a background Ardia it runs nothing: run refuses every command there, and native items need a visible Ardia. Also refused while any private window is open, for dynamic rows, and for Quit, Hide, Close Window, updates and items that only act through the responder chain",
-        params: || old::params("menus.runBar"),
-        result: "{ok, title, command? | action?}",
-        run: Run::Now(run_bar),
-        wait: None,
+    method! {
+        "menus.runBar", true, Now(run_bar), "{ok, title, command? | action?}",
+        "Run a menu bar item from menus.bar: an Ardia command goes through run and its policy (refused when it needs the person, such as Open File or Print); a window item (Minimize, Zoom, Enter Full Screen, Minimize All, Arrange in Front) goes to the named key window or the app, with no menu validation. In a background Ardia it runs nothing: run refuses every command there, and native items need a visible Ardia. Also refused while any private window is open, for dynamic rows, and for Quit, Hide, Close Window, updates and items that only act through the responder chain",
+        obj(
+            json!({
+                "path": path_schema(),
+                "ref": ref_schema(),
+                "window": text("The window to run it in; the last focused one when left out. Window items act only when it is the key window and the item can be sent to that window itself")
+            }),
+            &["path", "ref"],
+        )
     },
 ];
-
-fn refused(message: impl Into<String>) -> ControlError {
-    ControlError::new("refused", message)
-}
-
-fn no_window(message: impl Into<String>) -> ControlError {
-    ControlError::new("no_window", message)
-}
 
 fn refuse_private(app: &AppCoordinator) -> Result<(), ControlError> {
     let state = app.store().snapshot();
@@ -330,8 +307,16 @@ pub mod catalog {
         let shown = native::menu_bar(&native::menu_context(state, recently_closed));
         let mut context = native::menu_context(state, recently_closed);
         let mut live: HashSet<String> = HashSet::from([PROBE.to_owned()]);
+        live.extend(context.profiles.iter().map(|entry| entry.id.clone()));
+        context
+            .profiles
+            .push(ardia_engine::macos::menu::ProfileEntry {
+                id: PROBE.to_owned(),
+                title: PROBE.to_owned(),
+                current: false,
+                swatch: 0,
+            });
         for list in [
-            &mut context.profiles,
             &mut context.windows,
             &mut context.recently_closed,
             &mut context.extensions,

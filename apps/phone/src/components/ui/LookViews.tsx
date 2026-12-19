@@ -11,9 +11,10 @@ import {
   type FrostVariant,
   type GlassShape,
 } from "@ardia/phone-native";
+import { Press } from "./Press";
 import { createContext, useContext, useEffect, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
 import Animated, { Easing, runOnJS, useAnimatedStyle, useReducedMotion, useSharedValue, withTiming } from "react-native-reanimated";
-import { Platform, Pressable, StyleSheet, View, type LayoutChangeEvent, type StyleProp, type ViewInstance, type ViewStyle } from "react-native";
+import { Platform, StyleSheet, View, type LayoutChangeEvent, type StyleProp, type ViewInstance, type ViewStyle } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   backdropStops,
@@ -30,13 +31,15 @@ import { useChromeStyle, useGlassClarity } from "../../state/settings/appearance
 import { useBrowsingPrivately } from "../../state/tabs/hooks";
 import { useReduceTransparency } from "./contrast";
 import { useIncognitoLook, useProfileLook, useTheme } from "./theme";
-import { usePressStyle } from "./pressFeedback";
 import { PlateSymbol } from "./PlateGlyphs";
 import { capsule, chromeInk, chromeLayout, nativeClassicChrome, overlayInk, shadowCss, smoothCorners, space, startInk, tabsInk, voiceLayout } from "./tokens";
 import { useReduceMotion } from "./contrast";
 import { useDesign } from "./design";
 import { SurfaceInkProvider, surfaceInkFor } from "./surfaceInk";
-import { backdropIsDark, plateFace, plateIsDark, readableVeil } from "../../lib/readableInk";
+import { backdropIsDark, compositeOver, inkChannels, plateFace, plateIsDark, readableSolidFill, readableVeil } from "../../lib/readableInk";
+import { SystemGlass, systemGlassIsNative } from "../../platform/systemGlass";
+import { usePreferences } from "../../state/settings/store";
+import { barUsesSystemGlass, INCOGNITO_GLASS_TINT } from "../browsing/barGlassRules";
 
 const useNativeLook = () => useDesign() !== "material" && lookIsNative();
 
@@ -321,6 +324,18 @@ export function ChromeFrost({ solidFill, ...props }: Omit<FrostProps, "solid"> &
 
 export const usesGlass = () => glassIsNative();
 
+export function useDrawsGlass() {
+  const style = useChromeStyle();
+  return glassIsNative() && (Platform.OS !== "android" || style !== "classic");
+}
+
+export function solidChromeFill(baseFill: string, glassTint: string | null | undefined, dark: boolean, tinted: boolean, incognito: boolean): string {
+  if (tinted || incognito || !glassTint) return baseFill;
+  const channels = inkChannels(glassTint);
+  if (!channels.every(Number.isFinite) || channels[3] <= 0) return baseFill;
+  return readableSolidFill(compositeOver(glassTint, baseFill), dark);
+}
+
 export function ChromeSurface({
   shape,
   cornerRadius,
@@ -340,6 +355,7 @@ export function ChromeSurface({
   underlay = false,
   sampleHold = null,
   surface: surfaceOverride,
+  glassTint,
   testID,
   style,
   children,
@@ -362,6 +378,7 @@ export function ChromeSurface({
   underlay?: boolean;
   sampleHold?: string | null;
   surface?: ChromeStyle;
+  glassTint?: string | null;
   testID?: string;
   style?: StyleProp<ViewStyle>;
   children?: ReactNode;
@@ -390,7 +407,7 @@ export function ChromeSurface({
       setPlateLatched(plateLatchAfterFade(event.nativeEvent.shown));
       onShownEnd?.(event);
     };
-    const glassProps = { source, name: testID, shape, cornerRadius, tint: incognito ? undefined : lookGlassTint(look), interactive, tinted, surface, barShadow, shown: fadesTogether ? nativePlateShown(shown, plateLatchedNow) : shown, shownMs: fadesTogether ? 0 : shownMs, fadesWithReduceMotion, carriesContent, tellsTone, shownTravel, onShownEnd: fadesTogether ? undefined : onShownEnd, sampleHold, privately: privately || incognito || privateContext || browsingPrivately, classicChrome: nativeClassicChrome, clarity, ...lookColors(look, incognito, shade), dark: shade };
+    const glassProps = { source, name: testID, shape, cornerRadius, tint: incognito || glassTint === null ? undefined : (glassTint ?? lookGlassTint(look)), interactive, tinted, surface, barShadow, shown: fadesTogether ? nativePlateShown(shown, plateLatchedNow) : shown, shownMs: fadesTogether ? 0 : shownMs, fadesWithReduceMotion, carriesContent, tellsTone, shownTravel, onShownEnd: fadesTogether ? undefined : onShownEnd, sampleHold, privately: privately || incognito || privateContext || browsingPrivately, classicChrome: nativeClassicChrome, clarity, ...lookColors(look, incognito, shade), dark: shade };
     const split = splitsGlassFromFace(Platform.OS, true, branch);
     const glass = split ? (
       <View testID={testID ? `${testID}Face` : undefined} collapsable={false} style={[style, { borderRadius: cornerRadius }]} onLayout={underlay ? laidOut : undefined}>
@@ -419,6 +436,8 @@ export function ChromeSurface({
     );
   }
   const ink = asked ? chromeInk.dark : chromeInk.light;
+  const baseFill = tinted ? theme.canvas : ink.surface;
+  const backgroundColor = solidChromeFill(baseFill, glassTint, asked, tinted, incognito);
   const solidShade = tinted ? backdropIsDark([theme.canvas]) : asked;
   return (
     <View
@@ -427,7 +446,7 @@ export function ChromeSurface({
         style,
         {
           borderRadius: cornerRadius,
-          backgroundColor: tinted ? theme.canvas : ink.surface,
+          backgroundColor,
           borderWidth: chromeLayout.edge,
           borderColor: ink.edge,
           boxShadow: barShadow && shown !== false ? shadowCss("control", asked) : undefined,
@@ -448,7 +467,9 @@ export function LookGlass({
   const privateContext = useIncognitoLook();
   const browsingPrivately = useGlassPrivately();
   const clarity = useGlassClarity();
+  const drawsGlass = useDrawsGlass();
   if (!glassIsNative()) return <LookFrost {...frost} />;
+  if (!drawsGlass) return <LookFrost {...frost} fill={compositeOver(frost.fill, chromeInk[(frost.incognito ?? false) || (frost.dark ?? theme.dark) ? "dark" : "light"].surface)} solid />;
   const shade = plateIsDark({ requested: (frost.incognito ?? false) || (frost.dark ?? theme.dark), incognitoLook: frost.incognito ?? false, themeDark: theme.dark, os: Platform.OS });
   return (
     <Glass
@@ -472,6 +493,18 @@ export function LookGlass({
 type OverlayFace = { frostSource?: string };
 
 function OverlayPlate({ frostSource, cornerRadius, style, children }: OverlayFace & { cornerRadius: number; style: StyleProp<ViewStyle>; children: ReactNode }) {
+  const design = useDesign();
+  const interfaceStyle = usePreferences((p) => p.interfaceStyle);
+  const clarity = usePreferences((p) => p.glassClarity);
+  const systemGlass = barUsesSystemGlass(systemGlassIsNative(), design, interfaceStyle, clarity);
+  if (systemGlass)
+    return (
+      <SystemGlass testID="overlayGlass" collapsable={false} incognito dark={OVERLAY_DARK} tint={INCOGNITO_GLASS_TINT} clear interactive style={style}>
+        <SurfaceInkProvider dark={OVERLAY_DARK}>
+          <View pointerEvents="none">{children}</View>
+        </SurfaceInkProvider>
+      </SystemGlass>
+    );
   if (frostSource)
     return (
       <ChromeFrost source={frostSource} variant="glass" dark={OVERLAY_DARK} cornerRadius={cornerRadius} fill={overlayInk.glass} solidFill={overlayInk.solidGlass} style={style}>
@@ -493,13 +526,12 @@ export const overlayInkFor = () => surfaceInkFor(OVERLAY_DARK);
 
 export function OverlayCancelButton({ label, onPress, frostSource, buttonRef, testID }: OverlayFace & { label: string; onPress: () => void; buttonRef?: RefObject<ViewInstance | null>; testID?: string }) {
   const insets = useSafeAreaInsets();
-  const pressStyle = usePressStyle("icon", { style: [overlayStyles.cancel, { top: insets.top + space.s, right: insets.right + space.l }] });
   return (
-    <Pressable ref={buttonRef} testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={pressStyle}>
+    <Press kind="icon" ref={buttonRef} testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={[overlayStyles.cancel, { top: insets.top + space.s, right: insets.right + space.l }]}>
       <OverlayPlate frostSource={frostSource} cornerRadius={capsule(voiceLayout.cancel)} style={overlayStyles.cancelFace}>
         <PlateSymbol name="xmark" size={voiceLayout.icon} />
       </OverlayPlate>
-    </Pressable>
+    </Press>
   );
 }
 

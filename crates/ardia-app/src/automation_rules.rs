@@ -299,9 +299,7 @@ fn now_ms() -> f64 {
 impl AppCoordinator {
     pub(crate) fn rule_dirs(&self) -> Option<(PathBuf, PathBuf)> {
         let data = self.config.data_dir.clone()?;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let config =
-            crate::plugins::folders::config_dir_for(&data, self.config.scratch, home.as_deref());
+        let config = crate::plugins::folders::config_dir_for(&data, self.config.scratch);
         Some((config, data))
     }
 
@@ -575,13 +573,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("dir");
         std::fs::create_dir_all(dir.path().join("config")).expect("config");
         std::fs::write(dir.path().join("config").join(HOOKS_FILE), hooks).expect("hooks");
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(
             ardia_state::ids::IdGen::with_launch("rules"),
         ));
         let engine: std::sync::Arc<dyn BrowserEngine> =
@@ -782,7 +774,7 @@ pub(crate) mod tests {
         use ardia_engine::{BrowserEngine, MockBrowserEngine};
         use ardia_state::actions::Action;
         use ardia_state::ids::IdGen;
-        use ardia_state::persistence::session::{LoadOptions, SessionData};
+
         use ardia_state::settings::SettingsPatch;
 
         std::fs::create_dir_all(dir.join("config")).expect("config");
@@ -792,13 +784,9 @@ pub(crate) mod tests {
         }
         std::fs::write(dir.join(APPROVALS_DOC), approvals.to_value().to_string())
             .expect("approvals");
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("bb8-launch"),
-        ));
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(
+            "bb8-launch",
+        )));
         let engine: std::sync::Arc<dyn BrowserEngine> =
             std::sync::Arc::new(MockBrowserEngine::started());
         let app = AppCoordinator::new(

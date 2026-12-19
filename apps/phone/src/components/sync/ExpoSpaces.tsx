@@ -30,7 +30,7 @@ import {
 } from "@expo/ui/swift-ui/modifiers";
 import type { PinnedSection, PinnedTile, SyncedProfile } from "../../platform/sync";
 import { spaceTone } from "../../lib/profileLook";
-import { haptics } from "../../state/app/haptics";
+import { haptic } from "../../state/app/haptics";
 import { closeArchive, openArchive, useBrowse } from "../../state/browse/store";
 import { copyLink } from "../../state/browse/tabMenus";
 import { openSettings } from "../../state/settings/nav";
@@ -90,7 +90,7 @@ function SpacesSheetContent() {
   const switchTo = (id: string, swiped: boolean) => {
     if (!id || id === profile?.syncId) return;
     setSelection(id);
-    haptics.selection();
+    haptic("detent");
     if (swiped) countUsage("spaces_swiped");
     selectProfile(id);
   };

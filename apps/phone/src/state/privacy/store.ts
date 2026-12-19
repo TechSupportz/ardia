@@ -2,8 +2,7 @@ import { Platform } from "react-native";
 import { labTrace } from "../../platform/lab";
 import { pages } from "../../platform/pages";
 import { showStartAfterClearing } from "../browse/store";
-import { history } from "../history/store";
-import { forgetHiddenHistory } from "../library/store";
+import { clearHistory } from "../library/store";
 import { useMedia } from "../media/store";
 import { currentPreferences, setPreference } from "../settings/store";
 import { readPreferences, writePreference } from "../store/browserDatabase";
@@ -40,8 +39,7 @@ const clearer = exitClear({
   mustWait: () => awayForPage() || pictureInPictureOpen(),
   clearTabsAndHistory: () => {
     const tabsForgotten = forgetEveryTab();
-    history().clear(null);
-    forgetHiddenHistory(null);
+    clearHistory(null);
     showStartAfterClearing();
     return tabsForgotten;
   },

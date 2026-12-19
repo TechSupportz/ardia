@@ -237,6 +237,8 @@ const GLASS_TINT_SHARE = 0.15;
 
 export const lookGlassTint = (look: ProfileLook): string | undefined => (look.isNeutral ? undefined : withAlpha(look.tint, GLASS_TINT_SHARE));
 
+export const plusGlassTint = (incognito: boolean, tint: string | null | undefined, lookTint: string | undefined): string | undefined => (incognito || tint === null ? undefined : (tint ?? lookTint));
+
 export function nativeLookColors(look: ProfileLook, dark: boolean): NativeLookColors {
   return { color: look.custom ? look.swatch : (look.preset ?? look.swatch), themeColors: [...look.theme], darkThemeColors: look.darkTheme ? [...look.darkTheme] : null, themeLook: themeLookFor(look, dark) };
 }

@@ -259,7 +259,7 @@ export const exportableUrls = (tabs: readonly { url: string; isPrivate: boolean 
 
 export type PageSwipe = "anywhere" | "edges" | "off";
 
-export const pageSwipe = (mode: "anywhere" | "screenEdges" | "disabled"): PageSwipe => (mode === "screenEdges" ? "edges" : mode === "disabled" ? "off" : "anywhere");
+export const pageSwipe = (mode: "anywhere" | "screenEdges" | "disabled"): PageSwipe => (mode === "anywhere" ? "anywhere" : mode === "disabled" ? "off" : "edges");
 
 export type FrontSheet = "settings" | "library" | "archive" | "spaces";
 

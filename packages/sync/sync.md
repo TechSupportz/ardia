@@ -462,10 +462,14 @@ Profiles).
   can't hold it back for good), so a Mac back on an older saved state sees what's out there first. Such an adapter
   still takes its timestamps in the cycle's first pass, before the pull, so a newer edit from another Mac pulled in
   the same cycle beats an older one held back here (pinned homes rely on it). A sharing profile's `prof:` goes out with its `share:`, in the same batch, so no
-  Mac offers it without its sharing. Never as a tombstone, so a deleted profile offered again by "Add to This Mac"
-  shares as before, and never over a value this Mac has. Known residual: a value another Mac published that this Mac
+  Mac offers it without its sharing. Local deletion preserves the record, so a profile offered again by "Add to This Mac"
+  shares as before. Sync keeps any existing local data assignment. Known residual: a value another Mac published that this Mac
   hasn't pulled yet can lose to this Mac's, when a profile's owner starts syncing here mid-session (the cycle's first
   publish runs before its pull); both Macs then keep their own data.
+- Removing a profile from Sync checks incoming `share:` records against local data ownership and the synced profile
+  lists published by other desktops. A pending download or a desktop without a profile list keeps the dependency
+  protected. Once no desktop uses it, explicit removal also tombstones the stale sharing record at its confirmed
+  version. This leaves the sharing profile and its local browser data intact.
 - Limit: a profile that shares the data of an owner deleted on its Mac publishes no `share:`; on other Macs it gets
   data of its own, as before 0.2.39. That data group's bookmarks, history and passwords no longer sync from that Mac
   anyway: only a profile without `dataId` syncs data.
@@ -475,7 +479,7 @@ Profiles).
 | `set:<name>` | app | the settings that follow the user (`SYNCED_SETTINGS`: search engine and custom engines, appearance, address bar, tab layout and behaviour, bookmarks bar, full URL, muted sites, clean-up, keyboard shortcuts…) | not window sizes, battery saver, extension engines or the default profile id. A setting this Mac doesn't follow yet (one added in a newer version, received while it ran an older one, which counted it applied) takes the synced value once it does, unless it was chosen on this Mac: each time the saved state loads (an update always relaunches), any synced setting whose value differs from this Mac's and that this Mac never chose goes back to the settings adapter, and waits there while settings sync is off (tested) |
 | `prof:<sync id>` | app | a profile's name, colour, icon (`d` for the default) | deleting a profile on one Mac doesn't delete it on another. A `th` field written by development builds of 0.2.40 is read once, as the profile's theme, when it has none |
 | `pth:<sync id>` | app | a profile's custom theme `{ t }`, or `{ preset: true }` after going back to a preset colour | its own record, so a rename and a theme change on two Macs both survive, and Macs before 0.2.40, which rebuild `prof:` from what they know, never strip or republish it (tested with a 0.2.38 adapter). Written once a profile has had a custom theme. A profile paired on joining takes the synced theme (or a legacy `th`) before it can publish its own, and a legacy `th` never applies once a `pth:` record is known (tested). A profile paired on joining or added from sync is adopting (`themeAdopting` on its link in `sync.json`, so a restart keeps it): its theme isn't published, with no time limit, until its `pth:` record is applied (also by an older build: a valid `pth:` already in the base ends it when the state loads and after each app-scope sync), a pull with nothing downloading, damaged or given up as bad shows there is none, or the user edits its theme or picks a preset on this Mac. Every change to the flag is made in `syncThemes.ts`, the same as v0.2.43-nightly.4 would (tested against its code). Turning the profile's sync off and on keeps it adopting. Other profiles, and links from before this flag, publish edits at once, whatever else is still downloading; none publishes over a `pth:` record that has arrived but isn't applied yet (tested). Older Macs keep showing the preset colour, which choosing a custom theme doesn't change |
-| `share:<sync id>` | app | `{ o }`: the sync id of the profile whose data this one shares | its own key, not a field of `prof:`, so Macs before 0.2.39 keep it untouched instead of republishing `prof:` without it on every cycle; written once, while both sync; never deleted |
+| `share:<sync id>` | app | `{ o }`: the sync id of the profile whose data this one shares | its own key, not a field of `prof:`, so Macs before 0.2.39 keep it untouched instead of republishing `prof:` without it on every cycle; written once while both sync, retained on local deletion and cleared on explicit removal from Sync |
 | `ptab:<sync id>` | app | `{ on }`: whether the profile syncs all open tabs | modelled on `pta:` (adopted on joining, by pairing and by Add to This Mac). No released adapter's prefix starts it (`pta:` needs the colon), so older Macs keep it unapplied |
 | `dev:<device id>` | app | `{ n (name), k (kind: "mac" or "phone"), f (what it takes: ["send"]) }` | removed when it stops syncing. `k` and `f` are new (the iPhone, and Macs on this build, which republish their record once); a record without them is a Mac that takes no sent tabs, and older Macs read only `n` |
 | `bm:<sync key>` | profile | `{ k, p (parent: its sync key, "bar" or "other"), t, u, a (added), pos }` | Bookmarks are Chrome's (BookmarkModel). A node's sync key is its Chrome UUID, or, for a bookmark synced before 0.2.20, its old id (`bm-…`, kept on Chrome's node as meta info `ac_sync_key`); every Mac makes an old key the node `bookmarkUuidFor` gives it, so Macs on either version name a bookmark alike (no renames, no duplicates; tested). Favicons stay local. A node whose folder was deleted elsewhere lands in Other Bookmarks; a cycle from two concurrent moves is broken the same way on every Mac (tested). Nothing is published or applied until the tree has been read from Chrome |
@@ -512,7 +516,7 @@ It covers profiles that share another's data (tabs are each profile's own).
   within each window; sync never moves a tab between windows, so a group whose tabs sit in two windows here is two
   groups with one key.
 - **Closing.** Only a close made here goes out as a deletion: a store watcher (`closed_open_tabs` in
-  `crates/ardia-app/src/sync_engine/adapters/pinned/open_tabs.rs`) records each regular
+  `crates/ardia-sync/src/adapters/pinned/open_tabs.rs`) records each regular
   tab (whatever its page, so one that navigated to a page that doesn't sync still closes its old record) that leaves while its window stays, while another main window still shows the profile, or by ⌘W on a window's last
   tab, and keeps the list in `sync.json` (`tabCloses`) until its batch is on disk. A tab moved to another profile, or whose
   key changes, counts as closed in the profile it left. Clean Up, by hand or automatic, stays on this Mac: a tab that
@@ -627,6 +631,11 @@ Saved passwords are Chrome's (its password manager).
   Chrome never clears undecryptable passwords when `--user-data-dir` is set, which ArdiaHost always sets), and the
   engine refuses to read at all with that feature on. A store error, the profile going away mid-read, no reply within
   30 s or a malformed entry all give `null`, so the cycle skips passwords and nothing is tombstoned.
+- **Passwordless logins.** Chrome can successfully read an empty stored password blob. Omitting that login from
+  a successful read would tell Sync to delete it on other devices. The engine returns `"passwordless": true`
+  without a password for these rows, excluding blocked sites and federated sign-ins. When the selected copy is
+  passwordless, Sync skips publishing or deleting that key and defers incoming changes to it. Other logins
+  continue syncing (#1933).
 - **Sealed for JS.** Plain passwords never reach JS (#241). The native read gives JS each login's
   origin, username, creation time and the password sealed with the sync key (AES-256-GCM, its
   own HKDF key, bound to origin and username). The nonce is an HMAC of the login and password,

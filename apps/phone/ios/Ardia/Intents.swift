@@ -213,7 +213,7 @@ struct StoredTab: Sendable {
 }
 
 enum TabRecords {
-  static var database: URL { URL.documentsDirectory.appending(path: "SQLite/browser.db") }
+  static var database: URL? { BrowserDatabaseLocation.settledFile }
   static let columns = "id, title, url, lastActive, archivedAt"
 
   static func openTabs() -> [StoredTab] {
@@ -231,6 +231,7 @@ enum TabRecords {
   }
 
   private static func read(_ sql: String, _ values: [String]) -> [StoredTab] {
+    guard let database else { return [] }
     let rows = SQLiteEngine.expoSQLite.readRows(at: database.path(percentEncoded: false), sql, values, busyTimeoutMilliseconds: 1_000) ?? []
     return rows.map { row in
       func date(_ column: Int) -> Date? { row[column].number.map { Date(timeIntervalSince1970: $0 / 1000) } }

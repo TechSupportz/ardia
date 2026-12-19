@@ -156,9 +156,10 @@ def run(cmd, cwd):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
 
 
-def applied(path, tree):
+def applied(path, tree, exact=True):
+    fuzz = ['-F0'] if exact else []
     return run(['git', 'apply', '--check', '-R', path], tree).returncode == 0 or \
-        run(['patch', '-p1', '--dry-run', '-R', '-s', '-f', '-i', path], tree).returncode == 0
+        run(['patch', '-p1', '--dry-run', '-R', '-s', '-f', *fuzz, '-i', path], tree).returncode == 0
 
 
 def apply_one(path, tree):
@@ -282,13 +283,18 @@ def chromium_layer(tree):
     source_root = os.path.join(REPO, 'engine/chromium/src')
     owned = os.path.join('chrome', 'browser', 'ardia')
     changed = 0
+    favicons = {
+        os.path.join('components', 'resources', scale, 'chromium', 'favicon_product.png'):
+        os.path.join(source_root, 'chrome', 'app', 'theme', scale, 'common', 'favicon_ntp.png')
+        for scale in ('default_100_percent', 'default_200_percent')
+    }
     for rel, path in files_under(source_root).items():
         if rel == owned or rel.startswith(owned + os.sep):
             continue
         target = os.path.join(tree, rel)
         if not os.path.isfile(target):
             sys.exit(f'series_win.py: {rel} is not in the tree: engine/chromium/src replaces files, it adds none')
-        changed += copy_if_changed(path, target)
+        changed += copy_if_changed(favicons.get(rel, path), target)
     with tempfile.TemporaryDirectory() as scratch:
         work = os.path.join(scratch, 'ardia')
         prepare_layer(work)
@@ -757,7 +763,7 @@ def divergence(tree, plan):
             if position >= len(plan) or plan[position][0] != name:
                 planned = plan[position][0] if position < len(plan) else 'nothing'
                 return position, f'records {name} at place {position}, where the plan applies {planned}'
-            if not applied(plan[position][1], tree):
+            if not applied(plan[position][1], tree, exact=False):
                 return position, f'records {name} without its content, and the tree does not carry the current {name}'
         return None
     for position, (index, name, digest) in enumerate(entries):

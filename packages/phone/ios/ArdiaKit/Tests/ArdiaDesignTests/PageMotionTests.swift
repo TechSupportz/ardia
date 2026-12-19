@@ -163,3 +163,30 @@ struct DeckHeaderMetricsTests {
     }
   }
 }
+
+struct PageZoomStepTests {
+  @Test func stepAtEitherLimitOnlyOffersTheDirectionBack() throws {
+    var steps: [Int] = []
+    let send = { (direction: Int, _: String) in steps.append(direction) }
+
+    #expect(PageZoomStep.action(-1, enabled: false, context: "minimum", send: send) == nil)
+    let increment = try #require(PageZoomStep.action(1, enabled: true, context: "minimum", send: send))
+    #expect(PageZoomStep.action(1, enabled: false, context: "maximum", send: send) == nil)
+    let decrement = try #require(PageZoomStep.action(-1, enabled: true, context: "maximum", send: send))
+
+    increment()
+    decrement()
+    #expect(steps == [1, -1])
+  }
+
+  @Test func delayedStepKeepsTheContextThatCreatedIt() throws {
+    var contexts: [String] = []
+    let send = { (_: Int, context: String) in contexts.append(context) }
+    let previous = try #require(PageZoomStep.action(1, enabled: true, context: "first", send: send))
+    let current = try #require(PageZoomStep.action(1, enabled: true, context: "next", send: send))
+
+    current()
+    previous()
+    #expect(contexts == ["next", "first"])
+  }
+}

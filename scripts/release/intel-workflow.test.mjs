@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import YAML from "yaml";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -30,7 +34,153 @@ test("the Intel engine is fetched with the release checkout's bundler from the t
   assert.doesNotMatch(fetch, /"\$GPUI_TREE\/scripts\/build-gpui-macos\.sh"/);
 });
 
-test("the Intel jobs never gate the Apple Silicon publish", () => {
-  assert.doesNotMatch(job("publish"), /intel-/);
-  assert.match(job("intel-publish"), /needs\.publish\.result == 'success' && needs\.intel-sign\.result == 'success'/);
+const { env, jobs } = YAML.parse(workflow);
+const runStep = (name, stepName) => jobs[name].steps.find((candidate) => candidate.name === stepName);
+
+test("only fresh Mac packaging jobs import Developer ID and notarize once per target", () => {
+  const identity = /MACOS_CERTIFICATE_P12|MACOS_CERTIFICATE_PASSWORD|MACOS_PROVISIONING_PROFILE/;
+  assert.doesNotMatch(JSON.stringify(env), identity);
+  const holders = Object.keys(jobs).filter((name) => identity.test(JSON.stringify(jobs[name])));
+  assert.deepEqual(holders.sort(), ["intel-sign-package", "sign-package"]);
+  for (const name of holders) {
+    const { steps } = jobs[name];
+    for (const s of steps.filter((candidate) => candidate.uses?.startsWith("actions/setup-node@"))) {
+      assert.equal(s.with["package-manager-cache"], false);
+    }
+    assert.ok(!steps.some((s) => s.uses?.includes("actions/cache")));
+    const restore = steps.findIndex((s) => s.run?.includes("unpack-build.py"));
+    assert.match(steps[restore].run, /port_build_matches/);
+    const keys = steps.findIndex((s) => s.run === ".github/release/signing.sh setup");
+    const pack = steps.findIndex((s) => s.run?.includes("scripts/release/notarize.sh"));
+    const cleanup = steps.findIndex((s) => s.run === ".github/release/signing.sh cleanup");
+    assert.ok(restore >= 0 && keys > restore && pack > keys && cleanup > pack);
+    assert.equal(steps[keys].env.ALLOW_MISSING_NOTARY, "${{ inputs.dry_run && '1' || '0' }}");
+    const script = steps[pack].run;
+    const prefetch = script.indexOf("prefetch_pid=$!");
+    const notarize = script.indexOf("scripts/release/notarize.sh");
+    const join = script.indexOf('wait "$prefetch_pid"');
+    assert.ok(prefetch > 0 && prefetch < notarize && notarize < join && join < script.indexOf("scripts/release/appcast.sh"));
+    assert.equal(steps[pack].if, "steps.signing.outcome == 'success'");
+    assert.equal(steps[pack].run.match(/scripts\/release\/notarize\.sh/g)?.length, 1, "single notarization per arch");
+    assert.match(steps[pack].run, /xcrun stapler staple "\$app"/);
+    assert.ok(steps.some((s) => s.run?.includes("check-sparkle.sh")));
+    assert.ok(steps.some((s) => s.run?.includes("check-packages.sh") && s.env.REQUIRE_STAPLE));
+    assert.ok(steps.some((s) => s.with?.name === (name === "sign-package" ? "release-symbols" : "intel-release-symbols")));
+  }
+});
+
+test("each identity is removed even on failure before any signed artifact upload", () => {
+  const imports = Object.values(jobs).filter((candidate) => candidate.steps?.some((s) => s.run?.includes(".github/release/signing.sh ")));
+  assert.equal(imports.length, 4);
+  for (const { steps } of imports) {
+    const setup = steps.findIndex((s) => s.run?.includes(".github/release/signing.sh "));
+    const cleanup = steps.findIndex((s) => s.run === ".github/release/signing.sh cleanup");
+    assert.ok(cleanup > setup);
+    assert.equal(steps[cleanup].if, "always()");
+    assert.ok(!steps.slice(setup, cleanup).some((s) => s.uses?.includes("upload-artifact")));
+  }
+});
+
+test("arm64 smoke jobs run in parallel after signing without downloading symbols", () => {
+  assert.equal(jobs["gpui-smoke"].env.GPUI_SMOKE_SCOPE, "carryover");
+  assert.equal(jobs["gpui-update-smoke"].env.GPUI_SMOKE_SCOPE, "updates");
+  for (const name of ["gpui-invariants", "gpui-smoke", "gpui-update-smoke"]) {
+    assert.deepEqual(jobs[name].needs, ["preflight", "sign-package"]);
+    assert.ok(jobs[name].steps.some((s) => s.uses?.includes("download-artifact") && s.with.name === "release-zip"));
+    assert.ok(!jobs[name].steps.some((s) => s.with?.name === "release-symbols"));
+  }
+  assert.match(jobs["intel-sign-package"].if, /needs.intel-build.outputs.engine == 'true'/);
+  assert.equal(jobs["intel-sign-package"].outputs.engine, "${{ needs.intel-build.outputs.engine }}");
+  assert.deepEqual(jobs["intel-launch"].needs, ["preflight", "intel-sign-package"]);
+  assert.equal(jobs["intel-launch"].if, "${{ needs.intel-sign-package.outputs.engine == 'true' }}");
+  assert.ok(jobs["intel-launch"].steps.some((s) => s.with?.name === "intel-release-zip"));
+});
+
+test("publish requires every primary gate or promotion, folds Intel in without blocking Apple Silicon, and downloads in parallel", () => {
+  const { publish } = jobs;
+  assert.equal(jobs["intel-publish"], undefined);
+  const gates = ["checks", "checks-macos", "sign-package", "gpui-invariants", "gpui-smoke", "gpui-update-smoke"];
+  for (const id of ["preflight", ...gates, "intel-sign-package", "intel-launch"]) assert.ok(publish.needs.includes(id));
+  const required = gates.map((id) => "needs." + id + ".result == 'success'").join(" && ");
+  assert.equal(publish.if, "${{ !cancelled() && needs.preflight.result == 'success' && ((" + required + ") || needs.preflight.outputs.promoted == 'true') }}");
+  const download = runStep("publish", "Download release artifacts in parallel");
+  assert.equal(download.env.SOURCE_RUN_ID, "${{ needs.preflight.outputs.source_run_id || github.run_id }}");
+  const intelStep = runStep("publish", "Publish the Intel app");
+  assert.equal(intelStep.if, "${{ (needs.intel-sign-package.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel == 'true') }}");
+  assert.equal(intelStep.env.ARDIA_ARCH, "x86_64");
+  assert.match(intelStep.run, /--dry-run/);
+});
+
+test("failed Intel dry runs report validation without claiming publication", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "intel-summary-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const summary = join(dir, "summary");
+  const report = runStep("publish", "Report missing Intel assets");
+  assert.equal(report.if, "${{ failure() && steps.publish-arm64.outcome == 'success' }}");
+  const result = spawnSync("bash", ["-ec", report.run], {
+    env: { DRY_RUN: "true", GITHUB_STEP_SUMMARY: summary },
+  });
+  assert.equal(result.status, 0);
+  assert.equal(readFileSync(summary, "utf8").trim(), "- Intel Mac validation failed. Apple Silicon validation succeeded.");
+});
+
+const repositoryShards = [1, 2, 3, 4].map((n) => `repository, vouch and stale tests (${n}/4)`);
+
+test("macOS release checks only reuse main coverage with all four repository shards", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "macos-coverage-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const output = join(dir, "output");
+  const script = runStep("preflight", "Check main push coverage for checks-macos").run;
+  const ghStub = 'gh() { if [[ "$*" == *"/jobs?"* ]]; then echo "$JOBS"; else echo 123; fi; }';
+  for (const omit of [...repositoryShards, ""]) {
+    const jobs = repositoryShards.filter((name) => name !== omit).join("\n");
+    writeFileSync(output, "");
+    const result = spawnSync("bash", ["-c", `${ghStub}\n${script}`], {
+      encoding: "utf8",
+      env: { ...process.env, RUNNER_TEMP: dir, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: "test/test", GITHUB_SHA: "test", JOBS: jobs },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(output, "utf8").trim(), `run=${Boolean(omit)}`, omit);
+  }
+});
+
+test("reusing main checks requires all repository shards and accepts skipped typecheck when prior main run passed", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "release-coverage-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const output = join(dir, "output");
+  const script = jobs.checks.steps[0].run;
+  const shards = repositoryShards.map((name) => `${name}\tsuccess`);
+  const full = ["typecheck and tests\tsuccess", ...shards];
+  const ghStub = [
+    'gh() {',
+    '  if [[ "$JOBS" == outage ]]; then return 1; fi',
+    '  if [[ "$*" == *"head_sha="* ]]; then echo 123; return 0; fi',
+    '  if [[ "$*" == *"per_page=15"* ]]; then printf "%s\\n" 123 122; return 0; fi',
+    '  if [[ "$*" == *"/runs/122/jobs"* ]]; then printf "%s\\n" "$PRIOR_JOBS"; return 0; fi',
+    '  printf "%s\\n" "$JOBS"',
+    '}',
+  ].join("\n");
+  for (const omit of [...full, "", "outage"]) {
+    writeFileSync(output, "");
+    const result = spawnSync("bash", ["-c", `${ghStub}\n${script}`], {
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: "test/test", GITHUB_SHA: "test", JOBS: omit === "outage" ? omit : full.filter((line) => line !== omit).join("\n"), PRIOR_JOBS: "" },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(output, "utf8").includes("covered=true"), !omit, omit);
+  }
+  writeFileSync(output, "");
+  const skippedWithPrior = spawnSync("bash", ["-c", `${ghStub}\n${script}`], {
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: "test/test", GITHUB_SHA: "test", JOBS: ["typecheck and tests\tskipped", ...shards].join("\n"), PRIOR_JOBS: "typecheck and tests\tsuccess" },
+  });
+  assert.equal(skippedWithPrior.status, 0, skippedWithPrior.stderr);
+  assert.equal(readFileSync(output, "utf8").includes("covered=true"), true, "skipped code check covered by prior main run");
+  writeFileSync(output, "");
+  const skippedNoPrior = spawnSync("bash", ["-c", `${ghStub}\n${script}`], {
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: "test/test", GITHUB_SHA: "test", JOBS: ["typecheck and tests\tskipped", ...shards].join("\n"), PRIOR_JOBS: "typecheck and tests\tfailure" },
+  });
+  assert.equal(skippedNoPrior.status, 0, skippedNoPrior.stderr);
+  assert.equal(readFileSync(output, "utf8").includes("covered=true"), false, "skipped code check refused without passing prior run");
 });

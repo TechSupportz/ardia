@@ -17,6 +17,7 @@ export type MenuInput = {
   blockedRequests: number;
   isDefaultBrowser?: boolean;
   canOfferDefaultBrowser?: boolean;
+  canOpenInApp?: boolean;
   translationLanguageName?: string | null;
   siteKnown?: boolean;
 };
@@ -43,10 +44,20 @@ export type MenuModel = {
   blockersEnabled: boolean;
   siteSwitches: boolean;
   blockedCount: string | null;
+  offersOpenInApp: boolean;
   offersDefaultBrowser: boolean;
 };
 
 export const zoomPercent = (zoom: number) => `${Math.round(zoom * 100)}%`;
+
+export function nextZoomLevel(zoom: number, levels: readonly number[], direction: -1 | 1): number | undefined {
+  if (direction === 1) return levels.find((level) => level > zoom + 0.001);
+  for (let i = levels.length - 1; i >= 0; i--) {
+    const level = levels[i]!;
+    if (level < zoom - 0.001) return level;
+  }
+  return undefined;
+}
 
 export function nightShadeIsOn(mode: NightShadeMode, systemDark: boolean): boolean {
   if (mode === "always") return true;
@@ -82,6 +93,7 @@ export function menuModel(input: MenuInput): MenuModel {
     blockersEnabled: input.blockersEnabled,
     siteSwitches: isWebPage && (input.siteKnown ?? true),
     blockedCount: input.blockersEnabled && input.blockedRequests > 0 ? grouped(input.blockedRequests) : null,
+    offersOpenInApp: isWebPage && Boolean(input.canOpenInApp),
     offersDefaultBrowser: (input.canOfferDefaultBrowser ?? true) && !input.isDefaultBrowser,
   };
 }

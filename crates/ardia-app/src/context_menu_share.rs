@@ -1,3 +1,17 @@
+#[cfg(target_os = "macos")]
+#[path = "context_menu_share/macos.rs"]
+mod platform;
+#[cfg(not(target_os = "macos"))]
+#[path = "context_menu_share/other.rs"]
+mod platform;
+
+#[cfg(unix)]
+#[path = "context_menu_share/unix.rs"]
+mod staging;
+#[cfg(not(unix))]
+#[path = "context_menu_share/non_unix.rs"]
+mod staging;
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
@@ -7,12 +21,14 @@ use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
 
+pub use staging::staged_image;
+use staging::{copy_staged, private_dir};
+
 pub const KEPT_SHARES: usize = 10;
 pub const SHARED_IMAGE_LIFETIME: Duration = Duration::from_secs(3600);
 pub const LARGEST_SHARED_IMAGE: usize = 32 * 1024 * 1024;
 pub const STAGING_PREFIX: &str = "Ardia Share Staging ";
 const ROOT_NAME: &str = "Ardia Shared Images";
-const LONGEST_NAME: usize = 80;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shared {
@@ -60,33 +76,6 @@ pub fn clean_link_title(title: Option<&str>, url: &str) -> Option<String> {
     } else {
         ardia_state::omnibox::url::clean_url(&one_line)
     })
-}
-
-#[cfg(not(unix))]
-pub fn staged_image(path: Option<&str>) -> Option<PathBuf> {
-    let _ = path;
-    None
-}
-
-#[cfg(unix)]
-pub fn staged_image(path: Option<&str>) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    let path = PathBuf::from(path?);
-    let parent = path.parent().filter(|_| path.is_absolute())?;
-    let staging = format!("{STAGING_PREFIX}{}", std::process::id());
-    if parent.file_name()?.to_str()? != staging {
-        return None;
-    }
-    let dir = std::fs::symlink_metadata(parent).ok()?;
-    let file = std::fs::symlink_metadata(&path).ok()?;
-    let private = |meta: &std::fs::Metadata| meta.mode() & 0o077 == 0 && meta.uid() == dir.uid();
-    (dir.is_dir()
-        && private(&dir)
-        && file.is_file()
-        && private(&file)
-        && file.len() > 0
-        && file.len() <= LARGEST_SHARED_IMAGE as u64)
-        .then_some(path)
 }
 
 pub fn plan(share: &Value, page_url: &str, page_title: &str) -> Option<SharePlan> {
@@ -139,66 +128,7 @@ pub fn image_name(source: Option<&str>, mime: &str) -> String {
     format!("{stem}.{}", extension(mime))
 }
 
-pub fn file_stem(source: Option<&str>) -> Option<String> {
-    source
-        .and_then(|source| url::Url::parse(source).ok())
-        .and_then(|url| {
-            url.path_segments()
-                .and_then(|mut segments| segments.next_back().map(str::to_owned))
-        })
-        .map(|last| {
-            let decoded = percent_decoded(&last);
-            let stem = match decoded.rfind('.') {
-                Some(dot) if dot > 0 => decoded[..dot].to_owned(),
-                _ => decoded,
-            };
-            stem.chars()
-                .map(|c| {
-                    if c == ':' || c == '/' || c == '\\' || c.is_control() {
-                        '-'
-                    } else {
-                        c
-                    }
-                })
-                .collect::<String>()
-                .trim()
-                .trim_start_matches('.')
-                .chars()
-                .take(LONGEST_NAME)
-                .collect::<String>()
-        })
-        .filter(|stem| !stem.is_empty())
-}
-
-fn percent_decoded(text: &str) -> String {
-    let escaped = text.replace('+', "%2B").replace('&', "%26");
-    url::form_urlencoded::parse(format!("x={escaped}").as_bytes())
-        .next()
-        .map(|(_, value)| value.into_owned())
-        .unwrap_or_else(|| text.to_owned())
-}
-
-#[cfg(not(unix))]
-fn private_dir(path: &Path) -> bool {
-    let _ = path;
-    false
-}
-
-#[cfg(unix)]
-fn private_dir(path: &Path) -> bool {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .is_err()
-    {
-        return false;
-    }
-    std::fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.is_dir() && !meta.file_type().is_symlink() && meta.permissions().mode() & 0o077 == 0
-    })
-}
+pub use ardia_webkit::context_menu::file_stem;
 
 fn share_folders(own: &Path) -> Vec<(SystemTime, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(own) else {
@@ -279,66 +209,6 @@ fn move_into(own: &Path, staged: &Path, mime: &str, source: Option<&str>) -> Opt
         return None;
     }
     Some(file)
-}
-
-#[cfg(not(unix))]
-fn copy_staged(staged: &Path, file: &Path, limit: u64) -> bool {
-    let _ = (staged, file, limit);
-    false
-}
-
-#[cfg(unix)]
-fn copy_staged(staged: &Path, file: &Path, limit: u64) -> bool {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let crate::opened_file::Opened::File(from, meta) =
-        crate::opened_file::open(staged, crate::opened_file::Links::Refuse)
-    else {
-        return false;
-    };
-    let mine = meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o077 == 0;
-    if !meta.is_file() || !mine || meta.len() == 0 || meta.len() > limit {
-        return false;
-    }
-    if let Some(cloned) = clone_checked(&from, file, limit) {
-        return cloned;
-    }
-    let Ok(mut out) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)
-    else {
-        return false;
-    };
-    std::io::copy(
-        &mut std::io::Read::take(from, limit.saturating_add(1)),
-        &mut out,
-    )
-    .is_ok_and(|copied| copied > 0 && copied <= limit)
-}
-
-#[cfg(target_os = "macos")]
-fn clone_checked(from: &std::fs::File, file: &Path, limit: u64) -> Option<bool> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::AsRawFd;
-    let folder = std::fs::File::open(file.parent()?).ok()?;
-    let name = std::ffi::CString::new(file.file_name()?.as_bytes()).ok()?;
-    let cloned =
-        unsafe { libc::fclonefileat(from.as_raw_fd(), folder.as_raw_fd(), name.as_ptr(), 0) };
-    if cloned != 0 {
-        return None;
-    }
-    let fits = std::fs::symlink_metadata(file)
-        .is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= limit);
-    if !fits {
-        let _ = std::fs::remove_file(file);
-    }
-    Some(fits)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn clone_checked(_: &std::fs::File, _: &Path, _: u64) -> Option<bool> {
-    None
 }
 
 fn remove_shared_file(file: &Path) {
@@ -494,64 +364,6 @@ impl AppCoordinator {
             }
             ardia_telemetry::counts::count("context_menu_shares_failed");
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn show_share_picker(
-        &self,
-        tab: &ardia_state::TabId,
-        item: Shared,
-        point: Option<(f64, f64)>,
-        file: Option<&Path>,
-    ) -> bool {
-        use ardia_engine::macos::dialogs::{ShareItem, share_from_page};
-        let anchor = self
-            .window_of(tab)
-            .and_then(|window| self.engine_window(&window))
-            .and_then(|window| self.engine()?.window_host_view(window).ok());
-        let Some(anchor) = anchor else {
-            return false;
-        };
-        let items = [match item {
-            Shared::Text(text) => ShareItem::Text(text),
-            Shared::Url { url, title } => ShareItem::Titled { url, title },
-            Shared::Image { .. } => return false,
-        }];
-        let shown = match point {
-            Some((x, y)) => share_from_page(
-                &items,
-                &anchor,
-                ardia_engine::Rect::new(x - 1.0, y - 1.0, 2.0, 2.0),
-                true,
-                file,
-            ),
-            None => share_from_page(
-                &items,
-                &anchor,
-                ardia_engine::Rect::new(0.0, 0.0, 1.0, 1.0),
-                false,
-                file,
-            ),
-        };
-        match shown {
-            Ok(()) => true,
-            Err(problem) => {
-                log::warn!("the share sheet didn't open: {problem}");
-                false
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn show_share_picker(
-        &self,
-        tab: &ardia_state::TabId,
-        item: Shared,
-        point: Option<(f64, f64)>,
-        file: Option<&Path>,
-    ) -> bool {
-        let _ = (tab, item, point, file);
-        false
     }
 }
 
@@ -798,17 +610,16 @@ mod tests {
         assert!(keep.exists());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_staged_image_is_cloned_from_the_checked_file_not_copied() {
         let root = tempfile::tempdir().expect("a scratch dir");
         let staged = stage(&[7; 4096]);
         let from = std::fs::File::open(&staged).unwrap();
         let file = root.path().join("shared.png");
-        assert_eq!(clone_checked(&from, &file, 1 << 20), Some(true));
+        assert_eq!(platform::clone_checked(&from, &file, 1 << 20), Some(true));
         assert_eq!(std::fs::read(&file).unwrap(), vec![7; 4096]);
         let too_small = root.path().join("over.png");
-        assert_eq!(clone_checked(&from, &too_small, 16), Some(false));
+        assert_eq!(platform::clone_checked(&from, &too_small, 16), Some(false));
         assert!(!too_small.exists(), "a clone past the limit is removed");
         let _ = std::fs::remove_file(&staged);
     }
@@ -857,13 +668,7 @@ mod tests {
     #[test]
     fn a_share_whose_picker_never_opens_leaves_no_image_behind() {
         use base64::Engine as _;
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(
             ardia_state::ids::IdGen::with_launch("share"),
         ));
         let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =

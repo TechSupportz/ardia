@@ -240,6 +240,11 @@ fn the_synthesized_extension_covers_worlds_timing_frames_and_live_style_updates(
         .synthesize("p", "Sink", Some(&config()))
         .into_iter()
         .collect();
+    assert!(
+        files
+            .keys()
+            .all(|path| { path.split('/').all(|part| !part.starts_with('_')) })
+    );
     let manifest: Value = serde_json::from_str(&files["manifest.json"]).unwrap();
     let entries = manifest["content_scripts"].as_array().unwrap();
     assert_eq!(
@@ -266,8 +271,8 @@ fn the_synthesized_extension_covers_worlds_timing_frames_and_live_style_updates(
         manifest["background"]["service_worker"],
         bridge_shim::WORKER_FILE
     );
-    assert!(files[bridge_shim::WORKER_FILE].contains("/__ardia/background.js"));
-    assert!(files[bridge_shim::WORKER_FILE].contains("/__ardia/styles.js"));
+    assert!(files[bridge_shim::WORKER_FILE].contains("/ardia_bridge/background.js"));
+    assert!(files[bridge_shim::WORKER_FILE].contains("/ardia_bridge/styles.js"));
     assert_eq!(
         manifest["permissions"],
         json!(["scripting", "webNavigation"])
@@ -358,7 +363,7 @@ fn bundled_extensions_get_the_bridge_without_exposing_its_secret() {
         bridge_shim::WORKER_BESIDE
     );
     let worker = std::fs::read_to_string(ext.join(bridge_shim::WORKER_BESIDE)).unwrap();
-    assert!(worker.contains("/__ardia/background.js") && worker.contains("/bg.js"));
+    assert!(worker.contains("/ardia_bridge/background.js") && worker.contains("/bg.js"));
     let scripts = manifest["content_scripts"].as_array().unwrap();
     assert_eq!(scripts[0]["js"][0], bridge_shim::CONTENT_FILE);
     assert_eq!(scripts[1]["js"], json!(["m.js"]));
@@ -387,12 +392,12 @@ fn bundled_extensions_get_the_bridge_without_exposing_its_secret() {
             .unwrap();
     assert!(bridge_shim::patch_manifest(&mut v2, "p", "companion").is_err());
     assert!(bridge_shim::glob_matches(
-        "__ardia/*",
-        "__ardia/background.js"
+        "ardia_bridge/*",
+        "ardia_bridge/background.js"
     ));
     assert!(!bridge_shim::glob_matches(
         "images/*",
-        "__ardia/background.js"
+        "ardia_bridge/background.js"
     ));
 }
 
@@ -560,4 +565,65 @@ fn a_stopped_generation_never_puts_its_theme_back() {
     );
     assert!(themes.set_base("p", Some(2), "look", Some(look)));
     assert!(themes.applied().is_some());
+}
+
+#[test]
+fn style_only_themes_follow_the_mode_and_validate_at_the_plugin_boundary() {
+    let spec = json!({
+        "mode":"dark", "metrics":{"rowGap":5}, "type":{"sizes":{"body":14}},
+        "motion":{"responseScale":0.8}, "spacingScale":1.1
+    });
+    let mut declaration = spec.clone();
+    declaration["id"] = json!("density");
+    declaration["name"] = json!("Density");
+    let text = json!({
+        "manifest":3, "id":"density", "name":"Density", "version":"1.0.0",
+        "capabilities":{"theme":true,"uiOverrides":true},
+        "contributes":{"themes":[declaration]}
+    })
+    .to_string();
+    let manifest = super::manifest::parse(&text).unwrap();
+    let overrides = PluginThemes::from_contributions(&manifest.contributions.themes);
+    let themes = Themes::new(Arc::new(|_| {}));
+    assert!(themes.replace("density", None, overrides));
+    assert_eq!(
+        themes.applied(),
+        Some(parse_override(&spec).unwrap().for_mode(true))
+    );
+    assert!(themes.set_dark(false));
+    assert!(themes.applied().is_none());
+    assert!(themes.set_dark(true));
+    assert!(themes.clear("density"));
+    assert!(themes.applied().is_none());
+    for invalid in [
+        json!({"spacingScale":0}),
+        json!({"motion":{"responseScale":0}}),
+        json!({"motion":{"dampingScale":10}}),
+        json!({"motion":{"unknown":1}}),
+        json!({"metrics":{"rowHeight":300}}),
+        json!({"layout":{"hide":["unknown"]}}),
+    ] {
+        assert!(parse_override(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn literal_site_themes_beat_wildcards_in_either_order() {
+    let exact = parse_override(&json!({"spacingScale":1.1})).unwrap();
+    let wildcard = parse_override(&json!({"spacingScale":0.8})).unwrap();
+    let mut themes = PluginThemes::default();
+    themes
+        .sites
+        .push(("example.org".into(), "site".into(), exact.clone()));
+    themes
+        .sites
+        .push(("*.example.org".into(), "all".into(), wildcard.clone()));
+    for _ in 0..2 {
+        assert_eq!(themes.for_host(Some("example.org"), true), vec![&exact]);
+        assert_eq!(
+            themes.for_host(Some("docs.example.org"), true),
+            vec![&wildcard]
+        );
+        themes.sites.reverse();
+    }
 }

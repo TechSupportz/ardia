@@ -93,6 +93,7 @@ fn check_bookmark_tree(label: &str, root: &BookmarkNode) -> Result<(), String> {
     check_dates(label, root)
 }
 
+#[cfg(target_os = "macos")]
 fn check_history_entries(label: &str, entries: &[HistoryEntry]) -> Result<(), String> {
     for (idx, entry) in entries.iter().enumerate() {
         check_timestamp(&format!("{label}[{idx}]"), entry.last_visit_ms)?;
@@ -594,13 +595,7 @@ fn build_deep_safari_bookmarks_plist(depth: usize) -> Vec<u8> {
 fn coordinator_with_engine(
     setup: impl FnOnce(&ardia_engine::MockBrowserEngine),
 ) -> Arc<AppCoordinator> {
-    let store = Arc::new(ardia_state::BrowserStore::in_memory(
-        ardia_state::BrowserState::from_session(
-            ardia_state::persistence::session::SessionData::fresh(
-                ardia_state::persistence::session::LoadOptions::default(),
-            ),
-            1_795_000_000_000,
-        ),
+    let store = Arc::new(crate::test_fixtures::fresh_store(
         ardia_state::ids::IdGen::with_launch("adv"),
     ));
     let mock = Arc::new(ardia_engine::MockBrowserEngine::started());

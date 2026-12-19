@@ -15,6 +15,7 @@ import com.ardia.phone.InsetsLab
 import com.ardia.phone.JsProfiler
 import com.ardia.phone.LaunchSplash
 import com.ardia.phone.LookBudget
+import com.ardia.phone.LinkKey
 import com.ardia.phone.PhoneSystemLinks
 import com.ardia.phone.PictureInPicture
 import com.ardia.phone.ReactBack
@@ -46,6 +47,7 @@ class BrowserActivity : ReactActivity() {
         InsetsLab.watch(this)
         InsetHold.install(this)
         SystemBars.apply(window)
+        PhoneSystemLinks.trustLinksSignedWith(LinkKey.of(this))
         PhoneSystemLinks.activityStarted(intent, restored = savedInstanceState != null)
         if (savedInstanceState == null) TalkLab.startIfAsked(this)
         AppIcons.markTask(this)
@@ -111,6 +113,7 @@ class BrowserActivity : ReactActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        PhoneSystemLinks.trustLinksSignedWith(LinkKey.of(this))
         PhoneSystemLinks.receive(intent)
         TalkLab.startIfAsked(this)
     }

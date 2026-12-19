@@ -8,12 +8,28 @@ use ardia_state::{BrowserState, ProfileId, TabId};
 
 use crate::coordinator::AppCoordinator;
 
+mod folders;
+
+#[cfg(test)]
+use folders::dir_identity_match;
+pub(crate) use folders::{ContainerWork, folder_known_missing, same_folder, same_profile_folder};
+
 pub const CHECK_EVERY_MS: Millis = 60_000;
 pub const RELEASE_EVERY_MS: Millis = 60_000;
 const SETTLE: Duration = Duration::from_secs(5);
 const PERSONAL: &str = "";
 
 impl crate::coordinator::Bridge {
+    fn loaded_idle_candidates(&self, state: &BrowserState) -> HashSet<String> {
+        state
+            .profiles
+            .keys()
+            .filter(|profile| self.profiles.engine_of(profile).is_some())
+            .map(|profile| crate::reconcile::canonical_profile_folder(state, profile))
+            .filter(|folder| unloadable(folder))
+            .collect()
+    }
+
     pub(crate) fn forget_native_profile(&mut self, profile: &ProfileId) {
         self.profiles.forget(profile);
         self.profile_keys.remove(profile);
@@ -80,7 +96,7 @@ pub fn engine_profile_count(state: &BrowserState) -> usize {
 
 #[derive(Debug, Default)]
 pub struct IdleProfiles {
-    idle_since: HashMap<String, Millis>,
+    pub(crate) idle_since: HashMap<String, Millis>,
     shown: HashSet<String>,
 }
 
@@ -160,71 +176,6 @@ pub enum UnloadOutcome {
     Settling,
 }
 
-fn single_folder_component(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
-}
-
-#[cfg(unix)]
-fn dir_identity_match(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(meta_a), Ok(meta_b)) => {
-            Some(meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino())
-        }
-        (Ok(_), Err(err)) | (Err(err), Ok(_)) if err.kind() == std::io::ErrorKind::NotFound => {
-            Some(false)
-        }
-        _ => None,
-    }
-}
-
-#[cfg(not(unix))]
-fn dir_identity_match(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => Some(ca == cb),
-        (Ok(_), Err(err)) | (Err(err), Ok(_)) if err.kind() == std::io::ErrorKind::NotFound => {
-            Some(false)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn same_folder(
-    a: &str,
-    b: &str,
-    engine: Option<&dyn ardia_engine::BrowserEngine>,
-) -> bool {
-    if a == b {
-        return true;
-    }
-    if single_folder_component(a)
-        && single_folder_component(b)
-        && let Some(user_data_dir) = engine
-            .and_then(|engine| engine.default_profile().ok().map(|id| (engine, id)))
-            .and_then(|(engine, id)| engine.profile_info(id).ok())
-            .and_then(|info| {
-                std::path::Path::new(&info.path)
-                    .parent()
-                    .filter(|dir| dir.is_absolute())
-                    .map(std::path::Path::to_path_buf)
-            })
-        && let Some(same) = dir_identity_match(&user_data_dir.join(a), &user_data_dir.join(b))
-    {
-        return same;
-    }
-    a.eq_ignore_ascii_case(b)
-}
-
-pub(crate) fn same_profile_folder(
-    state: &BrowserState,
-    other: &ProfileId,
-    folder: &str,
-    engine: Option<&dyn ardia_engine::BrowserEngine>,
-) -> bool {
-    let other_folder = crate::reconcile::canonical_profile_folder(state, other);
-    same_folder(&other_folder, folder, engine)
-}
-
 impl AppCoordinator {
     fn engine_ids_of(
         &self,
@@ -237,15 +188,6 @@ impl AppCoordinator {
             .keys()
             .filter(|profile| crate::reconcile::canonical_profile_folder(state, profile) == folder)
             .filter_map(|profile| self.engine_profile(profile).map(|id| (profile.clone(), id)))
-            .collect()
-    }
-
-    fn loaded_engine_profiles(&self, state: &BrowserState) -> HashSet<String> {
-        state
-            .profiles
-            .keys()
-            .filter(|profile| self.engine_profile(profile).is_some())
-            .map(|profile| crate::reconcile::canonical_profile_folder(state, profile))
             .collect()
     }
 
@@ -346,17 +288,13 @@ impl AppCoordinator {
         if engine_profile_count(state) < 2 {
             return;
         }
-        let loaded: HashSet<String> = self
-            .loaded_engine_profiles(state)
-            .into_iter()
-            .filter(|folder| unloadable(folder))
-            .collect();
         let shown = shown_engine_profiles(state);
         let held = cli_held_engine_profiles(state);
         let mut in_use = shown.clone();
         in_use.extend(held.iter().cloned());
         let due = {
             let mut bridge = self.bridge.lock();
+            let loaded = bridge.loaded_idle_candidates(state);
             let book = &mut bridge.lifecycle.profiles;
             book.kept_for_cli.retain(|folder| held.contains(folder));
             for folder in &held {
@@ -390,20 +328,17 @@ impl AppCoordinator {
             return Some("ownWindow");
         }
         let bridge = self.bridge.lock();
-        if bridge.pending_restores.contains_key(tab) || bridge.closing_rows.contains(tab) {
+        let runtime = bridge.runtime(tab);
+        if runtime.engine.pending_restore.is_some() || runtime.closing {
             return Some("moving");
         }
-        if bridge
-            .media_access
-            .get(tab)
-            .is_some_and(|access| access.camera || access.microphone || access.screen)
-        {
+        if runtime.capturing() {
             return Some("capture");
         }
         if bridge.media.book.pip_open.contains(tab) {
             return Some("pictureInPicture");
         }
-        if bridge.devtools_open.contains(tab) {
+        if runtime.engine.devtools_open {
             return Some("devTools");
         }
         None
@@ -418,16 +353,18 @@ impl AppCoordinator {
         let folder = crate::reconcile::chromium_profile_folder(folder);
         let state = self.store().snapshot();
         let delay = profile_unload_delay(&state.settings);
-        let in_use = profiles_in_use(&state).contains(&folder);
-        let due = self
-            .bridge
-            .lock()
-            .lifecycle
-            .profiles
-            .idle
-            .due(&folder, now, delay);
-        if !unloadable(&folder) || in_use || !due {
+        let in_use = profiles_in_use(&state);
+        if !unloadable(&folder) || in_use.contains(&folder) {
             return UnloadOutcome::Busy("notDue".into());
+        }
+        {
+            let bridge = self.bridge.lock();
+            let lifecycle = &bridge.lifecycle;
+            if !lifecycle.profiles.idle.due(&folder, now, delay)
+                || lifecycle.profile_visited_since_wake(&folder)
+            {
+                return UnloadOutcome::Busy("notDue".into());
+            }
         }
         let Some(engine) = self.engine().filter(|engine| engine.is_started()) else {
             return UnloadOutcome::Busy("profile".into());
@@ -536,6 +473,7 @@ impl AppCoordinator {
             .unloaded
             .insert(folder);
         ardia_telemetry::counts::count("profiles_unloaded");
+        self.schedule_memory_trim();
         log::info!("an idle profile was unloaded to save memory");
         UnloadOutcome::Unloaded
     }
@@ -578,6 +516,130 @@ impl AppCoordinator {
             });
         }
         self.mark_dirty();
+    }
+
+    pub(crate) fn container_data(
+        &self,
+        state: &BrowserState,
+        profile: &ProfileId,
+        container: &ardia_state::ContainerId,
+    ) -> crate::coordinator::ContainerData {
+        crate::coordinator::ContainerData {
+            folder: crate::reconcile::canonical_profile_folder(state, profile),
+            engine_profile: self.engine_profile(profile),
+            container: container.clone(),
+            tabs: state
+                .tabs
+                .values()
+                .filter(|tab| {
+                    tab.profile_id == *profile && tab.container_id.as_ref() == Some(container)
+                })
+                .map(|tab| tab.id.clone())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn delete_container_data(&self, container: crate::coordinator::ContainerData) {
+        let crate::coordinator::ContainerData {
+            container,
+            folder,
+            engine_profile,
+            tabs,
+        } = container;
+        if let (Some(engine), true) = (self.engine(), !tabs.is_empty()) {
+            for tab in tabs {
+                if let Some(engine_tab) = self.engine_tab(&tab) {
+                    self.retire_engine_tab(&tab, engine_tab, &engine);
+                }
+            }
+        }
+        drop(self.container_work(ContainerWork::Delete, folder, engine_profile, container));
+    }
+
+    pub(crate) fn container_work(
+        &self,
+        work: ContainerWork,
+        folder: String,
+        engine_profile: Option<EngineProfileId>,
+        container: ardia_state::ContainerId,
+    ) -> futures::channel::oneshot::Receiver<bool> {
+        let (answer, reply) = futures::channel::oneshot::channel();
+        let Some(engine) = self.engine() else {
+            let _ = answer.send(false);
+            return reply;
+        };
+        if engine_profile.is_none() && folder_known_missing(engine.as_ref(), &folder) {
+            let _ = answer.send(true);
+            return reply;
+        }
+        let me = self.weak();
+        self.spawn(async move {
+            let cleanup_only = engine_profile.is_none();
+            let loaded = match engine_profile {
+                Some(profile) => Ok(profile),
+                None => engine.load_profile(&folder).await,
+            };
+            let engine_profile = match loaded {
+                Ok(engine_profile) => engine_profile,
+                Err(problem) => {
+                    log::warn!("a container's profile couldn't be opened: {problem}");
+                    let _ = answer.send(false);
+                    return;
+                }
+            };
+            let done = match work {
+                ContainerWork::Clear => {
+                    engine
+                        .clear_container(
+                            engine_profile,
+                            container.as_str(),
+                            &[
+                                ardia_engine::BrowsingDataKind::SiteData,
+                                ardia_engine::BrowsingDataKind::Cache,
+                            ],
+                            None,
+                            None,
+                        )
+                        .await
+                }
+                ContainerWork::Delete => {
+                    engine
+                        .delete_container(engine_profile, container.as_str())
+                        .await
+                }
+            };
+            if let Err(problem) = &done {
+                log::warn!("container {work:?} failed: {problem}");
+            }
+            if cleanup_only && let Some(me) = me.upgrade() {
+                me.leave_to_idle_sweep(folder, engine_profile);
+            }
+            let _ = answer.send(done.is_ok());
+        });
+        reply
+    }
+
+    pub(crate) fn leave_to_idle_sweep(&self, folder: String, engine_profile: EngineProfileId) {
+        if !unloadable(&folder) {
+            return;
+        }
+        let orphaned = {
+            let mut bridge = self.bridge.lock();
+            if bridge.profiles.iter().any(|(_, id)| id == engine_profile) {
+                false
+            } else {
+                bridge
+                    .lifecycle
+                    .profiles
+                    .orphaned
+                    .insert(folder.clone(), engine_profile);
+                bridge.lifecycle.profiles.had_pages.insert(folder);
+                true
+            }
+        };
+        if orphaned {
+            self.wake_lifecycle();
+        }
     }
 
     pub(crate) fn delete_engine_profile(&self, engine_profile: EngineProfileId) {
@@ -1117,6 +1179,8 @@ mod tests {
     #[test]
     fn unload_delay_eligibility_and_idle_tracking() {
         let mut settings = Settings::default();
+        assert_eq!(profile_unload_delay(&settings), Some(15 * 60_000));
+        settings.unload_profiles_after = UnloadProfilesAfter::Never;
         assert_eq!(profile_unload_delay(&settings), None);
         settings.unload_profiles_after = UnloadProfilesAfter::FifteenMinutes;
         assert_eq!(profile_unload_delay(&settings), Some(15 * 60_000));
@@ -1149,6 +1213,63 @@ mod tests {
         );
         assert!(idle.ready(&loaded, &set(&[]), 11 * 60_000, None).is_empty());
         assert!(!idle.due("work", 11 * 60_000, delay));
+    }
+
+    #[test]
+    fn the_last_profile_stays_warm_until_the_default_idle_timeout_even_at_normal_pressure() {
+        let _scope = ControlScope::isolated();
+        let h = Harness::new(0);
+        let work = h.create_profile("Work");
+        h.pump();
+        let app = h.app();
+        let engine = app.resolve_profile(&work).unwrap();
+        let state = h.snap();
+        let folder = h.canonical(&work);
+        let in_use = profiles_in_use(&state);
+        let left = 1_000_000;
+        {
+            let mut bridge = app.bridge.lock();
+            bridge.lifecycle.system = Some(crate::system_state::SystemState::default());
+            let idle = &mut bridge.lifecycle.profiles.idle;
+            idle.note_shown(&HashSet::from([folder]), left - 1);
+            idle.note_shown(&in_use, left);
+        }
+        let due = left + 15 * 60_000;
+        app.check_idle_profiles(&state, due - 1);
+        assert_eq!(h.ep(&work), Some(engine));
+        app.check_idle_profiles(&state, due);
+        assert!(h.ep(&work).is_none() && !h.alive(engine));
+    }
+
+    #[test]
+    fn a_pending_unload_respects_a_return_visit_and_the_new_idle_deadline() {
+        let _scope = ControlScope::isolated();
+        let h = Harness::new(0);
+        let work = h.create_profile("Work");
+        h.enable_unload();
+        h.pump();
+        let app = h.app();
+        assert!(app.resolve_profile(&work).is_some());
+        let folder = h.canonical(&work);
+        let work_only = HashSet::from([folder.clone()]);
+        let in_use = profiles_in_use(&h.snap());
+        {
+            let mut bridge = app.bridge.lock();
+            let idle = &mut bridge.lifecycle.profiles.idle;
+            idle.note_shown(&work_only, 0);
+            idle.note_shown(&in_use, 1);
+            idle.note_shown(&work_only, 1 + FIVE_MIN);
+            idle.note_shown(&in_use, 2 + FIVE_MIN);
+        }
+        assert_eq!(
+            h.unload_idle(&folder, 3 + FIVE_MIN, true),
+            UnloadOutcome::Busy("notDue".into())
+        );
+        assert!(h.ep(&work).is_some());
+        assert_eq!(
+            h.unload_idle(&folder, 2 + 2 * FIVE_MIN, true),
+            UnloadOutcome::Unloaded
+        );
     }
 
     #[test]
@@ -1514,7 +1635,7 @@ mod tests {
         app.bridge
             .lock()
             .new_tab_pages
-            .set_list(work.clone(), vec![cand], now_ms());
+            .set_list(work.clone(), vec![cand]);
         assert_eq!(
             app.new_tab_page_choice(&h.window).url.as_deref(),
             Some(ext_url)
@@ -1600,7 +1721,7 @@ mod tests {
         let third_ep = h.ep(&third).unwrap();
         let pending = h.new_tab(&third, "about:blank", None);
         h.world.engine.gate().hold_services(&["ac_extensions_list"]);
-        app.bridge.lock().new_tab_pages.forget_profile(&third);
+        let _ = app.bridge.lock().new_tab_pages.forget_profile(&third);
         app.settle_new_tab_page(&h.window, &pending);
         assert!(app.bridge.lock().new_tab_pages.has_waiter(&third));
         app.forget_engine_profile(third_ep);
@@ -1610,6 +1731,68 @@ mod tests {
         let _ = app.resolve_profile(&third);
         h.pump();
         assert!(ext_calls.load(Ordering::SeqCst) > before);
+    }
+
+    #[test]
+    fn a_waiting_new_tab_opens_its_extension_override_after_engine_profile_recovery() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let h = Harness::new(0);
+        let app = h.app();
+        app.dispatch_action(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("newTabOpens", "page"),
+            from_sync: false,
+        })
+        .unwrap();
+        let folders = tempfile::tempdir().expect("folders");
+        let dial = folders.path().join("dial");
+        std::fs::create_dir_all(&dial).expect("dir");
+        std::fs::write(
+            dial.join("manifest.json"),
+            json!({
+                "name": "Speed Dial",
+                "version": "1",
+                "chrome_url_overrides": { "newtab": "dial.html" }
+            })
+            .to_string(),
+        )
+        .expect("manifest");
+        let ext_id = "imfeikbeimbfpmgfkkmjekabdehiiajc";
+        let expected_url = format!("chrome-extension://{ext_id}/dial.html");
+        h.count_service(
+            "ac_extensions_list",
+            json!({
+                "extensions": [{
+                    "id": ext_id,
+                    "name": "Speed Dial",
+                    "enabled": true,
+                    "path": dial.to_string_lossy(),
+                }]
+            }),
+        );
+        let third = h.create_profile("Third");
+        h.switch(&third);
+        h.pump();
+        let third_ep = h.ep(&third).unwrap();
+        let pending = h.new_tab(&third, "", None);
+        h.world.engine.gate().hold_services(&["ac_extensions_list"]);
+        let _ = app.bridge.lock().new_tab_pages.forget_profile(&third);
+        app.settle_new_tab_page(&h.window, &pending);
+        assert!(app.bridge.lock().new_tab_pages.has_waiter(&third));
+        app.forget_engine_profile(third_ep);
+        assert!(app.bridge.lock().new_tab_pages.has_waiter(&third));
+        h.world.engine.gate().stop_holding();
+        let _ = app.resolve_profile(&third);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.snap().tabs[&pending].url != expected_url {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for extension override after profile recovery"
+            );
+            h.pump();
+            app.poll_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(h.snap().tabs[&pending].live.new_tab_home.is_some());
     }
 
     #[test]

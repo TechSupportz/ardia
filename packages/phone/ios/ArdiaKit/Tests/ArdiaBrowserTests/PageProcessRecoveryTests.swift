@@ -217,6 +217,62 @@ import Testing
     #expect(recovery.loadFinished(at: 0) == nil)
     #expect(recovery.processEnded(shown: true, at: 0) == .reload)
   }
+
+  @Test func onlyGoneAndFailedProcessOutcomesClearFullscreen() {
+    #expect(PageProcessOutcome.gone.clearsFullscreen)
+    #expect(PageProcessOutcome.failed.clearsFullscreen)
+    #expect(!PageProcessOutcome.recovered.clearsFullscreen)
+  }
+
+  @Test func recoveryCompletionDoesNotClearActiveFullscreen() {
+    var recovery = PageProcessRecovery()
+    var fullscreen = PageFullscreenState()
+    #expect(recovery.processEnded(shown: true, at: 0) == .reload)
+    recovery.reloadStarted()
+    let entered = fullscreen.update(active: true, isPrivate: false)
+    #expect(entered == PageFullscreenState.Transition(isFullscreen: true, countsEntry: true))
+    #expect(fullscreen.isFullscreen)
+
+    let outcome = recovery.loadFinished(at: 1)
+    #expect(outcome == .recovered)
+    let clearedByRecovered = fullscreen.handleProcessOutcome(outcome!)
+    #expect(!clearedByRecovered)
+    #expect(fullscreen.isFullscreen)
+
+    let clearedByGone = fullscreen.handleProcessOutcome(.gone)
+    #expect(clearedByGone)
+    #expect(!fullscreen.isFullscreen)
+    let clearedByGoneAgain = fullscreen.handleProcessOutcome(.gone)
+    #expect(!clearedByGoneAgain)
+
+    let reentered = fullscreen.update(active: true, isPrivate: false)
+    #expect(reentered == PageFullscreenState.Transition(isFullscreen: true, countsEntry: true))
+    let clearedByFailed = fullscreen.handleProcessOutcome(.failed)
+    #expect(clearedByFailed)
+    #expect(!fullscreen.isFullscreen)
+  }
+
+  @Test func fullscreenTransitionsCountNormalEntriesOnceAndExcludePrivateTabs() {
+    var normal = PageFullscreenState()
+    let initialFalse = normal.update(active: false, isPrivate: false)
+    let enteredNormal = normal.update(active: true, isPrivate: false)
+    let repeatedTrue = normal.update(active: true, isPrivate: false)
+    let exitedNormal = normal.update(active: false, isPrivate: false)
+    let repeatedFalse = normal.update(active: false, isPrivate: false)
+    #expect(initialFalse == nil)
+    #expect(enteredNormal == PageFullscreenState.Transition(isFullscreen: true, countsEntry: true))
+    #expect(repeatedTrue == nil)
+    #expect(exitedNormal == PageFullscreenState.Transition(isFullscreen: false, countsEntry: false))
+    #expect(repeatedFalse == nil)
+
+    var incognito = PageFullscreenState()
+    let enteredPrivate = incognito.update(active: true, isPrivate: true)
+    #expect(enteredPrivate == PageFullscreenState.Transition(isFullscreen: true, countsEntry: false))
+    #expect(incognito.isFullscreen)
+    let clearedPrivate = incognito.clear()
+    #expect(clearedPrivate)
+    #expect(!incognito.isFullscreen)
+  }
 }
 
 @MainActor

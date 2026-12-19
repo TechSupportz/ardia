@@ -95,7 +95,7 @@ export function liveLift(keyboard: number, safeBottom: number, hasLanded: boolea
   return restsWithoutKeyboard ? Math.max(keyboard, safeBottom) : keyboard;
 }
 
-export const TRAY_ARRIVAL = { response: 0.3, dampingFraction: 0.9, rise: 36, scale: 0.94 } as const;
+export const TRAY_ARRIVAL = { response: 0.2, dampingFraction: 1, rise: 36, scale: 0.94 } as const;
 
 export type TrayArrivalPose = { opacity: number; rise: number; scale: number };
 
@@ -120,4 +120,83 @@ export function trayOffset(lift: number, drag: number, rise: number, trayHeight:
 export function trayMaxHeight(preferred: number, containerHeight: number, lift: number, gap: number): number {
   "worklet";
   return Math.max(Math.min(preferred, containerHeight - lift - gap), 0);
+}
+
+export type ListPullState = { origin: number | null; startedScrolled: boolean };
+
+export function beginListPull(scrolls: boolean, atTop: boolean, grabbed: number): ListPullState {
+  "worklet";
+  if (!scrolls || grabbed > 0) return { origin: 0, startedScrolled: false };
+  return atTop ? { origin: 0, startedScrolled: false } : { origin: null, startedScrolled: true };
+}
+
+export function stepListPull(
+  state: ListPullState,
+  translationY: number,
+  scrolls: boolean,
+  atTop: boolean,
+  grabbed: number,
+): { state: ListPullState; pulled: number } {
+  "worklet";
+  if (!scrolls) return { state: { origin: 0, startedScrolled: false }, pulled: translationY };
+  if (grabbed > 0 && translationY < 0) return { state, pulled: Math.max(grabbed + translationY, 0) - grabbed };
+  if (!atTop) return { state: { origin: null, startedScrolled: true }, pulled: 0 };
+  if (state.origin === null || translationY < state.origin) {
+    return { state: { origin: translationY, startedScrolled: state.startedScrolled }, pulled: 0 };
+  }
+  return { state, pulled: translationY - state.origin };
+}
+
+export function listPullDismissSpeed(pulled: number, velocityY: number, startedScrolled: boolean): number {
+  "worklet";
+  if (velocityY < 0) return velocityY;
+  if (pulled <= 0 || startedScrolled) return 0;
+  return velocityY;
+}
+
+export type DockedScrollState = {
+  key: string | null;
+  atEnd: boolean;
+  view: number;
+  content: number;
+};
+
+export function createDockedScrollState(): DockedScrollState {
+  return { key: null, atEnd: true, view: 0, content: 0 };
+}
+
+export function dockedScrollsOver(view: number, content: number): boolean {
+  return content > view + 1;
+}
+
+export function dockedScrollAtEnd(offsetY: number, view: number, content: number): boolean {
+  const maxOffset = Math.max(0, content - view);
+  return maxOffset <= 1 || offsetY >= maxOffset - 1;
+}
+
+export function syncDockedScrollQuery(
+  state: DockedScrollState,
+  active: boolean,
+  queryKey: string,
+): { state: DockedScrollState; shouldScrollToEnd: boolean } {
+  if (!active) {
+    return { state: { ...state, key: null, atEnd: true }, shouldScrollToEnd: false };
+  }
+  if (state.key !== queryKey) {
+    return { state: { ...state, key: queryKey, atEnd: true }, shouldScrollToEnd: true };
+  }
+  return { state, shouldScrollToEnd: state.atEnd };
+}
+
+export function dockedScrollContentSized(
+  state: DockedScrollState,
+  content: number,
+): { state: DockedScrollState; overflows: boolean; shouldScrollToEnd: boolean } {
+  const overflows = dockedScrollsOver(state.view, content);
+  const atEnd = !overflows ? true : state.atEnd;
+  return {
+    state: { ...state, content, atEnd },
+    overflows,
+    shouldScrollToEnd: overflows && state.atEnd,
+  };
 }

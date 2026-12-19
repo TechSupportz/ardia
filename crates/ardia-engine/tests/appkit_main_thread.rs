@@ -4,7 +4,7 @@ mod appkit {
     use std::path::PathBuf;
 
     use ardia_engine::macos::dialogs::{Alert, FilePanel};
-    use ardia_engine::macos::menu::{MenuContext, MenuEntry, dia_menu_bar};
+    use ardia_engine::macos::menu::{MenuContext, ProfileEntry, dia_menu_bar};
     use ardia_engine::macos::{missing_classes, platform, retain_window};
     use ardia_engine::{Modifiers, NativeWindow, NativeWindowHandle};
     use objc2::rc::Retained;
@@ -26,15 +26,17 @@ mod appkit {
         MenuContext {
             app_name: "Ardia".into(),
             profiles: vec![
-                MenuEntry {
+                ProfileEntry {
                     id: "p1".into(),
                     title: "Personal".into(),
                     current: true,
+                    swatch: 0x3478C6,
                 },
-                MenuEntry {
+                ProfileEntry {
                     id: "p2".into(),
                     title: "Work".into(),
                     current: false,
+                    swatch: 0xB15974,
                 },
             ],
             ..MenuContext::default()
@@ -99,6 +101,11 @@ mod appkit {
         ensure(
             personal["checked"] == json!(true),
             "the current profile is checked",
+        )?;
+        let work = find(&profiles["items"], "Work").ok_or("Profiles › Work")?;
+        ensure(
+            personal["hasImage"] == json!(true) && work["hasImage"] == json!(true),
+            "current and alternate profiles have a color swatch",
         )?;
         let email =
             find(&menus[1]["items"], "Email Page Location").ok_or("File › Email Page Location")?;
@@ -165,6 +172,22 @@ mod appkit {
     fn engine_classes_are_absent_without_the_framework(_: MainThreadMarker) -> Result<(), String> {
         let missing = missing_classes();
         ensure(missing.len() == 5, format!("missing {missing:?}"))
+    }
+
+    fn long_prompt_values_scroll_on_one_line(_: MainThreadMarker) -> Result<(), String> {
+        let url = "https://example.com/projects/reading-list/archive/2026/december?view=all";
+        let described = Alert::prompt("Edit Pinned Page", "", url, "Enter Pinned URL", "Save")
+            .describe()
+            .map_err(|e| e.to_string())?;
+        let field = &described["field"];
+        ensure(field["value"] == json!(url), "the field keeps the full URL")?;
+        ensure(
+            field["singleLine"] == json!(true)
+                && field["scrollable"] == json!(true)
+                && field["wraps"] == json!(false)
+                && field["width"].as_f64() == Some(340.0),
+            format!("expected a 340 pt horizontally scrolling single-line field, got {field}"),
+        )
     }
 
     fn background_guard_keeps_test_instances_from_activating(
@@ -441,6 +464,10 @@ mod appkit {
     }
 
     fn dialogs_answer_without_showing_in_background(_: MainThreadMarker) -> Result<(), String> {
+        let samples = || {
+            ardia_profile::report::totals().spans[ardia_profile::Span::EngineReply as usize].count
+        };
+        let before = samples();
         let mut alert = Alert::confirm("Delete everything?", "", "Delete", "Keep").show(None);
         let answer = alert
             .try_take()
@@ -456,13 +483,17 @@ mod appkit {
             .ok_or("the panel waited for a person")?
             .map_err(|e| e.to_string())?;
         ensure(paths.is_empty(), "background panels choose nothing")?;
-        Ok(())
+        ensure(samples() == before, "dialogs counted as engine replies")
     }
 
     fn workspace_stays_put_in_background(_: MainThreadMarker) -> Result<(), String> {
         ensure(
-            platform::open_external_url("mailto:nobody@ardia.dev") == Ok(false),
-            "no mail app opens",
+            platform::open_external_url("mailto:nobody@ardia.dev").try_take() == Some(Ok(false)),
+            "no mail app opens, and the caller hears so at once",
+        )?;
+        ensure(
+            platform::open_path(&PathBuf::from("/tmp")).try_take() == Some(Ok(false)),
+            "no file opens, and the caller hears so at once",
         )?;
         ensure(
             platform::reveal_in_finder(&[PathBuf::from("/tmp")]) == Ok(false),
@@ -647,19 +678,17 @@ mod appkit {
         )
     }
 
-    fn a_reveal_reaches_finder_only_after_the_callers_stack_unwinds(
-        _: MainThreadMarker,
-    ) -> Result<(), String> {
+    fn the_child_check_passes(flag: &str, what: &str) -> Result<(), String> {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
         const MOST_WAIT: Duration = Duration::from_secs(60);
         let this_binary = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = Command::new(this_binary)
-            .arg(REVEAL_CHECK_CHILD)
+            .arg(flag)
             .env_remove("ARDIA_BACKGROUND")
             .stdin(Stdio::null())
             .spawn()
-            .map_err(|e| format!("the reveal check process didn't start: {e}"))?;
+            .map_err(|e| format!("the {what} check process didn't start: {e}"))?;
         let deadline = Instant::now() + MOST_WAIT;
         let status = loop {
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -669,15 +698,217 @@ mod appkit {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "the reveal check process finished within {MOST_WAIT:?}"
+                    "the {what} check process finished within {MOST_WAIT:?}"
                 ));
             }
             std::thread::sleep(Duration::from_millis(20));
         };
         ensure(
             status.success(),
-            format!("the reveal check process passed ({status}); its problem is printed above"),
+            format!("the {what} check process passed ({status}); its problem is printed above"),
         )
+    }
+
+    fn a_reveal_reaches_finder_only_after_the_callers_stack_unwinds(
+        _: MainThreadMarker,
+    ) -> Result<(), String> {
+        the_child_check_passes(REVEAL_CHECK_CHILD, "reveal")
+    }
+
+    const OPEN_CHECK_CHILD: &str = "--open-path-child";
+    const OPEN_TARGET: &str = "/private/tmp/ardia-open-check.txt";
+
+    mod launch_services_stand_in {
+        use std::ffi::c_void;
+        use std::sync::{Condvar, Mutex, PoisonError};
+        use std::time::Duration;
+
+        use objc2::MainThreadMarker;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, Bool, Imp, Sel};
+        use objc2::{msg_send, sel};
+        use objc2_foundation::NSString;
+
+        const MOST_HOLD: Duration = Duration::from_secs(10);
+
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum Seen {
+            Returned,
+            Asked {
+                on_the_main_thread: bool,
+                path: String,
+            },
+            Released,
+            HeldUntilItGaveUp,
+        }
+
+        static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+        static RELEASED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+        pub fn note(seen: Seen) {
+            SEEN.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(seen);
+        }
+
+        pub fn seen() -> Vec<Seen> {
+            SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+
+        pub fn release() {
+            let (released, wake) = &RELEASED;
+            *released.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            wake.notify_all();
+        }
+
+        fn hold(url: *mut AnyObject) {
+            let path: Option<Retained<NSString>> = unsafe { msg_send![url, path] };
+            note(Seen::Asked {
+                on_the_main_thread: MainThreadMarker::new().is_some(),
+                path: path.map(|path| path.to_string()).unwrap_or_default(),
+            });
+            let (released, wake) = &RELEASED;
+            let waiting = released.lock().unwrap_or_else(PoisonError::into_inner);
+            let (waiting, waited) = wake
+                .wait_timeout_while(waiting, MOST_HOLD, |released| !*released)
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(waiting);
+            note(if waited.timed_out() {
+                Seen::HeldUntilItGaveUp
+            } else {
+                Seen::Released
+            });
+        }
+
+        #[repr(C)]
+        pub struct Answer {
+            isa: *const c_void,
+            flags: i32,
+            reserved: i32,
+            invoke: unsafe extern "C" fn(*mut Answer, *mut AnyObject, *mut AnyObject),
+        }
+
+        type OpenWithAnswer = unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut Answer,
+        );
+        type OpenAtOnce = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;
+
+        unsafe extern "C-unwind" fn open_with_answer(
+            _: *mut AnyObject,
+            _: Sel,
+            url: *mut AnyObject,
+            _: *mut AnyObject,
+            answer: *mut Answer,
+        ) {
+            hold(url);
+            if let Some(block) = unsafe { answer.as_mut() } {
+                let invoke = block.invoke;
+                unsafe { invoke(block, std::ptr::null_mut(), std::ptr::null_mut()) };
+            }
+        }
+
+        unsafe extern "C-unwind" fn open_at_once(
+            _: *mut AnyObject,
+            _: Sel,
+            url: *mut AnyObject,
+        ) -> Bool {
+            hold(url);
+            Bool::YES
+        }
+
+        pub fn install_for_the_process() -> Result<(), String> {
+            let workspace: *mut AnyObject =
+                unsafe { msg_send![objc2::class!(NSWorkspace), sharedWorkspace] };
+            let workspace = unsafe { workspace.as_ref() }.ok_or("no shared NSWorkspace")?;
+            let with_answer =
+                unsafe { std::mem::transmute::<OpenWithAnswer, Imp>(open_with_answer) };
+            let at_once = unsafe { std::mem::transmute::<OpenAtOnce, Imp>(open_at_once) };
+            for (selector, stand_in) in [
+                (sel!(openURL:configuration:completionHandler:), with_answer),
+                (sel!(openURL:), at_once),
+            ] {
+                let method = workspace
+                    .class()
+                    .instance_method(selector)
+                    .ok_or("NSWorkspace can't open files")?;
+                unsafe { method.set_implementation(stand_in) };
+                let answered = workspace
+                    .class()
+                    .instance_method(selector)
+                    .map(|method| method.implementation());
+                if !answered.is_some_and(|answered| std::ptr::fn_addr_eq(answered, stand_in)) {
+                    return Err(
+                        "Launch Services couldn't be stood in for, so nothing was opened".into(),
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn open_path_child(_: MainThreadMarker) -> Result<(), String> {
+        use launch_services_stand_in::Seen;
+        const MOST_PUMPS: usize = 2000;
+        ensure(
+            std::env::var_os("ARDIA_BACKGROUND").is_none(),
+            "the open check process runs outside background mode",
+        )?;
+        launch_services_stand_in::install_for_the_process()?;
+        ensure(
+            !platform::background_guard_installed(),
+            "the open check process has no background guard",
+        )?;
+        let mut reply = platform::open_path(&PathBuf::from(OPEN_TARGET));
+        launch_services_stand_in::note(Seen::Returned);
+        launch_services_stand_in::release();
+        let mut pumps = 0;
+        let answer = loop {
+            if let Some(answer) = reply.try_take() {
+                break answer;
+            }
+            ensure(
+                pumps < MOST_PUMPS,
+                format!(
+                    "Launch Services answered the open: {:?}",
+                    launch_services_stand_in::seen()
+                ),
+            )?;
+            unhides::pump(0.01);
+            pumps += 1;
+        };
+        let seen = launch_services_stand_in::seen();
+        let returned = seen.iter().position(|seen| *seen == Seen::Returned);
+        let released = seen.iter().position(|seen| *seen == Seen::Released);
+        ensure(
+            returned
+                .zip(released)
+                .is_some_and(|(returned, released)| returned < released),
+            format!("the caller got its answer back only after Launch Services let go: {seen:?}"),
+        )?;
+        let asked: Vec<&Seen> = seen
+            .iter()
+            .filter(|seen| matches!(seen, Seen::Asked { .. }))
+            .collect();
+        ensure(
+            asked
+                == [&Seen::Asked {
+                    on_the_main_thread: false,
+                    path: OPEN_TARGET.to_owned(),
+                }],
+            format!("Launch Services was asked exactly once, off the main thread: {seen:?}"),
+        )?;
+        ensure(
+            answer == Ok(true),
+            format!("the open was answered as opened ({answer:?})"),
+        )
+    }
+
+    fn an_open_returns_before_launch_services_answers(_: MainThreadMarker) -> Result<(), String> {
+        the_child_check_passes(OPEN_CHECK_CHILD, "open")
     }
 
     mod pane_tabs {
@@ -785,10 +1016,77 @@ mod appkit {
         Ok(())
     }
 
+    fn page_frames_distinguish_a_live_widget_from_a_hidden_one(
+        _: MainThreadMarker,
+    ) -> Result<(), String> {
+        use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, NSObject, Sel};
+        use objc2::{ClassType, class, msg_send, sel};
+
+        unsafe extern "C" {
+            fn ardia_bridge_page_frame(view: *mut c_void, mark: *mut u64, hidden: *mut bool)
+            -> i32;
+        }
+
+        extern "C-unwind" fn is_page_view(_: &AnyClass, _: Sel, _: &AnyObject) -> Bool {
+            Bool::YES
+        }
+
+        let mut page = ClassBuilder::new(c"ArdiaCorePageView", NSObject::class())
+            .ok_or("unexpected ArdiaCorePageView")?;
+        unsafe {
+            page.add_class_method(
+                sel!(isPageView:),
+                is_page_view as extern "C-unwind" fn(_, _, _) -> _,
+            );
+            page.register();
+            let container: Retained<AnyObject> = msg_send![class!(NSView), new];
+            let widget: Retained<AnyObject> = msg_send![class!(NSView), new];
+            let _: () = msg_send![&*container, addSubview: &*widget];
+            let _: () = msg_send![&*widget, setWantsLayer: true];
+            let root: Retained<AnyObject> = msg_send![&*widget, layer];
+            let tree: Retained<AnyObject> = msg_send![class!(CALayer), new];
+            let _: () = msg_send![&*root, addSublayer: &*tree];
+            let frame = || -> Result<_, String> {
+                let mut mark = 0;
+                let mut hidden = false;
+                let view = Retained::as_ptr(&widget) as *mut c_void;
+                let status = ardia_bridge_page_frame(view, &mut mark, &mut hidden);
+                ensure(status == 0, format!("page frame status {status}"))?;
+                Ok((mark, hidden))
+            };
+            let _: () = msg_send![&*container, setHidden: true];
+            ensure(frame()?.1, "no frame behind a hidden container")?;
+            let host: Retained<AnyObject> = msg_send![class!(CALayerHost), new];
+            let _: () = msg_send![&*tree, addSublayer: &*host];
+            ensure(frame()?.1, "a host without a context is empty")?;
+            let _: () = msg_send![&*host, setContextId: 42u32];
+            let (live, hidden) = frame()?;
+            ensure(!hidden, "the container alone hides a live remote frame")?;
+            let _: () = msg_send![&*container, setHidden: false];
+            ensure(frame()? == (live, false), "revealing keeps the same frame")?;
+            let _: () = msg_send![&*widget, setHidden: true];
+            ensure(frame()?.1, "Chromium hid the widget with an old frame")?;
+            let _: () = msg_send![&*widget, setHidden: false];
+            let _: () = msg_send![&*container, setHidden: true];
+            let _: () = msg_send![&*host, removeFromSuperlayer];
+            let layer: Retained<AnyObject> = msg_send![class!(CALayer), new];
+            let _: () = msg_send![&*tree, addSublayer: &*layer];
+            let (empty, hidden) = frame()?;
+            ensure(hidden, "an empty software layer has no frame")?;
+            let image: Retained<AnyObject> = msg_send![class!(NSImage), new];
+            let _: () = msg_send![&*layer, setContents: &*image];
+            let (drawn, hidden) = frame()?;
+            ensure(
+                !hidden && drawn != empty,
+                "software contents supply a frame",
+            )
+        }
+    }
+
     fn menu_installs_as_the_main_menu(mtm: MainThreadMarker) -> Result<(), String> {
-        dia_menu_bar(&context())
-            .install()
-            .map_err(|e| e.to_string())?;
+        use ardia_engine::macos::menu::{MenuItem, Shortcut};
+        let mut bar = dia_menu_bar(&context());
+        bar.install().map_err(|e| e.to_string())?;
         let app = NSApplication::sharedApplication(mtm);
         let menu = app.mainMenu().ok_or("no main menu")?;
         ensure(
@@ -799,6 +1097,72 @@ mod appkit {
             app.windowsMenu().is_some(),
             "the Window menu is AppKit's window list",
         )?;
+        let roots = || {
+            (0..menu.numberOfItems())
+                .map(|i| menu.itemAtIndex(i).unwrap().submenu().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let before = roots();
+        let services = app.servicesMenu();
+        let help = app.helpMenu();
+        let windows = app.windowsMenu();
+        let file = &mut bar.menus[1];
+        file.title = "Changed".into();
+        let Some(MenuItem::Command(command)) = file
+            .items
+            .iter_mut()
+            .find(|item| matches!(item, MenuItem::Command(c) if c.command == "newTab"))
+        else {
+            return Err("missing New Tab".into());
+        };
+        command.title = "Changed Tab".into();
+        command.checked = true;
+        command.enabled = false;
+        command.shortcut = Some(Shortcut::new("j", Modifiers::COMMAND));
+        bar.install().map_err(|e| e.to_string())?;
+        ensure(
+            app.mainMenu().as_deref() == Some(&menu),
+            "preserve main menu",
+        )?;
+        let after = roots();
+        for (index, (a, b)) in before.iter().zip(&after).enumerate() {
+            ensure(
+                std::ptr::eq(&**a, &**b) == (index != 1),
+                format!("submenu {index} identity"),
+            )?;
+        }
+        ensure(
+            app.servicesMenu() == services
+                && app.helpMenu() == help
+                && app.windowsMenu() == windows,
+            "preserve menu roles",
+        )?;
+        let file = &after[1];
+        let item = (0..file.numberOfItems())
+            .filter_map(|i| file.itemAtIndex(i))
+            .find(|i| i.title().to_string() == "Changed Tab")
+            .ok_or("changed command")?;
+        let represented = item.representedObject().ok_or("command metadata")?;
+        let enabled: Retained<objc2::runtime::AnyObject> = unsafe {
+            objc2::msg_send![&*represented, objectForKey: objc2_foundation::ns_string!("enabled")]
+        };
+        let enabled: bool = unsafe { objc2::msg_send![&*enabled, boolValue] };
+        ensure(
+            file.title().to_string() == "Changed"
+                && item.state() == 1
+                && !enabled
+                && item.keyEquivalent().to_string() == "j"
+                && item.action() == Some(objc2::sel!(perform:)),
+            "changed title, check, enabled, shortcut and action",
+        )?;
+        bar.install().map_err(|e| e.to_string())?;
+        ensure(
+            roots() == after,
+            "an identical install preserves every submenu",
+        )?;
+        dia_menu_bar(&context())
+            .install()
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1466,24 +1830,93 @@ mod appkit {
         Ok(())
     }
 
+    fn background_occlusion_respects_the_engine_switch(_: MainThreadMarker) -> Result<(), String> {
+        use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObject, Sel};
+        use objc2::{ClassType, msg_send, sel};
+        use std::ffi::c_char;
+
+        unsafe extern "C" {
+            fn ardia_bridge_run(argc: i32, argv: *const *const c_char, exit_code: *mut i32) -> i32;
+        }
+
+        extern "C-unwind" fn checker(class: &AnyClass, _: Sel) -> *const AnyClass {
+            class
+        }
+        extern "C-unwind" fn run(
+            _: &AnyClass,
+            _: Sel,
+            _: i32,
+            _: *const *const c_char,
+            _: &AnyObject,
+        ) -> i32 {
+            let class = AnyClass::get(c"WindowOcclusionCheckerMac").unwrap();
+            let instance: *const AnyClass = unsafe { msg_send![class, sharedInstance] };
+            i32::from(!instance.is_null())
+        }
+
+        platform::install_background_guard().map_err(|e| e.to_string())?;
+        let mut engine = ClassBuilder::new(c"ArdiaCoreEngine", NSObject::class())
+            .ok_or("unexpected engine class")?;
+        let mut occlusion = ClassBuilder::new(c"WindowOcclusionCheckerMac", NSObject::class())
+            .ok_or("unexpected occlusion checker")?;
+        unsafe {
+            occlusion.add_class_method(
+                sel!(sharedInstance),
+                checker as extern "C-unwind" fn(_, _) -> _,
+            );
+            engine.add_class_method(
+                sel!(runWithArgc:argv:delegate:),
+                run as extern "C-unwind" fn(_, _, _, _, _) -> _,
+            );
+        }
+        occlusion.register();
+        engine.register();
+        let switch = c"--disable-backgrounding-occluded-windows";
+        for (args, expected) in [
+            (vec![c"ardia", c"--ardia-background"], 1),
+            (vec![c"ardia", c"--", switch], 1),
+            (vec![c"ardia", switch, c"--ardia-background"], 0),
+            (vec![c"ardia", c"--ardia-background"], 1),
+        ] {
+            let argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
+            let mut active = -1;
+            let status = unsafe { ardia_bridge_run(argv.len() as i32, argv.as_ptr(), &mut active) };
+            ensure(status == 0, format!("launch failed with {status}"))?;
+            ensure(
+                active == expected,
+                format!("Chromium occlusion expected {expected} for {args:?}"),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             eprintln!("appkit checks need the main thread");
             return 1;
         };
-        if std::env::args().nth(1).as_deref() == Some(REVEAL_CHECK_CHILD) {
-            return match reveal_in_finder_child(mtm) {
+        let child: Option<(&str, Check)> = match std::env::args().nth(1).as_deref() {
+            Some(REVEAL_CHECK_CHILD) => Some(("reveal", reveal_in_finder_child)),
+            Some(OPEN_CHECK_CHILD) => Some(("open", open_path_child)),
+            _ => None,
+        };
+        if let Some((what, check)) = child {
+            return match check(mtm) {
                 Ok(()) => 0,
                 Err(problem) => {
-                    eprintln!("reveal check process FAILED: {problem}");
+                    eprintln!("{what} check process FAILED: {problem}");
                     1
                 }
             };
         }
-        let checks: [(&str, Check); 19] = [
+        let checks: [(&str, Check); 23] = [
             (
                 "a reveal reaches Finder only after the caller's stack unwinds",
                 a_reveal_reaches_finder_only_after_the_callers_stack_unwinds,
+            ),
+            (
+                "an open returns before Launch Services answers",
+                an_open_returns_before_launch_services_answers,
             ),
             (
                 "a hosted quit asks the host with no app delegate and after one is set",
@@ -1530,6 +1963,10 @@ mod appkit {
                 alerts_materialize_with_the_right_buttons,
             ),
             (
+                "long prompt values scroll on one line",
+                long_prompt_values_scroll_on_one_line,
+            ),
+            (
                 "engine classes are absent without the framework",
                 engine_classes_are_absent_without_the_framework,
             ),
@@ -1556,6 +1993,14 @@ mod appkit {
             (
                 "the tab under the pointer is found through its page view",
                 the_tab_under_the_pointer_is_found_through_its_page_view,
+            ),
+            (
+                "a live widget behind a hidden container keeps its frame",
+                page_frames_distinguish_a_live_widget_from_a_hidden_one,
+            ),
+            (
+                "a background window honors the Chromium occlusion switch",
+                background_occlusion_respects_the_engine_switch,
             ),
         ];
         let mut failed = 0;

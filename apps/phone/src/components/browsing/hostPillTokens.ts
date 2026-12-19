@@ -1,9 +1,10 @@
+import { HOST_PILL_HEIGHT } from "../../lib/barPillLayout";
 import { floatingBarLayout, space } from "../ui";
 import { glassFadeMs } from "../ui/motion";
 
 export const hostPillLayout = {
   glassMs: glassFadeMs,
-  height: 30,
+  height: HOST_PILL_HEIGHT,
   maxWidth: 240,
   sideInset: space.m,
   spacing: floatingBarLayout.addressSpacing,

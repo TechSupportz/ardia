@@ -14,15 +14,17 @@ use ardia_engine::{
 use ardia_state::actions::{Action, NewTab, PageUpdate, ProfilePatch};
 use ardia_state::ids::IdGen;
 use ardia_state::model::{Orientation, PageKind, TabPin};
-use ardia_state::persistence::session::{LoadOptions, SessionData};
+use ardia_state::persistence::session::LoadOptions;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::tabs::{PermissionKind, SitePrompt};
 use ardia_state::windows::{Popover, WindowKind};
 use ardia_state::{BrowserState, BrowserStore, DataDir, ProfileId, TabId, WindowId};
 use ardia_theme::IconTheme;
-use ardia_ui::{UiHost, UtilityWindowKind};
+use ardia_ui::{HostCommand, UiHost, UtilityWindowKind};
 use base64::Engine as _;
 use serde_json::{Value, json};
+
+use crate::common::fresh_store;
 
 struct Harness {
     engine: Arc<MockBrowserEngine>,
@@ -30,23 +32,13 @@ struct Harness {
     wakes: Arc<AtomicUsize>,
 }
 
-fn fresh_store() -> Arc<BrowserStore> {
-    Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("e2e"),
-    ))
-}
-
 impl Harness {
     fn new() -> Self {
-        Self::build(fresh_store(), |_| {})
+        Self::build(Arc::new(fresh_store("e2e")), |_| {})
     }
 
     fn with_engine(setup: impl FnOnce(&MockBrowserEngine)) -> Self {
-        Self::build(fresh_store(), setup)
+        Self::build(Arc::new(fresh_store("e2e")), setup)
     }
 
     fn build(store: Arc<BrowserStore>, setup: impl FnOnce(&MockBrowserEngine)) -> Self {
@@ -66,11 +58,7 @@ impl Harness {
     }
 
     fn pump(&self) {
-        for _ in 0..12 {
-            if self.app.pump().rounds == 0 {
-                break;
-            }
-        }
+        crate::common::pump(&self.app);
     }
 
     fn state(&self) -> Arc<BrowserState> {
@@ -312,17 +300,19 @@ fn png(width: u32, height: u32, paint: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> 
 }
 
 fn data_url(bytes: &[u8]) -> String {
-    format!(
+    let uri = format!(
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
-    )
+    );
+    ardia_ui::primitives::favicon::prime_data_uri(&uri);
+    uri
 }
 
 fn hosted(background: bool) -> (Arc<MockBrowserEngine>, Arc<AppCoordinator>) {
     let engine = Arc::new(MockBrowserEngine::started());
     let shared: Arc<dyn BrowserEngine> = engine.clone();
     let app = AppCoordinator::new(
-        fresh_store(),
+        Arc::new(fresh_store("e2e")),
         shared,
         CoordinatorConfig {
             hosts_native_windows: true,
@@ -370,7 +360,11 @@ fn windows_and_linux_pages_reach_gpui_as_the_engines_child_windows() {
     for backend in [EngineBackend::Windows, EngineBackend::Linux] {
         let engine = Arc::new(MockBrowserEngine::started().reporting(backend));
         let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let app = AppCoordinator::new(fresh_store(), shared, CoordinatorConfig::default());
+        let app = AppCoordinator::new(
+            Arc::new(fresh_store("e2e")),
+            shared,
+            CoordinatorConfig::default(),
+        );
         app.set_waker(|| {});
         app.start();
         for _ in 0..12 {
@@ -487,8 +481,11 @@ fn boot_background_navigation_split_and_profile_switching() {
         ),
         ("https://example.com/a", "example.com", 1.0, false)
     );
-    h.app
-        .navigate(window.clone(), nav.clone(), "https://example.org/b".into());
+    h.app.send(HostCommand::Navigate(
+        window.clone(),
+        nav.clone(),
+        "https://example.org/b".into(),
+    ));
     h.pump();
     assert!(h.calls().contains(&MockCall::Tab(
         nav_et,
@@ -504,7 +501,7 @@ fn boot_background_navigation_split_and_profile_switching() {
             && listed.live.can_go_back
             && listed.live.navigation.is_none()
     );
-    h.app.go_back(nav.clone());
+    h.app.send(HostCommand::GoBack(nav.clone()));
     h.pump();
     let state = h.state();
     assert_eq!(
@@ -551,6 +548,67 @@ fn boot_background_navigation_split_and_profile_switching() {
     let ptab = h.active(&window);
     assert_eq!(h.state().tab(ptab.as_str()).unwrap().profile_id, profile);
     assert_eq!(h.engine.tab_info(h.live(&ptab)).unwrap().profile, Some(ep));
+}
+
+#[test]
+fn switching_away_during_reopen_leaves_history_for_the_next_activation() {
+    reopen_then_switch(false);
+}
+
+#[test]
+fn switching_away_during_reopen_honors_an_explicit_reload() {
+    reopen_then_switch(true);
+}
+
+fn reopen_then_switch(reload: bool) {
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    let h = Harness::with_engine(|engine| {
+        engine.set_service_handler("ac_tab_restore_take", |_, _| {
+            Ok(json!({"state": "[\"https://a.example/1\",\"https://a.example/2\"]", "entry": 7}))
+        });
+        engine.set_service_handler("ac_tab_restore_forget", |_, _| Ok(json!({})));
+    });
+    let window = h.window();
+    let other = h.open(&window, "https://other.example/");
+    let original = h.open(&window, "https://a.example/2");
+    h.close_tabs(vec![original.clone()], false);
+    h.engine.gate().hold_services(&["ac_tab_restore_take"]);
+    h.app.run_command("reopenClosedTab", None).unwrap();
+    h.pump();
+    let reopened = h.active(&window);
+    assert_eq!(h.engine.gate().held().len(), 1);
+    if reload {
+        h.app.run_command("reload", None).unwrap();
+        h.pump();
+    }
+    h.activate(&other);
+    h.engine.gate().stop_holding();
+    assert_eq!(h.engine.gate().release_all(), 1);
+    h.app.poll_parked();
+    h.pump();
+
+    let take = json!({"key": original.as_str(), "keep": true});
+    if reload {
+        assert_eq!(h.service_args("ac_tab_restore_take"), [take]);
+        assert_eq!(h.active(&window), other);
+    } else {
+        assert_eq!(h.app.engine_tab(&reopened), None);
+        let state = h.state();
+        let page = &state.tabs[&reopened].page;
+        assert_eq!(page.kind, PageKind::Idle);
+        assert_eq!(page.pending_restore(), Some(original.as_str()));
+        assert!(h.service_args("ac_tab_restore_forget").is_empty());
+        h.activate(&reopened);
+        assert_eq!(h.service_args("ac_tab_restore_take"), [take.clone(), take]);
+    }
+    let entries = h.engine.navigation_entries(h.live(&reopened)).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].url, "https://a.example/1");
+    assert!(h.state().tabs[&reopened].live.can_go_back);
+    assert_eq!(
+        h.service_args("ac_tab_restore_forget"),
+        [json!({"entry": 7})]
+    );
 }
 
 #[test]
@@ -622,8 +680,11 @@ fn reopening_closed_tabs_and_pending_restore_navigation() {
     h.pump();
     let reopened = h.active(&window);
     assert!(h.app.engine_tab(&reopened).is_none());
-    h.app
-        .navigate(window, reopened.clone(), "https://new.example/".into());
+    h.app.send(HostCommand::Navigate(
+        window,
+        reopened.clone(),
+        "https://new.example/".into(),
+    ));
     h.pump();
     let waker = futures::task::noop_waker();
     let mut context = std::task::Context::from_waker(&waker);
@@ -640,6 +701,140 @@ fn reopening_closed_tabs_and_pending_restore_navigation() {
         h.state().tab(reopened.as_str()).unwrap().url,
         "https://new.example/"
     );
+}
+
+#[test]
+fn undo_reaches_a_folders_older_moves_after_the_folder_closes_and_comes_back() {
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    for (pinned, nested) in [(false, false), (true, false), (false, true), (true, true)] {
+        let h = Harness::new();
+        let window = h.window();
+        let tabs: Vec<TabId> = [
+            "https://a.example",
+            "https://b.example",
+            "https://c.example",
+        ]
+        .map(|url| h.open(&window, url))
+        .into();
+        let folder = h
+            .app
+            .dispatch_action(Action::GroupTabs {
+                tabs: tabs.clone(),
+                name: "Folder".into(),
+                pinned,
+            })
+            .unwrap()
+            .group
+            .unwrap();
+        let outer = nested.then(|| {
+            let sibling = h.open(&window, "https://x.example");
+            let outer = h
+                .app
+                .dispatch_action(Action::GroupTabs {
+                    tabs: vec![sibling.clone()],
+                    name: "Outer".into(),
+                    pinned,
+                })
+                .unwrap()
+                .group
+                .unwrap();
+            h.app
+                .dispatch_action(Action::MoveGroup {
+                    group: folder.clone(),
+                    before: Some(sibling),
+                    pinned,
+                    parent: Some(outer.clone()),
+                })
+                .unwrap();
+            outer
+        });
+        h.patch_settings(
+            SettingsPatch::new()
+                .set("undoReopensClosedTab", true)
+                .set("warnBeforeClosingTabGroup", false),
+        );
+        h.pump();
+        let shown = || -> Vec<String> {
+            let state = h.state();
+            let Some(group) = state.groups.get(&folder) else {
+                return Vec::new();
+            };
+            state
+                .window(window.as_str())
+                .unwrap()
+                .tab_ids
+                .iter()
+                .filter(|id| group.tab_ids.contains(id))
+                .map(|id| {
+                    let url = &state.tab(id.as_str()).unwrap().url;
+                    url["https://".len()..][..1].to_owned()
+                })
+                .collect()
+        };
+        let undo = || {
+            h.app.undo_or_reopen_closed_tab();
+            h.pump();
+        };
+        let redo = || {
+            h.app.redo_or_close_reopened_tab();
+            h.pump();
+        };
+        let held_by_outer = || {
+            let state = h.state();
+            outer.as_ref().is_none_or(|outer| {
+                let held = &state.groups[outer].tab_ids;
+                let inner = state.groups.get(&folder);
+                held.len() == 4 && inner.is_some_and(|g| g.tab_ids.iter().all(|t| held.contains(t)))
+            })
+        };
+        assert_eq!(shown(), ["a", "b", "c"]);
+        assert!(held_by_outer(), "nested before the move");
+        h.app
+            .dispatch_action(Action::MoveTabs {
+                tabs: vec![tabs[2].clone()],
+                window: window.clone(),
+                before: Some(tabs[0].clone()),
+            })
+            .unwrap();
+        assert_eq!(shown(), ["c", "a", "b"]);
+
+        for round in 1..=2 {
+            h.app
+                .dispatch_action(Action::CloseGroup {
+                    group: folder.clone(),
+                })
+                .unwrap();
+            h.pump();
+            assert!(shown().is_empty(), "closed, round {round}");
+            undo();
+            assert_eq!(shown(), ["c", "a", "b"], "folder back, round {round}");
+            assert!(held_by_outer(), "nested again, round {round}");
+        }
+        undo();
+        assert_eq!(
+            shown(),
+            ["a", "b", "c"],
+            "move undone, pinned {pinned}, nested {nested}"
+        );
+        redo();
+        assert_eq!(
+            shown(),
+            ["c", "a", "b"],
+            "move redone, pinned {pinned}, nested {nested}"
+        );
+        redo();
+        assert!(
+            shown().is_empty(),
+            "folder closed again, pinned {pinned}, nested {nested}"
+        );
+        undo();
+        undo();
+        assert_eq!(
+            shown(),
+            ["a", "b", "c"],
+            "undone again, pinned {pinned}, nested {nested}"
+        );
+    }
 }
 
 #[test]
@@ -865,7 +1060,7 @@ fn changing_the_default_page_zoom_sends_no_site_zoom_for_tabs_that_followed_it()
     let zoomed = h.open(&window, "https://same.example/b");
     let plain_engine = h.live(&plain);
     let zoomed_engine = h.live(&zoomed);
-    h.app.set_zoom(zoomed.clone(), 1.5);
+    h.app.send(HostCommand::SetZoom(zoomed.clone(), 1.5));
     h.pump();
     let site_zooms = |h: &Harness, engine_tab: EngineTabId| {
         h.calls()
@@ -889,6 +1084,26 @@ fn changing_the_default_page_zoom_sends_no_site_zoom_for_tabs_that_followed_it()
         "the engine already moved the tab with its default; a site zoom here would reach private windows"
     );
     assert_eq!(site_zooms(&h, zoomed_engine), zoomed_before);
+}
+
+#[test]
+fn a_dock_click_reaches_the_shell_and_brings_back_a_minimized_browser_window() {
+    let h = Harness::new();
+    let window = h.window();
+    h.effects();
+    h.engine.emit(EngineEvent::DockReopen);
+    h.pump();
+    assert!(
+        h.effects().contains(&ShellEffect::DockReopened),
+        "the engine's Dock click goes to the shell, which knows which windows are minimized"
+    );
+    h.app.dock_clicked(false, || false);
+    assert!(
+        h.effects().contains(&ShellEffect::FocusWindow { window }),
+        "with no browser window shown, the minimized one comes back"
+    );
+    h.app.dock_clicked(true, || false);
+    assert!(h.effects().is_empty());
 }
 
 #[test]
@@ -919,7 +1134,7 @@ fn menu_commands_platform_focus_window_close_and_dock_profiles() {
             Some(Popover::Custom(format!("command:{cmd}")))
         );
     }
-    h.app.zoom_step(tab.clone(), 1);
+    h.app.send(HostCommand::ZoomStep(tab.clone(), 1));
     h.pump();
     let calls = h.calls();
     assert!(calls.contains(&MockCall::Tab(et, TabCommand::Reload)));
@@ -1144,8 +1359,11 @@ fn prompts_resync_refusals_and_generation_guards() {
         (&listed.live.prompts[..], listed.title.as_str()),
         (&[camera][..], "camera.example")
     );
-    h.app
-        .resolve_permission("p1".into(), PermissionResult::Accept, true);
+    h.app.send(HostCommand::ResolvePermission {
+        request: "p1".into(),
+        result: PermissionResult::Accept,
+        remember: true,
+    });
     h.pump();
     assert!(h.state().tab(tab.as_str()).unwrap().live.prompts.is_empty());
     assert!(h.calls().iter().any(|c| matches!(
@@ -1193,14 +1411,18 @@ fn prompts_resync_refusals_and_generation_guards() {
     assert_eq!(shown(), 2);
     for (refuse, expected) in [(true, 2), (false, 0)] {
         h.engine.refuse_prompt_answers(refuse);
-        h.app
-            .resolve_autofill_prompt(shop.clone(), 3, ardia_engine::AutofillPromptAction::Decline);
-        h.app.resolve_password_prompt(
-            shop.clone(),
-            ardia_engine::PasswordPromptAction::Save,
-            None,
-            None,
-        );
+        h.app.send(HostCommand::ResolveAutofillPrompt {
+            tab: shop.clone(),
+            prompt: 3,
+            action: ardia_engine::AutofillPromptAction::Decline,
+        });
+        h.app.send(HostCommand::ResolvePasswordPrompt {
+            tab: shop.clone(),
+            generation: None,
+            action: ardia_engine::PasswordPromptAction::Save,
+            username: None,
+            password: None,
+        });
         h.pump();
         assert_eq!(shown(), expected);
     }
@@ -1222,23 +1444,23 @@ fn prompts_resync_refusals_and_generation_guards() {
     h.pump();
     h.engine.simulate_password_prompt(shop_et, pw(2)).unwrap();
     h.pump();
-    h.app.resolve_shown_password_prompt(
-        shop.clone(),
-        1,
-        ardia_engine::PasswordPromptAction::Save,
-        None,
-        None,
-    );
+    h.app.send(HostCommand::ResolvePasswordPrompt {
+        tab: shop.clone(),
+        generation: Some(1),
+        action: ardia_engine::PasswordPromptAction::Save,
+        username: None,
+        password: None,
+    });
     h.pump();
     assert_eq!(shown(), 1);
     assert!(h.engine.password_prompt(shop_et).unwrap().is_some());
-    h.app.resolve_shown_password_prompt(
-        shop.clone(),
-        2,
-        ardia_engine::PasswordPromptAction::Save,
-        None,
-        None,
-    );
+    h.app.send(HostCommand::ResolvePasswordPrompt {
+        tab: shop.clone(),
+        generation: Some(2),
+        action: ardia_engine::PasswordPromptAction::Save,
+        username: None,
+        password: None,
+    });
     h.pump();
     assert_eq!(shown(), 0);
 }
@@ -1366,17 +1588,21 @@ fn favicons_downloads_media_titles_history_and_settings_propagation() {
     h.pump();
     assert_eq!(h.state().downloads.get("d1").unwrap().progress(), Some(0.1));
     assert!(h.state().tab(media.as_str()).unwrap().live.audible);
-    h.app.set_muted(media.clone(), true);
+    h.app.send(HostCommand::SetMuted(media.clone(), true));
     h.pump();
     assert!(h.calls().contains(&MockCall::Tab(
         media_et,
         TabCommand::SetMuted { muted: true }
     )));
-    h.app.find_in_page(media.clone(), "media".into(), true);
+    h.app.send(HostCommand::FindInPage {
+        tab: media.clone(),
+        query: "media".into(),
+        forward: true,
+    });
     h.pump();
     let find = h.state().tab(media.as_str()).unwrap().live.find.clone();
     assert!(find.open && find.count == Some(2));
-    h.app.stop_finding(media.clone());
+    h.app.send(HostCommand::StopFinding(media.clone()));
     h.pump();
     assert!(!h.state().tab(media.as_str()).unwrap().live.find.open);
     h.engine.emit(EngineEvent::FullscreenChanged {
@@ -1539,6 +1765,27 @@ fn favicons_downloads_media_titles_history_and_settings_propagation() {
     assert_eq!(pip_calls(), vec![false, true]);
     h.patch_settings(SettingsPatch::new().set("pipClosePausesVideo", false));
     assert_eq!(pip_calls(), vec![false, true, false]);
+
+    let glass_calls = || {
+        h.calls()
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Global(GlobalCommand::SetPictureInPictureGlass { glass }) => Some(*glass),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    if cfg!(target_os = "macos") {
+        assert_eq!(glass_calls(), vec![true]);
+        h.patch_settings(SettingsPatch::new().set("interfaceStyle", "classic"));
+        assert_eq!(glass_calls(), vec![true, false]);
+        h.patch_settings(SettingsPatch::new().set("showTabHoverMenu", true));
+        assert_eq!(glass_calls(), vec![true, false]);
+        h.patch_settings(SettingsPatch::new().set("interfaceStyle", "glass"));
+        assert_eq!(glass_calls(), vec![true, false, true]);
+    } else {
+        assert!(glass_calls().is_empty());
+    }
 }
 
 #[test]
@@ -1560,6 +1807,7 @@ fn engine_opened_tabs_notifications_session_flush_and_imports() {
                 url: "https://child.example".into(),
                 profile,
                 foreground: false,
+                container: None,
             },
         )
         .unwrap();
@@ -1656,18 +1904,18 @@ fn engine_opened_tabs_notifications_session_flush_and_imports() {
             .any(|t| t.url == "https://persist.example")
     );
 
-    let on = fresh_store();
-    on.dispatch(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("cliControl", true),
+    assert_eq!(
+        Harness::new().service_args("ac_cli_control"),
+        vec![json!({ "on": true })]
+    );
+    let off = Arc::new(fresh_store("e2e"));
+    off.dispatch(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("cliControl", false),
         from_sync: false,
     })
     .unwrap();
     assert_eq!(
-        Harness::build(on, |_| {}).service_args("ac_cli_control"),
-        vec![json!({ "on": true })]
-    );
-    assert_eq!(
-        Harness::new().service_args("ac_cli_control"),
+        Harness::build(off, |_| {}).service_args("ac_cli_control"),
         vec![json!({})]
     );
 }
@@ -2004,6 +2252,7 @@ fn private_windows_profiles_popups_and_isolation() {
                 url: "https://secret.example/".into(),
                 profile: private_profile,
                 foreground: true,
+                container: None,
             },
         )
         .unwrap();
@@ -2055,6 +2304,7 @@ fn private_windows_profiles_popups_and_isolation() {
                 url: "https://stray.example/".into(),
                 profile: private_profile,
                 foreground: false,
+                container: None,
             },
         )
         .unwrap();
@@ -2166,6 +2416,7 @@ fn private_windows_profiles_popups_and_isolation() {
                 url: "https://mixed.example/".into(),
                 profile: default_private,
                 foreground: false,
+                container: None,
             },
         )
         .unwrap();
@@ -2923,6 +3174,24 @@ fn popups_window_focus_and_extension_install_prompts() {
         });
     assert!(h.app.extension_install(&other).is_none());
 
+    h.emit_install_prompt(
+        None,
+        "install-otr",
+        "abcdefghijklmnopabcdefghijklmnop",
+        "Private Window Extension",
+        "2.0.0",
+        vec![],
+    );
+    assert_eq!(
+        h.app.extension_install(&other).map(|view| view.request_id),
+        Some("install-otr".into())
+    );
+    h.engine.emit(EngineEvent::ExtensionInstallDismissed {
+        request_id: "install-otr".into(),
+    });
+    h.pump();
+    assert!(h.app.extension_install(&other).is_none());
+
     for (req, close_kind) in [
         ("install3", "tab"),
         ("install4", "window"),
@@ -2959,6 +3228,71 @@ fn popups_window_focus_and_extension_install_prompts() {
 }
 
 #[test]
+fn resync_emits_extensions_signal_only_when_dropping_held_install_prompt() {
+    let h = Harness::new();
+    let window = h.window();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let _sub = h.app.host_signal().expect("host signal").subscribe(
+        ardia_ui::host_data::HostTopics::EXTENSIONS,
+        move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+
+    h.engine.emit(EngineEvent::EventsDropped {
+        count: 40,
+        resync: true,
+    });
+    h.pump();
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    h.emit_install_prompt(
+        None,
+        "install-resync-tabless",
+        "abcdefghijklmnopabcdefghijklmnop",
+        "Private Window Extension",
+        "2.0.0",
+        vec![],
+    );
+    assert_eq!(
+        h.app.extension_install(&window).map(|view| view.request_id),
+        Some("install-resync-tabless".into())
+    );
+    hits.store(0, Ordering::SeqCst);
+
+    h.engine.emit(EngineEvent::EventsDropped {
+        count: 40,
+        resync: true,
+    });
+    h.pump();
+    assert_eq!(
+        h.app.extension_install(&window).map(|view| view.request_id),
+        Some("install-resync-tabless".into())
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    hits.store(0, Ordering::SeqCst);
+
+    h.engine.emit(EngineEvent::EventsDropped {
+        count: 40,
+        resync: true,
+    });
+    h.engine.emit(EngineEvent::ExtensionInstallDismissed {
+        request_id: "install-resync-tabless".into(),
+    });
+    h.pump();
+    assert!(h.app.extension_install(&window).is_none());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    h.engine.emit(EngineEvent::EventsDropped {
+        count: 40,
+        resync: true,
+    });
+    h.pump();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn pinned_tab_closing_and_cold_top_app_window_survival() {
     let h = Harness::new();
     let window = h.window();
@@ -2966,8 +3300,11 @@ fn pinned_tab_closing_and_cold_top_app_window_survival() {
     h.app.run_command("togglePin", None).unwrap();
     h.pump();
     assert!(h.state().tab(tab.as_str()).unwrap().is_pinned());
-    h.app
-        .navigate(window, tab.clone(), "https://pin.example/away".into());
+    h.app.send(HostCommand::Navigate(
+        window,
+        tab.clone(),
+        "https://pin.example/away".into(),
+    ));
     h.pump();
     let old_page = h.live(&tab);
     assert_eq!(
@@ -3060,11 +3397,8 @@ fn pinned_tab_closing_and_cold_top_app_window_survival() {
     let page = setup.open(&window, "https://page.example/");
     setup.pin(&app, TabPin::TILE);
     setup.close_tabs(vec![blank], false);
-    setup.patch_settings(
-        SettingsPatch::new()
-            .set("keepTopAppsRunning", true)
-            .set("warnBeforeClosingLastTab", true),
-    );
+    setup.close_tabs(vec![app.clone()], false);
+    setup.patch_settings(SettingsPatch::new().set("warnBeforeClosingLastTab", true));
     setup.activate(&page);
     let doc = setup
         .state()
@@ -3079,7 +3413,7 @@ fn pinned_tab_closing_and_cold_top_app_window_survival() {
         IdGen::with_launch("reloaded"),
     ));
     let h = Harness::build(reloaded, |_| {});
-    assert_eq!(h.state().tabs[&app].page.kind, PageKind::Idle);
+    assert!(h.state().tabs[&app].is_unloaded());
     let state = h.state();
     assert!(ardia_app::close_warnings::leaves_empty_window(
         &state, &page
@@ -3797,6 +4131,55 @@ fn a_custom_emoji_on_a_live_tab_drops_the_favicon_ring() {
         Some(IconTheme::Default),
         "the emoji tile never borrows the hidden favicon's coloured ring"
     );
+}
+
+#[test]
+fn a_loaded_top_app_refreshes_pixels_at_repeated_and_returning_icon_urls() {
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    let h = Harness::new();
+    let tab = h.open(&h.window(), "https://chat.example/");
+    pin_as_top_app(&h, &tab);
+    let live = h.live(&tab);
+    let icon = "https://chat.example/favicon.png";
+    let normal = colourful_png();
+    let badge = png(32, 32, |_, _| [220, 20, 20, 255]);
+    let report = |url: &str| {
+        h.engine.emit(EngineEvent::FaviconChanged {
+            tab: live,
+            url: Some(url.to_owned()),
+        });
+        h.pump();
+        let state = h.state();
+        let listed = state.tab(tab.as_str()).unwrap();
+        assert_eq!(listed.page.kind, PageKind::Loaded);
+        assert_eq!(listed.favicon.as_deref(), Some(url));
+        h.app.icon_theme_for(tab.clone()).unwrap()
+    };
+    h.engine.set_icon(icon, normal.clone());
+    assert!(matches!(report(icon), IconTheme::Blur { .. }));
+    h.engine.set_icon(icon, badge.clone());
+    assert!(matches!(report(icon), IconTheme::Template { .. }));
+    h.engine.set_icon(icon, normal.clone());
+    assert!(matches!(report(icon), IconTheme::Blur { .. }));
+    let inline = data_url(&badge);
+    assert!(matches!(report(&inline), IconTheme::Template { .. }));
+    assert!(matches!(report(icon), IconTheme::Blur { .. }));
+    h.engine.set_icon(icon, badge);
+    assert!(matches!(report(icon), IconTheme::Template { .. }));
+    assert!(matches!(report(&data_url(&normal)), IconTheme::Blur { .. }));
+    h.engine.set_icon(icon, normal);
+    assert!(matches!(report(icon), IconTheme::Blur { .. }));
+    let missing = "https://chat.example/missing.png";
+    assert_eq!(report(missing), IconTheme::Default);
+    assert_eq!(report(missing), IconTheme::Default);
+    assert!(matches!(report(&inline), IconTheme::Template { .. }));
+    h.engine.emit(EngineEvent::FaviconChanged {
+        tab: live,
+        url: None,
+    });
+    h.pump();
+    assert!(h.state().tab(tab.as_str()).unwrap().favicon_cleared());
+    assert_eq!(h.app.icon_theme_for(tab), None);
 }
 
 #[test]

@@ -119,10 +119,11 @@ mod mac {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSArray, NSString};
 
     use super::*;
     use crate::coordinator::AppCoordinator;
+    use crate::little_handoff::recent::RecentApps;
 
     const COMMAND_FLAG: usize = 1 << 20;
 
@@ -148,7 +149,7 @@ mod mac {
         coordinator: Option<ArcWeak<AppCoordinator>>,
         background: bool,
         leaving: Leaving,
-        app_left_for: Option<Retained<AnyObject>>,
+        apps_left_for: RecentApps<Retained<AnyObject>>,
         command_watch: u64,
         webkit_return: Option<(u64, f64)>,
         pending_focus: Option<u64>,
@@ -191,48 +192,37 @@ mod mac {
         unsafe { msg_send![window, isOnActiveSpace] }
     }
 
-    fn ordered_windows() -> Vec<Retained<AnyObject>> {
-        let app = app();
-        if app.is_null() {
-            return Vec::new();
-        }
-        let ordered: Option<Retained<AnyObject>> = unsafe { msg_send![app, orderedWindows] };
-        let Some(ordered) = ordered else {
-            return Vec::new();
-        };
-        let count: usize = unsafe { msg_send![&*ordered, count] };
-        (0..count)
-            .filter_map(|index| unsafe { msg_send![&*ordered, objectAtIndex: index] })
-            .collect()
-    }
-
-    fn scene(background: bool) -> Scene {
-        let app = app();
-        if app.is_null() {
-            return Scene {
-                background,
-                active: false,
-                command_down: false,
-                modal: false,
-                key_is_pip_or_elsewhere: false,
-                pip_on_this_space: false,
-            };
-        }
-        let active: bool = unsafe { msg_send![app, isActive] };
-        let modal: Option<Retained<AnyObject>> = unsafe { msg_send![app, modalWindow] };
+    fn scene(
+        app: &AnyObject,
+        background: bool,
+        command_down: impl FnOnce() -> bool,
+        is_pip: impl Fn(&AnyObject) -> bool,
+    ) -> (Scene, Option<usize>) {
         let key: Option<Retained<AnyObject>> = unsafe { msg_send![app, keyWindow] };
-        let key_is_pip_or_elsewhere = key.is_none_or(|key| is_pip(&key) || !on_active_space(&key));
-        let pip_on_this_space = ordered_windows()
-            .iter()
-            .any(|w| visible(w) && on_active_space(w) && is_pip(w));
-        Scene {
+        let key_is_pip = key.as_deref().is_some_and(&is_pip);
+        let pip_key = key
+            .as_ref()
+            .filter(|w| key_is_pip && visible(w) && on_active_space(w))
+            .map(|w| Retained::as_ptr(w) as usize);
+        let pip_on_this_space = pip_key.is_some() || {
+            let windows: Option<Retained<NSArray<AnyObject>>> = unsafe { msg_send![app, windows] };
+            windows.is_some_and(|windows| {
+                windows
+                    .iter()
+                    .any(|w| is_pip(&w) && visible(&w) && on_active_space(&w))
+            })
+        };
+        let modal: Option<Retained<AnyObject>> = unsafe { msg_send![app, modalWindow] };
+        let scene = Scene {
             background,
-            active,
-            command_down: command_down(),
+            active: unsafe { msg_send![app, isActive] },
+            command_down: pip_on_this_space && command_down(),
             modal: modal.is_some(),
-            key_is_pip_or_elsewhere,
+            key_is_pip_or_elsewhere: pip_on_this_space
+                && (key_is_pip || key.is_none_or(|key| !on_active_space(&key))),
             pip_on_this_space,
-        }
+        };
+        (scene, pip_key)
     }
 
     pub fn install(coordinator: &Arc<AppCoordinator>) {
@@ -258,11 +248,6 @@ mod mac {
 
     fn observe_keys() {
         unsafe {
-            let center: Option<Retained<AnyObject>> =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-            let Some(center) = center else {
-                return;
-            };
             let block = RcBlock::new(|note: NonNull<AnyObject>| {
                 let window: Option<Retained<AnyObject>> = msg_send![note.as_ref(), object];
                 let Some(window) = window else {
@@ -284,98 +269,66 @@ mod mac {
                     with(|w| w.last_key_browser = Some(objc2::rc::Weak::from_retained(&window)));
                 }
             });
-            let name = NSString::from_str("NSWindowDidBecomeKeyNotification");
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: nothing,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
+            crate::note_center::observe_forever(
+                crate::note_center::Center::App,
+                "NSWindowDidBecomeKeyNotification",
+                crate::note_center::Queue::Posting,
+                &block,
+            );
         }
     }
 
     fn observe_app(name: &str, handler: fn()) {
-        unsafe {
-            let center: Option<Retained<AnyObject>> =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-            let Some(center) = center else {
-                return;
-            };
-            let block = RcBlock::new(move |_: NonNull<AnyObject>| handler());
-            let name = NSString::from_str(name);
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: nothing,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-        }
+        let block = RcBlock::new(move |_: NonNull<AnyObject>| handler());
+        crate::note_center::observe_forever(
+            crate::note_center::Center::App,
+            name,
+            crate::note_center::Queue::Posting,
+            &block,
+        );
     }
 
     fn observe_workspace_activations() {
         unsafe {
-            let workspace: Option<Retained<AnyObject>> =
-                msg_send![class!(NSWorkspace), sharedWorkspace];
-            let Some(workspace) = workspace else {
-                return;
-            };
-            let center: Option<Retained<AnyObject>> = msg_send![&*workspace, notificationCenter];
-            let Some(center) = center else {
-                return;
-            };
             let block = RcBlock::new(|note: NonNull<AnyObject>| {
                 let info: Option<Retained<AnyObject>> = msg_send![note.as_ref(), userInfo];
                 let key = NSString::from_str("NSWorkspaceApplicationKey");
                 let app: Option<Retained<AnyObject>> =
                     info.and_then(|info| msg_send![&*info, objectForKey: &*key]);
-                if let Some(app) = app.filter(is_other_application) {
+                if let Some(app) = app {
                     let active: bool = !self::app().is_null() && msg_send![self::app(), isActive];
                     with(|w| {
                         if !active && w.leaving.watching_command(uptime()) {
-                            w.app_left_for = Some(app);
+                            w.apps_left_for.activated(app);
                         }
                     });
                 }
             });
-            let name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: nothing,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
+            crate::note_center::observe_forever(
+                crate::note_center::Center::Workspace,
+                "NSWorkspaceDidActivateApplicationNotification",
+                crate::note_center::Queue::Posting,
+                &block,
+            );
         }
     }
 
-    fn is_other_application(app: &Retained<AnyObject>) -> bool {
-        let pid: i32 = unsafe { msg_send![&**app, processIdentifier] };
-        pid > 0 && pid as u32 != std::process::id()
-    }
-
-    fn frontmost_other_application() -> Option<Retained<AnyObject>> {
+    fn frontmost_application() -> Option<Retained<AnyObject>> {
         let workspace: Option<Retained<AnyObject>> =
             unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] };
-        let frontmost: Option<Retained<AnyObject>> =
-            unsafe { msg_send![&*workspace?, frontmostApplication] };
-        frontmost.filter(is_other_application)
+        unsafe { msg_send![&*workspace?, frontmostApplication] }
     }
 
     fn resigned_active() {
         let left_at = uptime();
         let command = command_down();
-        let destination = frontmost_other_application();
+        let destination = frontmost_application();
         let generation = with(|w| {
             w.leaving.resigned(left_at, command);
-            w.app_left_for = destination;
+            w.apps_left_for.clear();
+            if let Some(destination) = destination {
+                w.apps_left_for.activated(destination);
+            }
             w.webkit_return = None;
             w.pending_focus = None;
             w.command_watch += 1;
@@ -432,26 +385,36 @@ mod mac {
             let Some(coordinator) = coordinator else {
                 return;
             };
-            if !gives_focus_back() && !coordinator.webkit_focus_held_full_screen(pip_key_window()) {
-                focus_browser_past_pip();
+            let Some(app) = (unsafe { app().as_ref() }) else {
+                return;
+            };
+            let (scene, pip_key) = scene(app, with(|w| w.background), command_down, is_pip);
+            if let Some(ordered) = browser_candidates(app, scene, gives_focus_back, || {
+                coordinator.webkit_focus_held_full_screen(pip_key)
+            }) {
+                focus_browser_past_pip(&ordered, &coordinator);
             }
         });
     }
 
-    fn pip_key_window() -> Option<usize> {
-        let app = app();
-        if app.is_null() {
+    fn browser_candidates(
+        app: &AnyObject,
+        scene: Scene,
+        give_back: impl FnOnce(Scene) -> bool,
+        restore_full_screen: impl FnOnce() -> bool,
+    ) -> Option<Retained<NSArray<AnyObject>>> {
+        let recover = scene.pip_took_the_key();
+        if recover && give_back(scene) {
             return None;
         }
-        let key: Option<Retained<AnyObject>> = unsafe { msg_send![app, keyWindow] };
-        key.filter(|key| visible(key) && on_active_space(key) && is_pip(key))
-            .map(|key| Retained::as_ptr(&key) as usize)
+        if restore_full_screen() || !recover {
+            return None;
+        }
+        unsafe { msg_send![app, orderedWindows] }
     }
 
-    fn gives_focus_back() -> bool {
-        let background = with(|w| w.background);
-        let scene = scene(background);
-        let app = with(|w| w.app_left_for.clone());
+    fn gives_focus_back(scene: Scene) -> bool {
+        let app = with(|w| w.apps_left_for.latest_other().cloned());
         let usable = app.as_ref().is_some_and(|app| {
             let gone: bool = unsafe { msg_send![&**app, isTerminated] };
             !gone
@@ -479,30 +442,18 @@ mod mac {
         true
     }
 
-    fn focus_browser_past_pip() {
-        let (background, coordinator) = with(|w| {
-            (
-                w.background,
-                w.coordinator.as_ref().and_then(ArcWeak::upgrade),
-            )
-        });
-        if !scene(background).pip_took_the_key() {
-            return;
-        }
-        let Some(coordinator) = coordinator else {
-            return;
-        };
+    fn focus_browser_past_pip(ordered: &NSArray<AnyObject>, coordinator: &AppCoordinator) {
         let last_key = with(|w| w.last_key_browser.as_ref().and_then(objc2::rc::Weak::load))
             .map(|window| Retained::as_ptr(&window) as usize);
-        let browsers: Vec<Retained<AnyObject>> = ordered_windows()
-            .into_iter()
+        let browsers: Vec<Retained<AnyObject>> = ordered
+            .iter()
             .filter(|w| {
                 let mini: bool = unsafe { msg_send![&**w, isMiniaturized] };
                 visible(w)
                     && !mini
                     && coordinator
                         .window_of_native(Retained::as_ptr(w) as usize)
-                        .is_some_and(|id| browser_kind(&coordinator, &id))
+                        .is_some_and(|id| browser_kind(coordinator, &id))
             })
             .collect();
         let shown: Vec<BrowserShown> = browsers
@@ -544,6 +495,148 @@ mod mac {
             .snapshot()
             .window(window.as_str())
             .is_some_and(|w| w.kind.shows_sidebar())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use objc2::runtime::NSObject;
+        use objc2::{AnyThread, DefinedClass, Message, define_class};
+
+        #[derive(Default)]
+        struct Queries {
+            keyless: bool,
+            hidden: bool,
+            elsewhere: bool,
+            ordered: Cell<usize>,
+            space: Cell<usize>,
+        }
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[name = "ArdiaActivationProbe"]
+            #[ivars = Queries]
+            struct Probe;
+
+            impl Probe {
+                #[unsafe(method_id(windows))]
+                fn windows(&self) -> Retained<NSArray<Self>> {
+                    NSArray::from_slice(&[self])
+                }
+
+                #[unsafe(method_id(orderedWindows))]
+                fn ordered_windows(&self) -> Retained<NSArray<Self>> {
+                    let count = &self.ivars().ordered;
+                    count.set(count.get() + 1);
+                    NSArray::from_slice(&[self])
+                }
+
+                #[unsafe(method_id(keyWindow))]
+                fn key_window(&self) -> Option<Retained<Self>> {
+                    (!self.ivars().keyless).then(|| self.retain())
+                }
+
+                #[unsafe(method_id(modalWindow))]
+                fn modal_window(&self) -> Option<Retained<Self>> {
+                    None
+                }
+
+                #[unsafe(method(isActive))]
+                fn active(&self) -> bool {
+                    true
+                }
+
+                #[unsafe(method(isVisible))]
+                fn visible(&self) -> bool {
+                    !self.ivars().hidden
+                }
+
+                #[unsafe(method(isOnActiveSpace))]
+                fn on_active_space(&self) -> bool {
+                    let count = &self.ivars().space;
+                    count.set(count.get() + 1);
+                    !self.ivars().elsewhere
+                }
+            }
+        );
+
+        fn probe(queries: Queries) -> Retained<Probe> {
+            let this = Probe::alloc().set_ivars(queries);
+            unsafe { msg_send![super(this), init] }
+        }
+
+        #[test]
+        fn no_pip_skips_window_order_and_space_queries() {
+            let app = probe(Queries::default());
+            let (scene, key) = scene(&app, false, || false, |_| false);
+            assert_eq!(key, None);
+            let mut checked_full_screen = false;
+            let ordered = browser_candidates(
+                &app,
+                scene,
+                |_| panic!("unexpected handback"),
+                || {
+                    checked_full_screen = true;
+                    false
+                },
+            );
+            assert!(checked_full_screen);
+            assert!(ordered.is_none());
+            assert_eq!(app.ivars().ordered.get(), 0);
+            assert_eq!(app.ivars().space.get(), 0);
+        }
+
+        #[test]
+        fn hidden_or_off_space_pip_never_orders_browsers() {
+            for hidden in [true, false] {
+                let app = probe(Queries {
+                    keyless: true,
+                    hidden,
+                    elsewhere: true,
+                    ..Queries::default()
+                });
+                let (scene, key) = scene(&app, false, || false, |_| true);
+                assert_eq!(key, None);
+                assert!(!scene.pip_took_the_key());
+                assert_eq!(app.ivars().ordered.get(), 0);
+                assert_eq!(app.ivars().space.get(), usize::from(!hidden));
+            }
+        }
+
+        #[test]
+        fn only_the_browser_fallback_needs_window_order() {
+            let app = probe(Queries::default());
+            let (scene, _) = scene(&app, false, || false, |_| true);
+            assert!(browser_candidates(&app, scene, |_| false, || true).is_none());
+            assert_eq!(app.ivars().ordered.get(), 0);
+            assert!(browser_candidates(&app, scene, |_| false, || false).is_some());
+            assert_eq!(app.ivars().ordered.get(), 1);
+        }
+
+        #[test]
+        fn visible_pip_hands_back_without_ordering_browsers() {
+            let mut leaving = Leaving::default();
+            leaving.resigned(10.0, false);
+            for keyless in [false, true] {
+                let app = probe(Queries {
+                    keyless,
+                    ..Queries::default()
+                });
+                let (scene, key) = scene(&app, false, || false, |_| true);
+                assert_eq!(key, (!keyless).then_some(Retained::as_ptr(&app) as usize));
+                let ordered = browser_candidates(
+                    &app,
+                    scene,
+                    |scene| {
+                        leaving.hand_back(10.4, &scene, true) == HandBack::Give { again: false }
+                    },
+                    || panic!("handback must take precedence"),
+                );
+                assert!(ordered.is_none());
+                assert_eq!(app.ivars().ordered.get(), 0);
+                assert_eq!(app.ivars().space.get(), 1);
+            }
+        }
     }
 }
 

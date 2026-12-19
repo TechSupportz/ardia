@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const SOURCE = fileURLToPath(new URL("../..", import.meta.url));
 
-export const PLATES = ["ChromeSurface", "LookFrost", "ChromeFrost", "LookGlass", "OverlayPlate", "ToastPlate", "Plate", "PlainPlate", "MenuMaterial"] as const;
+export const PLATES = ["ChromeSurface", "ChromeGlass", "PlusSurface", "LookFrost", "ChromeFrost", "LookGlass", "OverlayPlate", "ToastPlate", "Plate", "PlainPlate", "MenuMaterial"] as const;
 
 const INK_PROPS = /\b(color|placeholderTextColor|selectionColor|tintColor|roles|ink|dark)\s*=\s*\{/g;
 

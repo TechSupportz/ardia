@@ -6,8 +6,10 @@ import android.os.Looper
 import android.webkit.WebBackForwardList
 import android.webkit.WebHistoryItem
 import android.webkit.WebView
+import com.ardia.phone.PhoneSitePreferences
 import java.util.concurrent.TimeUnit
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -68,7 +70,8 @@ class WebViewPageCoverNavigationTest {
     @Before
     fun setUp() {
         context = RuntimeEnvironment.getApplication()
-        engine = DevelopmentWebViewEngine(context)
+        val preferences = PhoneSitePreferences(context.getSharedPreferences("cover-navigation-tests", Context.MODE_PRIVATE))
+        engine = DevelopmentWebViewEngine(context, sitePreferences = preferences)
         page = WebViewPage(
             id = "tab-cover",
             isPrivate = false,
@@ -124,5 +127,43 @@ class WebViewPageCoverNavigationTest {
         page.stop()
         assertFalse(page.hasPendingCoverNavigation(webView))
         assertTrue(page.coverNavigationAborted.value)
+    }
+
+    @Test
+    fun stopRestoresTheCommittedPageForZoom() {
+        val committed = requireNotNull(webView.url)
+        val pending = "https://other.example/slow"
+        page.historyUpdated(webView, committed, isReload = false)
+        page.setPageZoom(1.5)
+        page.load(pending)
+        page.pageStarted(webView, pending)
+        val provisional = page.state.value
+
+        page.stop()
+
+        val restored = page.state.value
+        assertTrue(restored.navigationGeneration > provisional.navigationGeneration)
+        assertTrue(restored.matchesNavigation(committed, restored.navigationGeneration))
+        assertFalse(restored.matchesNavigation(pending, provisional.navigationGeneration))
+        assertEquals(1.5, restored.pageZoom, 0.0)
+        page.setPageZoom(1.25)
+        assertEquals(1.25, engine.sitePreferences.pageZoom("example.com", false) ?: 1.0, 0.0)
+    }
+
+    @Test
+    fun stoppedNavigationZoomRestorationAdvancesTheViewVersion() {
+        val committed = requireNotNull(webView.url)
+        val pending = "https://other.example/slow"
+        page.historyUpdated(webView, committed, isReload = false)
+        page.setPageZoom(1.5)
+        page.load(pending)
+        page.pageStarted(webView, pending)
+        assertEquals(100, webView.settings.textZoom)
+        val provisionalVersion = page.viewVersion
+
+        page.stop()
+
+        assertEquals(150, webView.settings.textZoom)
+        assertEquals(provisionalVersion + 1, page.viewVersion)
     }
 }

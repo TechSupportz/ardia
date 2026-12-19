@@ -2,9 +2,8 @@ import type { CleanedTitle, CleanedUrl, LinkText } from "@ardia/core/src/cleanUr
 import { clipboard, pages, system as nativeSystem, type ClipboardOffer } from "@ardia/phone-native";
 import { getStringAsync, hasStringAsync, setStringAsync } from "expo-clipboard";
 import { requireOptionalNativeModule } from "expo-modules-core";
-import { AndroidHaptics, impactAsync, ImpactFeedbackStyle, notificationAsync, NotificationFeedbackType, performAndroidHapticsAsync, selectionAsync } from "expo-haptics";
 import { getLocales } from "expo-localization";
-import { Image, Linking, Platform, Share } from "react-native";
+import { Image, Linking, Share } from "react-native";
 
 export const copyText = (text: string) => setStringAsync(text);
 
@@ -17,39 +16,6 @@ export const sharePageWithPrint = (pageId: string, url: CleanedUrl, title: Clean
 export const openExternal = (url: string) => Linking.openURL(url);
 
 export const preferredLanguage = () => getLocales()[0]?.languageCode ?? "en";
-
-const android = Platform.OS === "android";
-const ANDROID_CONFIRM = 30;
-const atLeast = (version: number) => Number(Platform.Version) >= version;
-
-export const tapHaptic = () => (android ? performAndroidHapticsAsync(AndroidHaptics.Virtual_Key) : impactAsync(ImpactFeedbackStyle.Light));
-
-export const pressHaptic = () => (android ? performAndroidHapticsAsync(AndroidHaptics.Long_Press) : impactAsync(ImpactFeedbackStyle.Medium));
-
-export const successHaptic = () =>
-  android ? performAndroidHapticsAsync(atLeast(ANDROID_CONFIRM) ? AndroidHaptics.Confirm : AndroidHaptics.Virtual_Key) : notificationAsync(NotificationFeedbackType.Success);
-
-export const warningHaptic = () =>
-  android ? performAndroidHapticsAsync(atLeast(ANDROID_CONFIRM) ? AndroidHaptics.Reject : AndroidHaptics.Long_Press) : notificationAsync(NotificationFeedbackType.Warning);
-
-export const errorHaptic = () =>
-  android ? performAndroidHapticsAsync(atLeast(ANDROID_CONFIRM) ? AndroidHaptics.Reject : AndroidHaptics.Long_Press) : notificationAsync(NotificationFeedbackType.Error);
-
-export const barPressHaptic = () => (android ? performAndroidHapticsAsync(AndroidHaptics.Virtual_Key) : impactAsync(ImpactFeedbackStyle.Light));
-
-export const tabLandedHaptic = () => (android ? performAndroidHapticsAsync(AndroidHaptics.Clock_Tick) : impactAsync(ImpactFeedbackStyle.Light));
-
-export const tickHaptic = () => (android ? performAndroidHapticsAsync(AndroidHaptics.Clock_Tick) : selectionAsync());
-
-const ANDROID_SEGMENT_TICK = 34;
-
-export const selectionHaptic = () =>
-  android
-    ? performAndroidHapticsAsync(atLeast(ANDROID_SEGMENT_TICK) ? AndroidHaptics.Segment_Tick : AndroidHaptics.Clock_Tick)
-    : selectionAsync();
-
-export const confirmHaptic = () =>
-  android ? performAndroidHapticsAsync(atLeast(ANDROID_CONFIRM) ? AndroidHaptics.Confirm : AndroidHaptics.Virtual_Key) : impactAsync(ImpactFeedbackStyle.Light);
 
 export const shareLinkList = (links: LinkText, title: string) => Share.share({ message: links, title });
 

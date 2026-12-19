@@ -1,3 +1,5 @@
+mod common;
+
 #[cfg(not(target_os = "macos"))]
 fn main() {}
 
@@ -33,6 +35,8 @@ mod macos {
     };
     use serde_json::Value;
 
+    use crate::common::native::{Run, pump, pump_until as wait};
+
     fn fake_native_view_container_class() -> &'static AnyClass {
         AnyClass::get(c"GPUINativeViewContainer").unwrap_or_else(|| {
             ClassBuilder::new(c"GPUINativeViewContainer", class!(NSView))
@@ -55,6 +59,7 @@ mod macos {
     const UPLOAD: &str = r#"<!doctype html><title>upload</title><input id="one" type="file" accept="image/*,.txt"><input id="many" type="file" multiple>
 <script>for (const field of document.querySelectorAll("input")) field.addEventListener("change", () => { document.body.dataset[field.id] = [...field.files].map((f) => f.name).join(","); });</script>"#;
     const THEME: &str = r##"<!doctype html><html><head><title>Theme removal</title><meta name="theme-color" content="#2E86DE"></head><body style="margin:0;background:#1E5A3C;min-height:1000px">Theme removal</body></html>"##;
+    const LONG_PROMPT: &str = r#"<!doctype html><title>long-prompt</title><script>addEventListener("load", () => setTimeout(() => { const value = "https://example.com/" + "reading-list/".repeat(12) + "end"; const kept = prompt("Edit Pinned Page", value) === value; const cancelled = prompt("Edit Pinned Page", value) === null; document.title = kept && cancelled ? "prompt-kept-then-cancelled" : "prompt-mismatch"; }, 0));</script>"#;
     const PICKER: &str = include_str!("../assets/content_blocker/element_picker.js");
 
     fn picker_page() -> String {
@@ -74,10 +79,11 @@ mod macos {
 
     struct Server {
         port: u16,
-        requests: Arc<Mutex<HashSet<String>>>,
+        requests: Mutex<HashSet<String>>,
+        pending: Mutex<Option<TcpStream>>,
     }
 
-    fn respond(mut stream: TcpStream, requests: &Arc<Mutex<HashSet<String>>>) {
+    fn respond(mut stream: TcpStream, server: &Server) {
         let mut reader = BufReader::new(match stream.try_clone() {
             Ok(s) => s,
             Err(_) => return,
@@ -99,7 +105,11 @@ mod macos {
         let mut body = vec![0u8; length];
         let _ = reader.read_exact(&mut body);
         let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-        if let Ok(mut seen) = requests.lock() {
+        if path == "/pending" {
+            *server.pending.lock().expect("pending request") = Some(stream);
+            return;
+        }
+        if let Ok(mut seen) = server.requests.lock() {
             seen.insert(path.clone());
         }
         if path == "/held" {
@@ -129,6 +139,7 @@ mod macos {
                 b"<title>dialogs</title><script>alert('a'); confirm('b'); prompt('c', 'd');</script>"
                     .to_vec(),
             ),
+            "/long-prompt" => ("200 OK", "text/html", "", LONG_PROMPT.as_bytes().to_vec()),
             "/media" | "/media?reload" => (
                 "200 OK",
                 "text/html",
@@ -174,38 +185,28 @@ mod macos {
         let _ = stream.write_all(&content);
     }
 
-    fn serve() -> Option<Server> {
+    fn closed_port_url() -> Option<String> {
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
         let port = listener.local_addr().ok()?.port();
-        let requests = Arc::new(Mutex::new(HashSet::new()));
-        let seen = requests.clone();
+        drop(listener);
+        Some(format!("http://127.0.0.1:{port}/"))
+    }
+
+    fn serve() -> Option<Arc<Server>> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let server = Arc::new(Server {
+            port: listener.local_addr().ok()?.port(),
+            requests: Mutex::default(),
+            pending: Mutex::default(),
+        });
+        let serving = server.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let seen = seen.clone();
-                std::thread::spawn(move || respond(stream, &seen));
+                let server = serving.clone();
+                std::thread::spawn(move || respond(stream, &server));
             }
         });
-        Some(Server { port, requests })
-    }
-
-    fn pump(slice: Duration) {
-        unsafe {
-            let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop];
-            let until: *mut AnyObject =
-                msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: slice.as_secs_f64()];
-            let _: () = msg_send![run_loop, runUntilDate: until];
-        }
-    }
-
-    fn wait(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(seconds);
-        while Instant::now() < deadline {
-            if done() {
-                return true;
-            }
-            pump(Duration::from_millis(20));
-        }
-        done()
+        Some(server)
     }
 
     fn any(seen: &Seen, test: impl Fn(&WebKitEvent) -> bool) -> bool {
@@ -234,23 +235,6 @@ mod macos {
             deflate(&format!("b1\t{rule}\n")),
         );
         resources
-    }
-
-    struct Run {
-        failures: Vec<String>,
-        passed: usize,
-    }
-
-    impl Run {
-        fn check(&mut self, name: &str, ok: bool) {
-            if ok {
-                self.passed += 1;
-                eprintln!("ok   {name}");
-            } else {
-                eprintln!("FAIL {name}");
-                self.failures.push(name.to_owned());
-            }
-        }
     }
 
     fn spec(tab: &TabId, url: String, seen: &Seen) -> PageSpec {
@@ -390,14 +374,20 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
         );
     }
 
+    const OFFSCREEN_SIZE: NSSize = NSSize::new(800.0, 600.0);
+
     fn host_in_window(tab: &TabId) -> Option<objc2::rc::Retained<AnyObject>> {
         let view = page::view(tab)?;
         unsafe {
-            let view: *mut AnyObject = view.0.cast();
-            let frame = objc2_foundation::NSRect::new(
-                objc2_foundation::NSPoint::new(-20000.0, -20000.0),
-                objc2_foundation::NSSize::new(800.0, 600.0),
-            );
+            let view = &*view.0.cast::<NSView>();
+            view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), OFFSCREEN_SIZE));
+            offscreen_window_showing(view)
+        }
+    }
+
+    fn offscreen_window_showing(view: &NSView) -> Option<Retained<AnyObject>> {
+        unsafe {
+            let frame = NSRect::new(NSPoint::new(-20000.0, -20000.0), OFFSCREEN_SIZE);
             let window: *mut AnyObject = msg_send![class!(NSWindow), alloc];
             let window: *mut AnyObject = msg_send![
                 window,
@@ -406,19 +396,295 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 backing: 2usize,
                 defer: objc2::runtime::Bool::YES
             ];
-            let window = objc2::rc::Retained::from_raw(window)?;
+            let window = Retained::from_raw(window)?;
             let _: () = msg_send![&*window, setReleasedWhenClosed: objc2::runtime::Bool::NO];
             let content: *mut AnyObject = msg_send![&*window, contentView];
             let _: () = msg_send![content, addSubview: view];
-            let view_frame =
-                objc2_foundation::NSRect::new(objc2_foundation::NSPoint::new(0.0, 0.0), frame.size);
-            let _: () = msg_send![view, setFrame: view_frame];
             let _: () = msg_send![&*window, orderBack: std::ptr::null::<AnyObject>()];
             Some(window)
         }
     }
 
-    fn uploads_reach_the_page(run: &mut Run, tab: &TabId, dir: &Path, base: &str, seen: &Seen) {
+    fn webkit_switch_frame_follows_native_visibility(run: &mut Run, base: &str) {
+        use ardia_app::coordinator::{AppCoordinator, CoordinatorConfig};
+        use ardia_state::{
+            BrowserState, BrowserStore, ids::IdGen, persistence::session::SessionData,
+        };
+        use ardia_ui::UiHost;
+
+        let _scope = ardia_app::control_scope::ControlScope::isolated();
+        let store = Arc::new(BrowserStore::in_memory(
+            BrowserState::from_session(SessionData::fresh(Default::default()), 0),
+            IdGen::with_launch("webkit-switch-frame"),
+        ));
+        let app = AppCoordinator::new(
+            store,
+            Arc::new(ardia_engine::MockBrowserEngine::started()),
+            CoordinatorConfig {
+                scratch: true,
+                ..Default::default()
+            },
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let tab = TabId::new("webkit-switch-frame");
+        page::open(spec(&tab, format!("{base}/theme"), &seen));
+        let frame = || app.page_frame(&tab);
+        let detached = frame();
+        run.check(
+            "the switch host reports a detached WebKit page as hidden",
+            detached.is_some_and(|frame| frame.widget_hidden),
+        );
+        let presents_after = |before: Option<ardia_engine::PageFrame>| {
+            wait(5, || {
+                before.zip(frame()).is_some_and(|(before, current)| {
+                    !current.widget_hidden && before.mark != current.mark
+                })
+            })
+        };
+        let Some((web, window, container)) = host_in_hidden_container(&tab) else {
+            page::close(&tab);
+            run.check(
+                "the WebKit switch test page mounts in a hidden native container",
+                false,
+            );
+            return;
+        };
+        unsafe {
+            let _: () = msg_send![&*web, _setWindowOcclusionDetectionEnabled: false];
+        }
+        let mounted = frame();
+        run.check(
+            "the switch host reports a WebKit page mounted in a hidden container as hidden",
+            mounted.is_some_and(|frame| frame.widget_hidden),
+        );
+        container.setHidden(false);
+        run.check(
+            "the switch host reports a WebKit page whose container is shown as visible",
+            frame().is_some_and(|frame| !frame.widget_hidden),
+        );
+        run.check(
+            "a WebKit page's first presentation after mounting advances the switch host's mark",
+            presents_after(mounted),
+        );
+        let drawn = frame();
+        container.setHidden(true);
+        let hidden = frame();
+        run.check(
+            "hiding the container keeps the drawn mark and reports the WebKit page as hidden",
+            drawn
+                .zip(hidden)
+                .is_some_and(|(drawn, hidden)| hidden.widget_hidden && hidden.mark == drawn.mark),
+        );
+        container.setHidden(false);
+        run.check(
+            "a WebKit page shown again advances the mark only after it presents again",
+            presents_after(hidden),
+        );
+        let before_move = frame();
+        web.removeFromSuperview();
+        let moved = host_in_window(&tab);
+        run.check(
+            "a WebKit page moved straight into a shown window advances the mark once it presents there",
+            moved.is_some() && presents_after(before_move),
+        );
+        container.setHidden(true);
+        container.addSubview(&web);
+        container.setHidden(false);
+        page::close(&tab);
+        web.removeFromSuperview();
+        unsafe {
+            let _: () = msg_send![&*window, close];
+            if let Some(moved) = moved {
+                let _: () = msg_send![&*moved, close];
+            }
+        }
+        pump(Duration::from_millis(500));
+        run.check(
+            "a WebKit page closed just after unhiding outlives its late presentation with no switch frame",
+            frame().is_none(),
+        );
+    }
+
+    fn host_in_hidden_container(
+        tab: &TabId,
+    ) -> Option<(Retained<WKWebView>, Retained<AnyObject>, Retained<NSView>)> {
+        let web = page::web_of(tab)?;
+        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), OFFSCREEN_SIZE);
+        let container: Retained<NSView> = unsafe {
+            let container: objc2::rc::Allocated<NSView> =
+                msg_send![fake_native_view_container_class(), alloc];
+            msg_send![container, initWithFrame: bounds]
+        };
+        container.setHidden(true);
+        web.setFrame(bounds);
+        container.addSubview(&web);
+        let window = offscreen_window_showing(&container)?;
+        Some((web, window, container))
+    }
+
+    fn worker_opener_follows_native_visibility(run: &mut Run, base: &str) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let [a, b] = ["worker-a", "worker-b"].map(|id| {
+            let tab = TabId::new(id);
+            page::open(spec(&tab, format!("{base}/strict"), &seen));
+            let (web, window, container) =
+                host_in_hidden_container(&tab).expect("mount worker opener");
+            (tab, web, window, container)
+        });
+        run.check(
+            "both worker openers commit the same origin",
+            wait(10, || {
+                [&a.0, &b.0].into_iter().all(|tab| {
+                    page::committed_document(tab).is_some_and(|(_, origin)| origin == base)
+                })
+            }),
+        );
+        let opener = || page::live_tab_for("native-test", Some(base)).map(|(tab, _)| tab);
+        for ((shown, _, _, front), (_, web, _, back)) in [(&a, &b), (&b, &a)] {
+            front.setHidden(false);
+            back.setHidden(true);
+            run.check(
+                "a worker prefers the shown tab over a tab hidden by its container",
+                web.window().is_some()
+                    && !web.isHidden()
+                    && web.isHiddenOrHasHiddenAncestor()
+                    && opener().as_ref() == Some(shown),
+            );
+            web.removeFromSuperview();
+            run.check(
+                "a worker prefers the shown tab over a detached tab",
+                web.window().is_none()
+                    && !web.isHiddenOrHasHiddenAncestor()
+                    && opener().as_ref() == Some(shown),
+            );
+            back.addSubview(web);
+        }
+        for (tab, web, window, _) in [a, b] {
+            page::close(&tab);
+            web.removeFromSuperview();
+            unsafe {
+                let _: () = msg_send![&*window, close];
+            }
+        }
+    }
+
+    struct PromptField {
+        value: String,
+        width: f64,
+        editable: bool,
+        single_line: bool,
+        scrollable: bool,
+        wraps: bool,
+    }
+
+    fn shown_dialog_view(tab: &TabId, tag: isize) -> Option<Retained<AnyObject>> {
+        let web: *mut AnyObject = page::view(tab)?.0.cast();
+        unsafe { msg_send![web, viewWithTag: tag] }
+    }
+
+    fn press_dialog_button(tab: &TabId, tag: isize) -> bool {
+        shown_dialog_view(tab, tag).is_some_and(|button| unsafe {
+            let _: () = msg_send![&*button, performClick: std::ptr::null::<AnyObject>()];
+            true
+        })
+    }
+
+    fn shown_prompt_field(tab: &TabId) -> Option<PromptField> {
+        let field = shown_dialog_view(tab, page::DIALOG_FIELD_TAG)?;
+        unsafe {
+            let is_text_field: bool = msg_send![&*field, isKindOfClass: class!(NSTextField)];
+            if !is_text_field {
+                return None;
+            }
+            let value: Retained<NSString> = msg_send![&*field, stringValue];
+            let frame: NSRect = msg_send![&*field, frame];
+            let cell: Retained<AnyObject> = msg_send![&*field, cell];
+            Some(PromptField {
+                value: value.to_string(),
+                width: frame.size.width,
+                editable: msg_send![&*field, isEditable],
+                single_line: msg_send![&*field, usesSingleLineMode],
+                scrollable: msg_send![&*cell, isScrollable],
+                wraps: msg_send![&*cell, wraps],
+            })
+        }
+    }
+
+    fn long_prompts_stay_on_one_scrolling_line(
+        run: &mut Run,
+        tab: &TabId,
+        base: &str,
+        seen: &Seen,
+    ) {
+        let Some(window) = host_in_window(tab) else {
+            run.check("the page hosts in a window for the prompt check", false);
+            return;
+        };
+        let expected = format!("https://example.com/{}end", "reading-list/".repeat(12));
+        page::load(tab, &format!("{base}/long-prompt"));
+        let mut field = None;
+        wait(10, || {
+            field = shown_prompt_field(tab);
+            field.is_some()
+        });
+        run.check(
+            "a page prompt shows its field while ARDIA_BACKGROUND is unset",
+            std::env::var_os("ARDIA_BACKGROUND").is_none() && field.is_some(),
+        );
+        if let Some(field) = &field {
+            eprintln!(
+                "prompt field: width={} editable={} singleLine={} scrollable={} wraps={} chars={}",
+                field.width,
+                field.editable,
+                field.single_line,
+                field.scrollable,
+                field.wraps,
+                field.value.chars().count()
+            );
+            run.check(
+                "a long prompt value stays on one horizontally scrolling line",
+                field.value == expected
+                    && field.editable
+                    && field.single_line
+                    && field.scrollable
+                    && !field.wraps
+                    && field.width == 340.0,
+            );
+        }
+        let first = shown_dialog_view(tab, page::DIALOG_FIELD_TAG);
+        let accepted = press_dialog_button(tab, page::DIALOG_FIRST_BUTTON);
+        let next_shown = wait(10, || {
+            shown_dialog_view(tab, page::DIALOG_FIELD_TAG).is_some_and(|next| {
+                first
+                    .as_ref()
+                    .is_some_and(|first| !std::ptr::eq(&*next, &**first))
+            })
+        });
+        let cancelled = next_shown && press_dialog_button(tab, page::DIALOG_FIRST_BUTTON + 1);
+        run.check(
+            "OK hands the page the long value unchanged and Cancel hands it null",
+            field.is_some()
+                && accepted
+                && cancelled
+                && wait(10, titled(seen, "prompt-kept-then-cancelled")),
+        );
+        unsafe {
+            let web: *mut AnyObject = page::view(tab).map_or(std::ptr::null_mut(), |v| v.0.cast());
+            if !web.is_null() {
+                let _: () = msg_send![web, removeFromSuperview];
+            }
+            let _: () = msg_send![&*window, close];
+        }
+    }
+
+    fn uploads_reach_the_page(
+        run: &mut Run,
+        tab: &TabId,
+        dir: &Path,
+        base: &str,
+        seen: &Seen,
+        server: &Server,
+    ) {
         let asks: Asks = Arc::new(Mutex::new(Vec::new()));
         let answers: Answers = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let (seen_asks, queued) = (asks.clone(), answers.clone());
@@ -475,8 +741,8 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
         );
         answer(ArmedPanel::Cancel);
         click_field(tab, "one");
-        pump(Duration::from_millis(500));
-        let cancelled_quietly = picked_names(tab, "one").as_deref() == Some("");
+        let cancelled_quietly =
+            wait(5, || asked().len() == 3) && picked_names(tab, "one").as_deref() == Some("");
         answer(ArmedPanel::Chose(vec![files[1].clone()]));
         click_field(tab, "one");
         run.check(
@@ -517,24 +783,25 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
         );
         let committed = page::committed_document(tab);
         let expected_origin = site_settings::origin_of(base);
-        let stalled = TcpListener::bind("127.0.0.1:0").ok();
-        let pending_kept_committed = if let Some(listener) = stalled.as_ref() {
-            let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-            page::load(tab, &format!("http://127.0.0.1:{port}/pending"));
-            pump(Duration::from_millis(250));
-            let during_pending = page::committed_document(tab);
-            page::stop(tab);
-            pump(Duration::from_millis(100));
-            during_pending == committed
-        } else {
-            false
-        };
-        drop(stalled);
+        page::load(tab, &format!("http://localhost:{}/pending", server.port));
+        let pending = wait(10, || {
+            server.pending.lock().is_ok_and(|request| request.is_some())
+        });
+        run.check("the cross-origin request reaches the server", pending);
+        let during_pending = page::committed_document(tab);
         run.check(
             "a pending navigation keeps the committed document count and origin paired",
-            committed.as_ref().is_some_and(|(count, origin)| {
-                *count > 0 && Some(origin.as_str()) == expected_origin.as_deref()
-            }) && pending_kept_committed,
+            pending
+                && committed.as_ref().is_some_and(|(count, origin)| {
+                    *count > 0 && Some(origin.as_str()) == expected_origin.as_deref()
+                })
+                && during_pending == committed,
+        );
+        page::stop(tab);
+        drop(server.pending.lock().expect("pending request").take());
+        run.check(
+            "the pending navigation stops",
+            wait(5, || !services::page_loading(tab)),
         );
         unsafe {
             let view: *mut AnyObject = page::view(tab).map_or(std::ptr::null_mut(), |v| v.0.cast());
@@ -656,10 +923,9 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 .lock()
                 .is_ok_and(|requests| requests.contains("/held"))
         });
-        pump(Duration::from_millis(500));
         run.check(
             "the backdrop stays and fills the page once it is in a window, while its navigation is pending",
-            window.is_some() && asked && backdrop_is(&tab, light, Some([800.0, 600.0])),
+            window.is_some() && asked && wait(5, || backdrop_is(&tab, light, Some([800.0, 600.0]))),
         );
         if let Some(view) = page::view(&tab) {
             unsafe {
@@ -668,16 +934,14 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 let _: () = msg_send![web, setFrame: frame];
             }
         }
-        pump(Duration::from_millis(200));
         run.check(
             "the backdrop follows the page when it is resized",
-            backdrop_is(&tab, light, Some([640.0, 480.0])),
+            wait(5, || backdrop_is(&tab, light, Some([640.0, 480.0]))),
         );
         page::recolor_backdrop(&tab, dark);
-        pump(Duration::from_millis(200));
         run.check(
             "an appearance change recolors the backdrop of a page that hasn't painted",
-            backdrop_is(&tab, dark, Some([640.0, 480.0])),
+            wait(5, || backdrop_is(&tab, dark, Some([640.0, 480.0]))),
         );
         HELD_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
         run.check(
@@ -714,15 +978,15 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
         let held = page::hold_retiring(&tab).is_some();
         let before = page::retiring_view(&tab).and_then(backdrop_on);
         page::recolor_backdrop(&tab, light);
-        pump(Duration::from_millis(200));
-        let after = page::retiring_view(&tab).and_then(backdrop_on);
         run.check(
             "a WebKit page held over a swap takes its window's new backdrop color",
             opened
                 && held
                 && page::view(&tab).is_none()
                 && backdrop_matches(before, dark, None)
-                && backdrop_matches(after, light, None),
+                && wait(5, || {
+                    backdrop_matches(page::retiring_view(&tab).and_then(backdrop_on), light, None)
+                }),
         );
         page::release_retiring(&tab);
         HELD_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -883,21 +1147,17 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 app.poll_parked();
                 loaded_index()
             });
-        app.refresh_site_panel(tab.clone());
-        for _ in 0..20 {
-            app.pump();
-            app.poll_parked();
-            pump(Duration::from_millis(10));
-        }
+        app.send(ardia_ui::HostCommand::RefreshSitePanel(tab.clone()));
         let queried = state
             .tab(tab.as_str())
             .map(|t| state.engine_profile(&t.profile_id))
             .unwrap_or_default();
-        let asked = ardia_app::webkit::site_answers::answer(
-            &queried,
-            "https://s6-stored.example",
-            "popups",
-        );
+        let asked = wait(5, || {
+            app.pump();
+            app.poll_parked();
+            ardia_app::webkit::site_answers::answer(&queried, "https://s6-stored.example", "popups")
+                == Some(true)
+        });
         let view_profile = ardia_app::webkit::site_answers::answer(
             "native-test",
             "https://s6-stored.example",
@@ -915,7 +1175,7 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
         eprintln!(
             "loaded {loaded}, asked profile and origin {asked:?}, the view's own profile {view_profile:?}, live origin {leaked:?}"
         );
-        loaded && asked == Some(true) && view_profile.is_none() && leaked.is_none()
+        loaded && asked && view_profile.is_none() && leaked.is_none()
     }
 
     fn poll_ready<T>(
@@ -924,16 +1184,14 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
     ) -> Option<T> {
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
-        let deadline = Instant::now() + Duration::from_secs(seconds);
-        loop {
+        let mut result = None;
+        wait(seconds, || {
             if let std::task::Poll::Ready(value) = work.as_mut().poll(&mut cx) {
-                return Some(value);
+                result = Some(value);
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            pump(Duration::from_millis(20));
-        }
+            result.is_some()
+        });
+        result
     }
 
     fn a_clear_cancels_a_carry_write_in_flight(origin: &str, tab: &TabId) -> bool {
@@ -954,6 +1212,7 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             StorageChange {
                 set: vec![("s31".into(), "late".into())],
                 remove: Vec::new(),
+                remove_if: Vec::new(),
             },
         );
         let mut late = native::write(profile, epoch, vec![cookie], Vec::new(), storage, None);
@@ -1044,6 +1303,7 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             StorageChange {
                 set: vec![("stale-storage".into(), "late".into())],
                 remove: Vec::new(),
+                remove_if: Vec::new(),
             },
         );
         let mut write = native::write(profile, epoch, Vec::new(), Vec::new(), storage, Some(still));
@@ -1105,18 +1365,21 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
         let profile = "clip@native-clipboard";
         let url = "https://clipboard.example/";
         site_settings::set_private_choice(profile, url.trim_end_matches('/'), "clipboard", "block");
-        let (first_guarded, freed) = objc2::rc::autoreleasepool(|_| {
+        let (first_guarded, freed, previous) = objc2::rc::autoreleasepool(|_| {
             let controller = unsafe { WKUserContentController::new(mtm) };
             let web = page_on(mtm, &controller);
             let guarded = apply_settings(mtm, &web, profile, url) && clipboard_guarded(&web);
             let shown = unsafe { web.configuration().userContentController() };
-            (guarded, Retained::as_ptr(&shown) as usize)
+            (
+                guarded,
+                Retained::as_ptr(&shown) as usize,
+                objc2::rc::Weak::from_retained(&shown),
+            )
         });
-        if !first_guarded {
+        if !first_guarded || !wait(5, || previous.load().is_none()) {
             site_settings::end_private_session("native-clipboard");
             return Some(false);
         }
-        pump(Duration::from_millis(200));
         let mut held = Vec::new();
         let reused = (0..20_000).find_map(|_| {
             let controller = unsafe { WKUserContentController::new(mtm) };
@@ -1473,8 +1736,19 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 any(&seen, |e| matches!(e, WebKitEvent::FindMatches(Some(3), _)))
             }),
         );
+        let before_find = seen.lock().map(|events| events.len()).unwrap_or(0);
         page::find(&tab, "needle", false);
-        pump(Duration::from_millis(300));
+        run.check(
+            "reverse find reports a fresh result",
+            wait(5, || {
+                seen.lock().is_ok_and(|events| {
+                    events
+                        .iter()
+                        .skip(before_find)
+                        .any(|(_, event)| matches!(event, WebKitEvent::FindMatches(Some(3), _)))
+                })
+            }),
+        );
         page::stop_finding(&tab);
 
         page::zoom_step(&tab, 1);
@@ -1513,9 +1787,11 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             wait(10, titled(&seen, "dialogs")),
         );
 
+        long_prompts_stay_on_one_scrolling_line(&mut run, &tab, &base, &seen);
+
         page::load(&tab, &format!("{base}/upload"));
         if wait(10, titled(&seen, "upload")) {
-            uploads_reach_the_page(&mut run, &tab, &scratch, &base, &seen);
+            uploads_reach_the_page(&mut run, &tab, &scratch, &base, &seen, &server);
         } else {
             run.check("the upload page loads", false);
         }
@@ -1534,12 +1810,17 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             folder.join("native.txt").is_file(),
         );
 
-        page::load(&tab, "http://127.0.0.1:1/");
+        let unreachable = closed_port_url();
+        if let Some(unreachable) = &unreachable {
+            page::load(&tab, unreachable);
+        }
         run.check(
             "an unreachable host shows the error page",
-            wait(15, || {
-                any(&seen, |e| {
-                    matches!(e, WebKitEvent::Navigation(n) if n.url.starts_with("http://127.0.0.1:1") && !n.loading && !n.title.is_empty())
+            unreachable.as_deref().is_some_and(|unreachable| {
+                wait(15, || {
+                    any(&seen, |e| {
+                        matches!(e, WebKitEvent::Navigation(n) if n.url.starts_with(unreachable) && !n.loading && !n.title.is_empty())
+                    })
                 })
             }),
         );
@@ -1637,14 +1918,20 @@ true"#,
                 &|e: &WebKitEvent| matches!(e, WebKitEvent::Navigation(n) if n.url.ends_with("/again") && !n.loading),
             )
         });
-        page::go_back(&tab);
-        pump(Duration::from_millis(500));
-        page::go_forward(&tab);
-        pump(Duration::from_millis(500));
-        page::reload(&tab, false);
-        pump(Duration::from_millis(500));
-        page::reload(&tab, true);
-        pump(Duration::from_millis(500));
+        let navigate = |command: fn(&TabId)| {
+            let before = page::document_count(&tab);
+            command(&tab);
+            wait(10, || {
+                page::document_count(&tab) > before && !services::page_loading(&tab)
+            })
+        };
+        run.check("back finishes", navigate(page::go_back));
+        run.check("forward finishes", navigate(page::go_forward));
+        run.check("reload finishes", navigate(|tab| page::reload(tab, false)));
+        run.check(
+            "reload from origin finishes",
+            navigate(|tab| page::reload(tab, true)),
+        );
         page::stop(&tab);
 
         page::flush_history();
@@ -1758,7 +2045,7 @@ true"#,
                 ardia_app::webkit::page_text::hex_upper("native-test")
             ))
             .join(ardia_app::webkit::page_text::hex_upper("native-cookie"));
-        let saved = tab_history.is_file();
+        let saved = wait(5, || tab_history.is_file());
         let cleared = Arc::new(Mutex::new(false));
         let flag = cleared.clone();
         page::clear_browsing_data(
@@ -1794,11 +2081,12 @@ true"#,
             a_storage_write_whose_move_went_stale_while_loading_never_runs(&origin),
         );
         page::flush_history();
+        let cleared_history = wait(5, || !tab_history.exists());
         page::close(&cookie_tab);
         pump(Duration::from_millis(300));
         run.check(
             "clearing history drops saved tab history and stops pages saved before it",
-            saved && !tab_history.exists(),
+            saved && cleared_history && !tab_history.exists(),
         );
 
         site_settings::remember_policy(
@@ -2196,10 +2484,54 @@ true"#,
                 "ArdiaWKWebView emits UnclaimedEscape only for unmodified Escape, not Shift+Escape or Cmd+.",
                 esc_loaded && plain_emitted && shift_ignored && cmd_dot_ignored,
             );
+            run.check(
+                "ArdiaWKWebView reports a key in the page as the person's own input",
+                esc_loaded && any(&esc_seen, |e| matches!(e, WebKitEvent::PersonInput)),
+            );
+
+            let mouse_seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let mouse_tab = TabId::new("mouse-native");
+            let mouse_handle = page::open(spec(&mouse_tab, format!("{base}/"), &mouse_seen));
+            let mouse_loaded = wait(5, || {
+                any(
+                    &mouse_seen,
+                    |e| matches!(e, WebKitEvent::Navigation(n) if !n.loading && n.title == "Native test"),
+                )
+            });
+            let clicked = if let Some(handle) = mouse_handle {
+                let web = handle.0.cast::<AnyObject>();
+                unsafe {
+                    let click: Retained<AnyObject> = msg_send![
+                        class!(NSEvent),
+                        mouseEventWithType: objc2_app_kit::NSEventType::LeftMouseDown,
+                        location: NSPoint::new(10.0, 10.0),
+                        modifierFlags: objc2_app_kit::NSEventModifierFlags::empty(),
+                        timestamp: 0.0f64,
+                        windowNumber: 0isize,
+                        context: std::ptr::null::<AnyObject>(),
+                        eventNumber: 0isize,
+                        clickCount: 1isize,
+                        pressure: 1.0f32
+                    ];
+                    let _: () = msg_send![web, mouseDown: &*click];
+                }
+                wait(2, || {
+                    any(&mouse_seen, |e| matches!(e, WebKitEvent::PersonInput))
+                })
+            } else {
+                false
+            };
+            page::close(&mouse_tab);
+            run.check(
+                "ArdiaWKWebView reports a click in the page as the person's own input",
+                mouse_loaded && clicked,
+            );
         }
 
         theme_removals_resample_the_page(&mut run, &base);
         a_peek_page_waits_for_its_first_paint_on_ardias_backdrop(&mut run, &base, &server);
+        webkit_switch_frame_follows_native_visibility(&mut run, &base);
+        worker_opener_follows_native_visibility(&mut run, &base);
         let _ = std::fs::remove_dir_all(&scratch);
         eprintln!("{} passed, {} failed", run.passed, run.failures.len());
         if run.failures.is_empty() { 0 } else { 1 }

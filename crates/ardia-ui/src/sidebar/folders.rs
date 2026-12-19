@@ -1,3 +1,4 @@
+use crate::primitives::controls::TabControl;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -5,7 +6,7 @@ use std::time::Instant;
 
 use ardia_state::model::{TabPin, TileFolder};
 use ardia_state::tabs::Tab;
-use ardia_state::{Action, TabId, WindowId};
+use ardia_state::{TabId, WindowId};
 use ardia_theme::layout::sidebar;
 use gpui::{
     AnyElement, App, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
@@ -13,17 +14,18 @@ use gpui::{
 };
 
 use crate::msg::Msg;
-use crate::primitives::a11y::Accessible;
 use crate::primitives::fade_label::fade_label;
-use crate::primitives::favicon::render_favicon;
 use crate::primitives::icons::{Icon, icon};
+use crate::primitives::tokens::{radius, space, type_size};
 use crate::scale::{points, px};
 use crate::sidebar::drag_motion::{ROOM_OMEGA, Slide};
+use crate::sidebar::motion_clock;
 use crate::sidebar::tab_row::row_id;
+use crate::sidebar::{member_icon, row_look};
 use crate::window::chrome::Chrome;
 
-pub const PANEL_GAP: f32 = 6.0;
-pub const PANEL_PAD: f32 = 6.0;
+pub const PANEL_GAP: f32 = ardia_theme::tokens::space::S;
+pub const PANEL_PAD: f32 = ardia_theme::tokens::space::S;
 pub const MOSAIC_CELL: f32 = 14.0;
 pub const MOSAIC_MAX: usize = 4;
 pub const BADGE_INSET: (f32, f32) = (5.0, 4.0);
@@ -51,8 +53,26 @@ pub enum TileCell {
     Tab(Arc<Tab>),
     Folder {
         folder: TileFolder,
-        members: Vec<Arc<Tab>>,
+        members: FolderMembers,
     },
+}
+
+pub type FolderMembers = std::rc::Rc<Vec<Arc<Tab>>>;
+
+pub(super) fn folder_ghost(
+    c: &Chrome,
+    ghost: &mut crate::sidebar::drag::Ghost,
+    folder: &TileFolder,
+    members: &[Arc<Tab>],
+) -> Vec<TabId> {
+    ghost.title = SharedString::from(folder_label(folder));
+    ghost.art = Some(crate::sidebar::drag::GhostArt::Mosaic(
+        mosaic_rows(members)
+            .into_iter()
+            .map(|row| row.iter().map(|t| c.tile_favicon(t)).collect())
+            .collect(),
+    ));
+    members.iter().map(|tab| tab.id.clone()).collect()
 }
 
 impl TileCell {
@@ -65,7 +85,11 @@ impl TileCell {
 }
 
 pub fn folder_label(folder: &TileFolder) -> String {
-    let name = folder.name.trim();
+    folder_name(&folder.name)
+}
+
+pub(crate) fn folder_name(name: &str) -> String {
+    let name = name.trim();
     if name.is_empty() {
         "Folder".to_owned()
     } else {
@@ -90,14 +114,14 @@ pub fn tile_cells(tiles: &[Arc<Tab>]) -> Vec<TileCell> {
             Some(folder) => match at.get(&folder.id) {
                 Some(index) => {
                     if let TileCell::Folder { members, .. } = &mut out[*index] {
-                        members.push(Arc::clone(tab));
+                        std::rc::Rc::make_mut(members).push(Arc::clone(tab));
                     }
                 }
                 None => {
                     at.insert(folder.id.clone(), out.len());
                     out.push(TileCell::Folder {
                         folder: folder.clone(),
-                        members: vec![Arc::clone(tab)],
+                        members: std::rc::Rc::new(vec![Arc::clone(tab)]),
                     });
                 }
             },
@@ -117,10 +141,10 @@ pub fn cell_count(tiles: &[Arc<Tab>]) -> usize {
         .count()
 }
 
-pub fn mosaic_rows(members: &[Arc<Tab>]) -> Vec<Vec<Arc<Tab>>> {
-    let shown: Vec<Arc<Tab>> = members.iter().take(MOSAIC_MAX).cloned().collect();
+pub fn mosaic_rows<T>(members: &[T]) -> Vec<&[T]> {
+    let shown = &members[..members.len().min(MOSAIC_MAX)];
     if shown.len() > 2 {
-        vec![shown[..2].to_vec(), shown[2..].to_vec()]
+        vec![&shown[..2], &shown[2..]]
     } else {
         vec![shown]
     }
@@ -132,6 +156,26 @@ pub fn shown_folder_tab(c: &Chrome, members: &[Arc<Tab>]) -> Option<Arc<Tab>> {
 }
 
 pub fn folder_mosaic(c: &Chrome, members: &[Arc<Tab>], width: f32) -> AnyElement {
+    mosaic(members, width, |tab| {
+        div()
+            .debug_selector({
+                let id = tab.id.clone();
+                move || format!("folder-mosaic-icon:{}", id.as_str())
+            })
+            .child(member_icon::member_icon(
+                c,
+                tab,
+                row_look::row_marks(c.state, tab),
+                MOSAIC_CELL,
+            ))
+    })
+}
+
+pub(crate) fn mosaic<T, G: IntoElement>(
+    members: &[T],
+    width: f32,
+    glyph: impl Fn(&T) -> G,
+) -> AnyElement {
     div()
         .w(px(width))
         .h(px(sidebar::pinned_tile_height()))
@@ -143,21 +187,22 @@ pub fn folder_mosaic(c: &Chrome, members: &[Arc<Tab>], width: f32) -> AnyElement
                 .flex()
                 .items_center()
                 .justify_around()
-                .children(row.into_iter().map(|tab| {
+                .children(row.iter().map(|member| {
                     div()
                         .flex_none()
                         .size(px(MOSAIC_CELL))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(render_favicon(&c.favicon(&tab), MOSAIC_CELL, c.p))
+                        .child(glyph(member))
                 }))
         }))
         .into_any_element()
 }
 
-pub fn folder_badge(c: &Chrome) -> AnyElement {
+pub fn folder_badge(color: gpui::Hsla) -> AnyElement {
     div()
+        .debug_selector(|| "folder-badge".into())
         .absolute()
         .right(px(BADGE_INSET.0))
         .bottom(px(BADGE_INSET.1))
@@ -166,7 +211,7 @@ pub fn folder_badge(c: &Chrome) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .child(icon(Icon::Folder, BADGE_GLYPH, c.p.text_secondary))
+        .child(icon(Icon::Folder, BADGE_GLYPH, color))
         .into_any_element()
 }
 
@@ -213,7 +258,7 @@ pub fn toggle_folder_panel(window: WindowId, folder: String, active: Option<TabI
             window,
             folder,
             active,
-            since: Instant::now(),
+            since: motion_clock::now(),
         });
         !same
     })
@@ -333,30 +378,36 @@ pub fn folder_hover_key(folder: &str) -> String {
 fn member_row(c: &Chrome, tab: &Arc<Tab>) -> AnyElement {
     let p = *c.p;
     let active = c.is_active(&tab.id);
+    let hover_key = c.window.id.as_str().to_owned();
+    let hover_item = format!("folder-member:{}", tab.id.as_str());
+    let hovered = row_look::is_hovered(&hover_key, &hover_item);
+    let marks = row_look::shown_marks(c.state, tab, active, hovered);
+    let redraw = crate::window::panes::redraw_here();
     let emit = c.emit.clone();
     let menu_emit = c.emit.clone();
     let id = tab.id.clone();
     let menu_id = tab.id.clone();
-    div()
-        .id(row_id("folder-member", tab.id.as_str()))
-        .a11y_button(crate::sidebar::tab_row::shown_title(c, tab))
+    let member = TabControl::action(
+        row_id("folder-member", tab.id.as_str()),
+        crate::sidebar::tab_row::shown_title(c, tab),
+        sidebar::row_height(),
+        member_radius(),
+    );
+    member
         .aria_selected(active)
         .debug_selector({
             let id = tab.id.clone();
             move || format!("folder-member:{}", id.as_str())
         })
         .flex_none()
-        .h(px(sidebar::row_height()))
-        .pl(px(sidebar::ROW_CONTENT_LEFT))
-        .pr(px(sidebar::ROW_CONTENT_LEFT))
-        .rounded(px(8.))
-        .flex()
-        .items_center()
+        .map(|this| {
+            TabControl::content_inset(this, sidebar::ROW_CONTENT_LEFT, sidebar::ROW_CONTENT_LEFT)
+        })
         .gap(px(sidebar::DIA_ROW_TITLE_GAP))
-        .when(active, |this| this.bg(p.pinned_selected_fill))
-        .when(!active, |this| {
-            this.hover(move |style| style.bg(p.tab_hover))
-                .active(move |style| style.bg(p.tab_pressed))
+        .map(|this| TabControl::selected_fill(this, active, &p))
+        .when(!active, |this| TabControl::interactive(this, &p))
+        .on_hover(move |hovered, window, cx| {
+            row_look::set_hovered(&hover_key, &hover_item, *hovered, redraw, window, cx)
         })
         .on_click(move |_, window, cx| {
             close_folder_panel();
@@ -381,17 +432,29 @@ fn member_row(c: &Chrome, tab: &Arc<Tab>) -> AnyElement {
                 cx,
             );
         })
-        .child(render_favicon(
-            &c.favicon(tab),
-            c.look.icon_points(sidebar::ROW_FAVICON),
-            c.p,
-        ))
+        .child(
+            div()
+                .debug_selector({
+                    let id = tab.id.clone();
+                    move || format!("folder-member-icon:{}", id.as_str())
+                })
+                .child(member_icon::member_icon(
+                    c,
+                    tab,
+                    marks,
+                    c.look.icon_points(sidebar::ROW_FAVICON),
+                )),
+        )
         .child(fade_label(
             crate::window::chrome::tab_title(tab),
-            if active { p.text } else { p.text_tab },
-            c.points(13.),
+            marks.title_ink(if active { p.text } else { p.text_tab }),
+            c.points(type_size::body()),
         ))
         .into_any_element()
+}
+
+fn member_radius() -> f32 {
+    row_look::chrome_radius().max(ardia_theme::tokens::concentric(radius::card(), PANEL_PAD))
 }
 
 fn panel_body(
@@ -404,11 +467,9 @@ fn panel_body(
     let menu_emit = c.emit.clone();
     let menu_folder = folder.id.clone();
     let handle = crate::sidebar::scroll_edge::handle(&panel_scroll_key(&c.window.id));
-    crate::primitives::controls::glass_panel(
+    p.popover_panel(
         SharedString::from(format!("folder-panel-body:{}", folder.id)),
-        p.glass,
-        12.,
-        &p,
+        radius::card(),
     )
     .w(px(width))
     .p(px(PANEL_PAD))
@@ -429,10 +490,10 @@ fn panel_body(
                     cx,
                 );
             })
-            .px(px(6.))
-            .pt(px(2.))
-            .pb(px(6.))
-            .text_size(px(c.points(11.)))
+            .px(px(space::S))
+            .pt(px(space::XXS))
+            .pb(px(space::S))
+            .text_size(px(c.points(type_size::caption())))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.text_secondary)
             .truncate()
@@ -540,7 +601,7 @@ impl RenderOnce for FolderPanelSlot {
         let (top_inset, bottom_inset) = self.insets;
         let redraw = crate::window::panes::redraw_here();
         let window_id = self.window.clone();
-        let now = Instant::now();
+        let now = motion_clock::now();
         div()
             .absolute()
             .top_0()
@@ -575,18 +636,6 @@ impl RenderOnce for FolderPanelSlot {
                     })
             }))
     }
-}
-
-pub fn dissolve_folder(members: &[Arc<Tab>]) -> Vec<Msg> {
-    members
-        .iter()
-        .map(|tab| {
-            Msg::Store(Action::SetPin {
-                tab: tab.id.clone(),
-                pin: Some(TabPin::TILE),
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]

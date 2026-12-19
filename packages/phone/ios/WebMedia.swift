@@ -62,6 +62,7 @@ final class WebMedia {
   private var leftWhilePlaying = false
   private var leftPlaying: [PageMediaDeparture.Frame] = []
   private let defaults: UserDefaults
+  private lazy var gestures = WebVideoGestures(media: self)
   private let host: Host
 
   struct Host {
@@ -93,7 +94,10 @@ final class WebMedia {
   }
 
   var scripts: [WKUserScript] {
-    [WKUserScript(source: PageMediaScript.source(keepsPlaying: settings.keepsPlaying), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)]
+    [
+      WKUserScript(source: PageMediaScript.source(keepsPlaying: settings.keepsPlaying), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page),
+      WKUserScript(source: PageVideoButtonScript.source, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page),
+    ]
   }
 
   func attach(to controller: WKUserContentController) {
@@ -198,6 +202,8 @@ final class WebMedia {
 
   func best(_ pageID: String) -> Frame? {
     frames[pageID]?.values.max { a, b in
+      let aFullscreen = a.report.isFullscreen && a.report.hasVideo, bFullscreen = b.report.isFullscreen && b.report.hasVideo
+      if aFullscreen != bFullscreen { return !aFullscreen }
       let aPlaying = a.report.state == .playing, bPlaying = b.report.state == .playing
       if aPlaying != bPlaying { return !aPlaying }
       return aPlaying ? a.startedAt < b.startedAt : a.updatedAt < b.updatedAt
@@ -205,6 +211,7 @@ final class WebMedia {
   }
 
   private func publish(_ pageID: String) {
+    gestures.follow(fullscreenVideoPage())
     let frame = best(pageID)
     let next = Sent(report: frame?.report, startedAt: frame?.startedAt ?? 0, isPrivate: host.isPrivate(pageID))
     let answersACommand = answeredSince[pageID].map { ProcessInfo.processInfo.systemUptime - $0 < Self.answerWindow } ?? false
@@ -263,6 +270,7 @@ final class WebMedia {
     known[pageID] = nil
     guard frames.removeValue(forKey: pageID) != nil || sent[pageID] != nil else { return }
     sent[pageID] = nil
+    gestures.follow(fullscreenVideoPage())
     host.send(["name": "pages.media", "pageId": pageID, "state": "none", "isPrivate": false])
     keepPlayingPagesLive()
   }
@@ -276,12 +284,17 @@ final class WebMedia {
     publish(pageID)
   }
 
-  func command(_ pageID: String, _ name: String, seconds: Double?) async -> Bool {
-    guard let command = PageMediaCommand(rawValue: name), [.play, .pause, .skip, .previous, .next, .pictureInPicture, .leavePictureInPicture].contains(command), let frame = best(pageID) else { return false }
+  func command(_ pageID: String, _ name: String, seconds: Double?, fullscreen: Bool = false) async -> Bool {
+    guard let command = PageMediaCommand(rawValue: name), [.play, .pause, .skip, .seek, .previous, .next, .pictureInPicture, .leavePictureInPicture].contains(command), let frame = best(pageID) else { return false }
+    if fullscreen, !(frame.report.isFullscreen && frame.report.hasVideo) { return false }
     if command == .pictureInPicture, !(Self.pictureInPictureSupported && frame.report.hasVideo) { return false }
-    let step = command == .skip ? PageMediaCommand.skipSeconds(seconds) : nil
-    if command == .skip, step == nil { return false }
-    guard let (webView, frameInfo, script) = prepare(command, pageID: pageID, token: frame.report.token, seconds: step) else { return false }
+    let step: Int? = switch command {
+    case .skip: PageMediaCommand.skipSeconds(seconds)
+    case .seek: PageMediaCommand.seekSecond(seconds)
+    default: nil
+    }
+    if command == .skip || command == .seek, step == nil { return false }
+    guard let (webView, frameInfo, script) = prepare(command, pageID: pageID, token: frame.report.token, seconds: step, stamp: fullscreen ? frame.report.playback : 0, fullscreen: fullscreen) else { return false }
     answeredSince[pageID] = ProcessInfo.processInfo.systemUptime
     let answer = try? await webView.evaluateJavaScript(script, in: frameInfo, contentWorld: .page)
     let accepted = answer as? Bool == true
@@ -289,9 +302,25 @@ final class WebMedia {
     return accepted
   }
 
-  private func prepare(_ command: PageMediaCommand, pageID: String, token: String, seconds: Int?, stamp: Int = 0, leftAt: Int = 0) -> (WKWebView, WKFrameInfo, String)? {
+  func clock(_ pageID: String) -> VideoClock? {
+    guard let frame = best(pageID), frame.report.isFullscreen, frame.report.hasVideo, frame.report.state != .none else { return nil }
+    let playing = frame.report.state == .playing
+    let moved = playing ? max(0, ProcessInfo.processInfo.systemUptime - frame.updatedAt) * frame.report.rate : 0
+    let duration = frame.report.duration
+    let position = duration.map { min(frame.report.position + moved, $0) } ?? frame.report.position + moved
+    return VideoClock(position: position, duration: duration, playing: playing)
+  }
+
+  private func fullscreenVideoPage() -> String? {
+    frames.keys.sorted().first { pageID in
+      guard let report = best(pageID)?.report else { return false }
+      return report.isFullscreen && report.hasVideo
+    }
+  }
+
+  private func prepare(_ command: PageMediaCommand, pageID: String, token: String, seconds: Int?, stamp: Int = 0, leftAt: Int = 0, fullscreen: Bool = false) -> (WKWebView, WKFrameInfo, String)? {
     Self.trace("command \(pageID) \(token) \(command.rawValue) \(seconds.map(String.init) ?? "")\(stamp > 0 ? " stamp=\(stamp)" : "")")
-    guard let frame = frames[pageID]?[token]?.frame ?? known[pageID]?[token]?.frame, let webView = host.webView(pageID), let script = command.script(token: token, seconds: seconds, stamp: stamp, leftAt: leftAt) else { return nil }
+    guard let frame = frames[pageID]?[token]?.frame ?? known[pageID]?[token]?.frame, let webView = host.webView(pageID), let script = command.script(token: token, seconds: seconds, stamp: stamp, leftAt: leftAt, fullscreen: fullscreen) else { return nil }
     return (webView, frame, script)
   }
 
@@ -427,6 +456,10 @@ final class WebMedia {
   private func returnToTab(_ pageID: String) {
     report(.returnedToTab, pageID: pageID)
     host.send(["name": "pages.mediaReturn", "pageId": pageID])
+  }
+
+  func videoAssistant(_ action: String, pageID: String) {
+    host.send(["name": "pages.videoAssistant", "action": action, "isPrivate": host.isPrivate(pageID)])
   }
 
   private func report(_ outcome: Outcome, pageID: String?) {

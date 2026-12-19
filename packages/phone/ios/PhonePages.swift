@@ -69,7 +69,7 @@ final class PhonePages {
     engine.openUniversalLink = { url in await UIApplication.shared.open(url, options: [.universalLinksOnly: true]) }
     engine.onVisit = { [weak self] tabID, visit in
       guard let self, let pageID = self.pageIDs[tabID] else { return }
-      self.send(pageID, "page.visited", ["url": visit.url, "title": visit.title, "kind": PagePayloads.visitKind(visit.kind)])
+      self.send(pageID, "page.visited", ["url": visit.url, "title": PagePayloads.pageTitle(visit.title), "kind": PagePayloads.visitKind(visit.kind)])
     }
     engine.onCloseRequested = { [weak self] tabID in
       guard let self, let pageID = self.pageIDs[tabID] else { return }
@@ -78,6 +78,7 @@ final class PhonePages {
     engine.onPageProcess = { [weak self] tabID, outcome, _ in
       guard let self, let pageID = self.pageIDs[tabID] else { return }
       self.media?.pageEnded(pageID)
+      self.watchers[pageID]?.processOutcome(outcome)
       self.send(pageID, "page.processEnded", ["outcome": outcome.rawValue])
     }
     engine.onPopup = { [weak self] opener, popup in self?.popupOpened(from: opener, popup: popup) }
@@ -215,9 +216,9 @@ final class PhonePages {
   }
 
   @discardableResult
-  func open(_ pageID: String, url: String?, title: String?, isPrivate: Bool, savedState: String?) throws -> WebTab {
-    if let existing = page(pageID) { return existing }
-    if let tabID = tabIDs[pageID], let page = engine.webTab(for: tabID) {
+  func open(_ pageID: String, url: String?, title: String?, isPrivate: Bool, savedState: String?, primed: Bool = false) throws -> WebTab {
+    if let existing = page(pageID), !primed || existing.isLive { return existing }
+    if let tabID = tabIDs[pageID], let page = engine.webTab(for: tabID, primed: primed) {
       watch(pageID, page)
       return page
     }
@@ -232,7 +233,7 @@ final class PhonePages {
     tabIDs[pageID] = tab.id
     pageIDs[tab.id] = pageID
     if shownPageID == pageID { engine.show(tab.id) }
-    guard let page = engine.webTab(for: tab.id) else {
+    guard let page = engine.webTab(for: tab.id, primed: primed) else {
       forget(pageID)
       throw PagePayloads.error("ERR_NO_PAGE", "The page \(pageID) could not be opened")
     }
@@ -244,6 +245,11 @@ final class PhonePages {
     guard let tabID = tabIDs[pageID] else { return nil }
     engine.tabs.select(tabID)
     return engine.webTab(for: tabID)
+  }
+
+  func activateHost(_ host: PageView) {
+    if !host.primed, !host.parked, let pageID = host.registeredPageID { _ = activate(pageID) }
+    PhoneHandoff.refresh(host)
   }
 
   func close(_ pageID: String) {
@@ -454,6 +460,7 @@ final class PhonePages {
       if name == "page.state" { self?.visuals.changed(pageID, .state) }
       self?.send(pageID, name, fields)
     }, visualChange: { [weak self] change in self?.visuals.changed(pageID, change) })
+    NotificationCenter.default.post(name: .ardiaPageOpened, object: nil, userInfo: ["pageId": pageID])
   }
 
   func send(_ pageID: String, _ name: String, _ fields: [String: Any?]) {

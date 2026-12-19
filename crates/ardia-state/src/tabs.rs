@@ -1,8 +1,8 @@
-use crate::ids::{ProfileId, TabId, WindowId};
+use crate::ids::{ContainerId, ProfileId, TabId, WindowId};
 use crate::json::{self, Fields};
 use crate::macros::string_enum;
 use crate::model::{LiveItem, Millis, PageEngine, TabPage, TabPin, page_from_disk, pin_from_disk};
-use crate::omnibox::url::{app_url_origin, display_host};
+use crate::omnibox::url::{app_url_origin, display_host, strip_trailing_path_slash};
 use ardia_theme::{IconTheme, RgbaColor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -67,6 +67,8 @@ pub enum SitePrompt {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabLive {
+    pub new_tab_home: Option<crate::new_tab_home::NewTabHome>,
+    pub window_generation: u64,
     pub engine_tab_id: Option<String>,
     pub loading: bool,
     pub progress: f32,
@@ -75,6 +77,7 @@ pub struct TabLive {
     pub audible: bool,
     pub theme_color: Option<RgbaColor>,
     pub icon_theme: Option<IconTheme>,
+    pub favicon_navigation: Option<u64>,
     pub security: SecurityState,
     pub unread_count: u32,
     pub blocked_requests: u32,
@@ -85,6 +88,7 @@ pub struct TabLive {
     pub fullscreen: bool,
     pub navigation: Option<String>,
     pub discarded: bool,
+    pub opened_by_page: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -166,6 +170,12 @@ pub struct Tab {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "json::lenient_option"
     )]
+    pub container_id: Option<ContainerId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "json::lenient_option"
+    )]
     pub engine: Option<PageEngine>,
     #[serde(
         default,
@@ -198,13 +208,14 @@ pub struct Tab {
 }
 
 pub fn same_page_key(a: &str, b: &str) -> bool {
-    fn key(url: &str) -> &str {
+    fn key(url: &str) -> (&str, &str) {
         let page = url.split_once('#').map_or(url, |(page, _)| page);
-        page.strip_suffix('/').unwrap_or(page)
+        let (path, query) = page.split_at(page.find('?').unwrap_or(page.len()));
+        (path.strip_suffix('/').unwrap_or(path), query)
     }
-    let a = key(a);
-    let b = key(b);
-    a == b || crate::omnibox::url::same_page(a, b)
+    let (a_path, a_query) = key(a);
+    let (b_path, b_query) = key(b);
+    a_query == b_query && crate::omnibox::url::same_page(a_path, b_path)
 }
 
 pub fn single_line(text: &str) -> String {
@@ -245,16 +256,25 @@ fn url_label(url: &str) -> String {
         _ => url,
     };
     let rest = rest.strip_prefix("www.").unwrap_or(rest);
-    rest.strip_suffix('/').unwrap_or(rest).to_owned()
+    strip_trailing_path_slash(rest).to_owned()
 }
 
 impl Tab {
+    pub fn awaits_page_address(&self) -> bool {
+        self.url.is_empty() && self.live.opened_by_page
+    }
+
+    pub fn shows_new_tab(&self) -> bool {
+        is_new_tab_url(&self.url) && !self.awaits_page_address()
+    }
+
     pub fn differs_only_in_page_details(&self, other: &Tab) -> bool {
         let Tab {
             id,
             window_id,
             profile_id,
             profile_generation,
+            container_id,
             url,
             title: _,
             favicon: _,
@@ -288,6 +308,7 @@ impl Tab {
             && *window_id == other.window_id
             && *profile_id == other.profile_id
             && *profile_generation == other.profile_generation
+            && *container_id == other.container_id
             && *pin == other.pin
             && zoom.to_bits() == other.zoom.to_bits()
             && *custom_title == other.custom_title
@@ -343,6 +364,7 @@ impl Tab {
             link_opener_id: None,
             live_item: None,
             pin_key: None,
+            container_id: None,
             engine: None,
             chrome_opened: false,
             created_at: now,
@@ -354,9 +376,19 @@ impl Tab {
         }
     }
 
+    pub(crate) fn move_to_window(&mut self, window: &WindowId) {
+        if self.window_id != *window {
+            self.window_id = window.clone();
+            self.live.new_tab_home = None;
+            self.live.window_generation += 1;
+        }
+    }
+
     pub(crate) fn move_to_profile(&mut self, profile: ProfileId) {
         if self.profile_id != profile {
             self.profile_id = profile;
+            self.container_id = None;
+            self.live.new_tab_home = None;
             self.profile_generation += 1;
         }
     }
@@ -375,6 +407,7 @@ impl Tab {
         self.tile_letters = snapshot.tile_letters;
         self.reopen_at_pinned_url = snapshot.reopen_at_pinned_url;
         self.profile_id = snapshot.profile_id;
+        self.container_id = snapshot.container_id;
         if let Some(last) = snapshot.last_active_at {
             self.last_active_at = last;
             self.restored_at = Some(now);
@@ -384,6 +417,19 @@ impl Tab {
 
     pub fn is_pinned(&self) -> bool {
         self.pin.is_some()
+    }
+
+    pub fn favicon_reported(&self) -> bool {
+        self.live.favicon_navigation.is_some()
+            && self.live.favicon_navigation == self.page.navigation_seq()
+    }
+
+    pub fn has_live_favicon(&self) -> bool {
+        self.live.engine_tab_id.is_some() || self.favicon_reported()
+    }
+
+    pub fn favicon_cleared(&self) -> bool {
+        self.favicon.is_none() && self.favicon_reported()
     }
 
     pub fn is_unloaded(&self) -> bool {
@@ -500,6 +546,7 @@ impl Tab {
             tile_letters: self.tile_letters.clone(),
             reopen_at_pinned_url: self.reopen_at_pinned_url,
             profile_id: self.profile_id.clone(),
+            container_id: self.container_id.clone(),
             last_active_at: Some(self.last_active_at),
             extra: Fields::new(),
         }
@@ -563,6 +610,12 @@ pub struct TabSnapshot {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        deserialize_with = "json::lenient_option"
+    )]
+    pub container_id: Option<ContainerId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "json::option_millis"
     )]
     pub last_active_at: Option<Millis>,
@@ -577,45 +630,16 @@ impl TabSnapshot {
     }
 }
 
+pub use ardia_omnibox::new_tab::{NEW_TAB_ADDRESS, app_new_tab_address, is_new_tab_address};
+
 pub const BLANK_ADDRESS: &str = "about:blank";
-pub const NEW_TAB_ADDRESS: &str = "ardia://newtab";
 
 pub fn is_blank_address(url: &str) -> bool {
     url.is_empty() || url == BLANK_ADDRESS
 }
 
-const NEW_TAB_SCHEMES: [&str; 3] = ["ardia://", "chrome://", "chrome-native://"];
-const NEW_TAB_HOST: &str = "newtab";
-
-pub fn is_new_tab_address(url: &str) -> bool {
-    let url = url.trim();
-    NEW_TAB_SCHEMES.iter().any(|scheme| {
-        let Some(rest) = url
-            .get(..scheme.len())
-            .filter(|given| given.eq_ignore_ascii_case(scheme))
-            .and_then(|_| url.get(scheme.len()..))
-        else {
-            return false;
-        };
-        rest.get(..NEW_TAB_HOST.len())
-            .is_some_and(|host| host.eq_ignore_ascii_case(NEW_TAB_HOST))
-            && matches!(
-                rest[NEW_TAB_HOST.len()..].chars().next(),
-                None | Some('/' | '?' | '#')
-            )
-    })
-}
-
 pub fn is_new_tab_url(url: &str) -> bool {
     url.is_empty() || is_new_tab_address(url)
-}
-
-pub fn app_new_tab_address(url: String) -> String {
-    if is_new_tab_address(&url) {
-        NEW_TAB_ADDRESS.to_owned()
-    } else {
-        url
-    }
 }
 
 fn url_from_disk<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -636,6 +660,35 @@ pub fn is_placeholder_title(title: &str, url: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pinned_page_preserves_query_slashes() {
+        assert!(!same_page_key(
+            "https://a.example/x?q=/",
+            "https://a.example/x?q="
+        ));
+        assert!(!same_page_key(
+            "https://a.example/x?q=/#top",
+            "https://a.example/x?q=#bottom"
+        ));
+    }
+
+    #[test]
+    fn pinned_page_ignores_path_slashes_and_fragments() {
+        assert!(same_page_key("https://a.example/x/", "https://a.example/x"));
+        assert!(same_page_key(
+            "https://a.example/x/?q=1",
+            "https://a.example/x?q=1"
+        ));
+        assert!(same_page_key(
+            "chrome://flags/#experiments",
+            "ardia://flags"
+        ));
+        assert!(same_page_key(
+            "https://a.example/x#one",
+            "https://a.example/x#two"
+        ));
+    }
 
     fn real_tab() -> Value {
         json!({
@@ -670,6 +723,29 @@ mod tests {
         assert!(is_blank_address(""));
         assert!(is_blank_address("about:blank"));
         assert!(!is_blank_address("https://example.com/"));
+    }
+
+    #[test]
+    fn a_blank_tab_a_page_opened_waits_for_its_address_instead_of_showing_new_tab() {
+        let blank = |by_page: bool, url: &str| {
+            let mut tab = Tab::new(
+                TabId::new("t"),
+                WindowId::new("w"),
+                ProfileId::default_profile(),
+                url,
+                0,
+            );
+            tab.live.opened_by_page = by_page;
+            tab
+        };
+        assert!(blank(false, "").shows_new_tab());
+        assert!(blank(false, "ardia://newtab").shows_new_tab());
+        assert!(!blank(false, "").awaits_page_address());
+        assert!(blank(true, "").awaits_page_address());
+        assert!(!blank(true, "").shows_new_tab());
+        assert!(!blank(true, "https://script.google.com/").awaits_page_address());
+        assert!(!blank(true, "https://script.google.com/").shows_new_tab());
+        assert!(blank(true, "ardia://newtab").shows_new_tab());
     }
 
     #[test]
@@ -836,6 +912,13 @@ mod tests {
     }
 
     #[test]
+    fn tab_url_label_trims_only_a_final_path_slash() {
+        assert_eq!(url_label("https://a.example/x/"), "a.example/x");
+        assert_eq!(url_label("https://a.example/x?q=/"), "a.example/x?q=/");
+        assert_eq!(url_label("https://a.example/x#/foo/"), "a.example/x#/foo/");
+    }
+
+    #[test]
     fn labels_and_titles_follow_the_sidebar_rules() {
         let mut tab = Tab::new(
             TabId::new("t"),
@@ -931,5 +1014,51 @@ mod tests {
         );
         assert!(!changed(|t| t.opener_id = Some(TabId::new("o"))));
         assert!(!changed(|t| t.custom_title = Some("Mail".into())));
+    }
+
+    #[test]
+    fn a_tab_round_trips_its_container_and_a_tab_without_one_stays_unlabelled() {
+        let plain: Tab = serde_json::from_value(real_tab()).unwrap();
+        assert_eq!(plain.container_id, None);
+        let plain_out = serde_json::to_value(&plain).unwrap();
+        assert!(plain_out.get("containerId").is_none());
+        assert!(
+            serde_json::to_value(plain.snapshot())
+                .unwrap()
+                .get("containerId")
+                .is_none()
+        );
+
+        let mut walled = real_tab();
+        walled["containerId"] = json!("p-1-work");
+        let walled: Tab = serde_json::from_value(walled).unwrap();
+        assert_eq!(
+            walled.container_id.as_ref().map(ContainerId::as_str),
+            Some("p-1-work")
+        );
+        let back: Tab = serde_json::from_value(serde_json::to_value(&walled).unwrap()).unwrap();
+        assert_eq!(back, walled);
+        let snapshot = walled.snapshot();
+        assert_eq!(snapshot.container_id, walled.container_id);
+        let snapshot_back: TabSnapshot =
+            serde_json::from_value(serde_json::to_value(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            snapshot_back.container_id.as_ref().map(ContainerId::as_str),
+            Some("p-1-work")
+        );
+    }
+
+    #[test]
+    fn a_tab_that_moves_to_another_profile_leaves_its_container_behind() {
+        let mut tab = Tab::new(
+            TabId::new("t"),
+            WindowId::new("w"),
+            ProfileId::new("a"),
+            "",
+            0,
+        );
+        tab.container_id = Some(ContainerId::new("a-work"));
+        tab.move_to_profile(ProfileId::new("b"));
+        assert_eq!(tab.container_id, None);
     }
 }

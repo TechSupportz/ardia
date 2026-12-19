@@ -5,7 +5,6 @@ import { PlatformColor, useWindowDimensions, View } from "react-native";
 import { Button, ContentUnavailableView, HStack, Image, Label, ProgressView, RNHostView, ShareLink, Spacer, Text, VStack } from "@expo/ui/swift-ui";
 import { accessibilityAddTraits, accessibilityElement, accessibilityHint, accessibilityLabel, buttonStyle, font, foregroundStyle, frame, lineLimit, truncationMode } from "@expo/ui/swift-ui/modifiers";
 import { actionWords, listWords } from "../../lib/sharedWords";
-import { haptics } from "../../state/app/haptics";
 import { Favicon, iconRoles, sfName, type modifierList } from "../ui";
 import { loadingContract, useLoadingAnnouncement } from "../ui/ListStates";
 import { listRowIconSide, listRowLayout, listRowTitleLines } from "./listSheetTokens";
@@ -22,10 +21,7 @@ export function useListRowIcon() {
   return listRowIconSide(fontScale);
 }
 
-export const opensPage = (open: () => void) => () => {
-  haptics.selection();
-  open();
-};
+export const opensPage = (open: () => void) => () => open();
 
 export type ListRowLeading = { favicon: { url: string; iconUrl?: string | null } } | { symbol: string };
 

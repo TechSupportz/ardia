@@ -3,7 +3,8 @@ import { actionWords } from "../../lib/sharedWords";
 import { iconRoleSymbols as iconRoles } from "../../lib/iconRoles";
 import { hostOf } from "@ardia/core/src/omnibox";
 import { cleanLinkTitle, cleanUrl } from "@ardia/core/src/cleanUrl.ts";
-import { copyLink as copyCleanLink, copyText, pressHaptic, shareLink, successHaptic } from "../../platform/system";
+import { copyLink as copyCleanLink, copyText, shareLink } from "../../platform/system";
+import { haptic } from "../app/haptics";
 import { linkToCopy } from "../page/linkCopy";
 import { settled } from "../pages/store";
 import type { TrayRow } from "../search/omnibox";
@@ -60,7 +61,7 @@ export function trayRowActions(row: TrayRow): RowAction[] {
 export function copyLink(url: string) {
   const link = linkToCopy(url);
   quietly(() => copyCleanLink(link.text));
-  quietly(successHaptic);
+  haptic("success");
   showToast(link.acknowledgement, iconRoles.copyLink);
 }
 
@@ -79,7 +80,7 @@ export function shareTab(tab: BrowserTab) {
   quietly(() => shareLink(cleanUrl(tab.url), cleanLinkTitle(tab.title, tab.url)));
 }
 
-export const menuOpenedHaptic = () => quietly(pressHaptic);
+export const menuOpenedHaptic = () => haptic("lift");
 
 export const recentTabs = (order: readonly BrowserTab[]) => recentOtherTabs(order);
 

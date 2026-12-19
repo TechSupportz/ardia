@@ -32,12 +32,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -183,6 +188,7 @@ private fun ShareActions(model: ShareSheetModel) {
                 onClick = model::openInArdia,
             )
         }
+        if (model.shareSpaces.size > 1) ShareSpacePicker(model)
         val targets = model.sendTargets
         if (targets.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.tight)) {
@@ -206,6 +212,28 @@ private fun ShareActions(model: ShareSheetModel) {
                 color = BrowsePalette.foregroundSecondary.current,
                 modifier = Modifier.padding(horizontal = Spacing.page),
             )
+        }
+    }
+}
+
+@Composable
+private fun ShareSpacePicker(model: ShareSheetModel) {
+    var expanded by remember { mutableStateOf(false) }
+    val selected = model.shareSpaces.firstOrNull { it.id == model.selectedSpaceId }
+    Box {
+        ShareGroup {
+            ShareRow(
+                title = stringResource(R.string.share_space, selected?.name.orEmpty()),
+                icon = ArdiaSymbols.chevronDown,
+            ) { expanded = true }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            model.shareSpaces.forEach { space ->
+                DropdownMenuItem(text = { Text(space.name) }, onClick = {
+                    model.selectSpace(space.id)
+                    expanded = false
+                })
+            }
         }
     }
 }

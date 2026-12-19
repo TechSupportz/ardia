@@ -32,15 +32,28 @@ On iPhone, missing on Android:
 |---|---|
 | Sync with the Mac: synced tabs, Spaces, Send to Your Mac, the Mac's tabs widget (#5710) | built, but off in release builds (`SyncOffer.kt`, lab builds only) |
 | Search opening from the address bar morphs the bar's pill into the panel (#7240) | the panel springs up from 36pt below at 94% scale, like the unanchored open, without growing out of the pill |
-| Username-only password suggestion pill on 2-step login forms (#7373) | `PageLoginScript.kt` only reports a username field when paired with a password input on the same form |
+| Durable Share to Mac delivery with a notice for expired or rejected sends | Android saves the chosen device and selected Space. `ShareResumeWorker` (Expo) and `PendingSends` (native) still drop interrupted sends after 24 hours without a notice. |
+| Choose a Mac's Space, add the page to a Space on the phone, or pick one of several shared links (#8430) | The Android share sheet sends to the Mac's selected Space. It has no snapshot of the Mac's Spaces, Add to Phone action, or multi-link picker. |
+| Search opened with + grows out of the + button and folds back into it on every cancel, reopening from wherever the fold is (#8345) | the same unanchored open; the + only lifts on touch-down. The shape can ship in Reanimated in `TrayLayer` (a childless glass backdrop springing `left`, `top`, `width`, `height` and `borderRadius` from the measured + to the panel), no Kotlin |
+| The search field's Incognito eyes close with a blink when Incognito turns on and open again when it turns off, with a light haptic as they close | in Android's Classic design, `IncognitoMark` swaps to its closed state with no animation (an AnimatedVectorDrawable from the open to the closed mark would match; Material You's `MaterialSearchTray` already animates the eyelids in `MaterialSearchBarView.kt`); neither Android design plays the light haptic as they close |
+| The bar unfolds at the bottom of a page and projects velocity ahead so a fast fling can cross the fold threshold on its first frame (#8343) | Android's tracker keeps the bar folded at the end of a page and has no fling projection |
+| Downloads ask first (`Download “name”?` with View or Cancel, and Download) | Android still starts a page's download straight away |
+| A long press on a link shows a live preview of the page above the menu | Android shows the menu only |
+| The page runs under the status bar and the bottom bar, with UIKit's soft scroll edge under the status bar and no tone strip | the page stops at the bars and the page view paints the bands they cover in the bars' colours (`obscuredColors`); WebView has no `obscuredContentInsets` and no scroll edge effect |
+| Grid tiles zoom open into the page and the page zooms back into its tile | the grid cuts to the page and back (`tabSwitchCuts()`), like the Android stack |
+| Grid tiles reorder by dragging, and drag out to other apps as links | grid order follows tab position, with no drag; long press opens the menu |
+| Page menu system switches and adjustable Page Zoom stepper ([#8608](https://github.com/ardia-browser/ardia/issues/8608)) | drawn switches and separate zoom buttons |
 
 On Android, missing on iPhone:
 
 | Feature | iPhone today |
 |---|---|
+| Page-matched toolbar tray and viewport lift for fixed bottom controls and sheets (#10653) | The native iPhone app reserves space using toolbar geometry. It has no page-driven tray signal. |
+| Open in App row in the page menu (#8377) | not shown; iOS has no API to check whether a universal-link app is installed without opening it |
 | Sync through Google Drive (#6549) | iCloud Drive sync |
 | The page's own player kept by the mini player while embedded frames crowd its 8-frame and 16-token bounds (#6377) | the entry updated longest ago is dropped, main frame or not |
 | Site icons fetched only from the public web (#6321) | favicons, Space tiles and the Mac tabs widget follow redirects to any address |
+| Talk to Me voice copies checked by SHA-256 before use, with links in the voice store refused (#9788) | a copy counts as ready when `bundle.json` exists and its marker matches; the extracted files are not hashed (`VoiceDownload.installed()`) |
 
 Waiting on the owner (the other phone may have no way to match):
 - Handoff of the current page between iPhone and Mac.
@@ -55,8 +68,8 @@ These are decided and are not gaps:
 - iPhone uses the system context menus and action sheets; Android draws its own menus.
 - Pinch to Summarize and Browse for Me use Apple Intelligence on iPhone, and Gemini Nano or the user's connected
   ChatGPT plan on Android.
-- Material You is Android's own.
-- Liquid Glass is drawn differently on each phone; the look is the same.
+- Android's interface styles are Material You (its default) and Classic; iPhone's are Glass (its default) and Classic.
+  Liquid Glass is iPhone's only.
 - Control Center controls on iPhone are Quick Settings tiles on Android.
 - Full Page screenshots on iPhone is Capture more on Android.
 - Page Zoom scales the whole page on iPhone and only the text on Android (`pageZoomScalesTextOnly`, #5711).

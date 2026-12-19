@@ -277,4 +277,60 @@ final class FakePage: DiscardablePage {
     #expect(tracker.offer(offset: 360, contentHeight: 3000, viewportHeight: 800) == .up)
     #expect(tracker.offer(offset: 0, contentHeight: 3000, viewportHeight: 800) == nil)
   }
+
+  @Test func reachingTheBottomOfAPageBringsTheBarBack() {
+    var tracker = ScrollDirectionTracker()
+    #expect(tracker.offer(offset: 400, contentHeight: 3000, viewportHeight: 800) == .down)
+    #expect(tracker.offer(offset: 2200, contentHeight: 3000, viewportHeight: 800) == .up)
+    #expect(tracker.offer(offset: 2150, contentHeight: 3000, viewportHeight: 800) == nil)
+  }
+
+  @Test func aFlingFlipsOnItsFirstFrame() {
+    var tracker = ScrollDirectionTracker()
+    #expect(tracker.offer(offset: 4, contentHeight: 3000, viewportHeight: 800) == nil)
+    #expect(tracker.offer(offset: 8, contentHeight: 3000, viewportHeight: 800, velocity: 1500) == .down)
+  }
+
+  @Test func aPageThatDoesNotScrollNeverFolds() {
+    var tracker = ScrollDirectionTracker()
+    #expect(tracker.offer(offset: 0, contentHeight: 700, viewportHeight: 800, velocity: 1500) == nil)
+    #expect(tracker.offer(offset: 60, contentHeight: 700, viewportHeight: 800, velocity: 1500) == nil)
+    #expect(tracker.offer(offset: 12, contentHeight: 820, viewportHeight: 800, velocity: 1500) == nil)
+    #expect(tracker.direction == .up)
+  }
+
+  @Test func nonPositiveViewportAndDynamicShrinkKeepTheBarUnfolded() {
+    var tracker = ScrollDirectionTracker()
+    #expect(tracker.offer(offset: 100, contentHeight: 3000, viewportHeight: 0, velocity: 1000) == nil)
+    #expect(tracker.offer(offset: 100, contentHeight: 3000, viewportHeight: -40, velocity: 1000) == nil)
+    #expect(tracker.offer(offset: 400, contentHeight: 3000, viewportHeight: 800) == .down)
+    #expect(tracker.offer(offset: 100, contentHeight: 700, viewportHeight: 800) == .up)
+    #expect(tracker.offer(offset: 400, contentHeight: 3000, viewportHeight: 800) == .down)
+    #expect(tracker.offer(offset: 400, contentHeight: 3000, viewportHeight: 0) == .up)
+  }
+
+  @Test func rubberBandingPastBottomAndDynamicGrowthDoNotSpontaneouslyFold() {
+    var tracker = ScrollDirectionTracker()
+    #expect(tracker.offer(offset: 400, contentHeight: 3000, viewportHeight: 800) == .down)
+    #expect(tracker.offer(offset: 2260, contentHeight: 3000, viewportHeight: 800) == .up)
+    #expect(tracker.offer(offset: 2260, contentHeight: 5000, viewportHeight: 800) == nil)
+    #expect(tracker.offer(offset: 2290, contentHeight: 5000, viewportHeight: 800) == .down)
+  }
+
+  @Test func oppositeVelocityJitterDoesNotEraseDragProgressAndUpwardFlingUnfolds() {
+    var tracker = ScrollDirectionTracker()
+    #expect(tracker.offer(offset: 100, contentHeight: 3000, viewportHeight: 800) == .down)
+    #expect(tracker.offer(offset: 400, contentHeight: 3000, viewportHeight: 800) == nil)
+    #expect(tracker.offer(offset: 385, contentHeight: 3000, viewportHeight: 800, velocity: 200) == nil)
+    #expect(tracker.offer(offset: 375, contentHeight: 3000, viewportHeight: 800, velocity: 0) == .up)
+    #expect(tracker.offer(offset: 420, contentHeight: 3000, viewportHeight: 800) == .down)
+    #expect(tracker.offer(offset: 416, contentHeight: 3000, viewportHeight: 800, velocity: -1500) == .up)
+  }
+
+  @Test func nonFiniteScrollMetricsAreIgnoredWithoutCorruptingState() {
+    var tracker = ScrollDirectionTracker()
+    #expect(tracker.offer(offset: .nan, contentHeight: 3000, viewportHeight: 800) == nil)
+    #expect(tracker.offer(offset: 100, contentHeight: 3000, viewportHeight: 800, velocity: .infinity) == nil)
+    #expect(tracker.offer(offset: 40, contentHeight: 3000, viewportHeight: 800) == .down)
+  }
 }

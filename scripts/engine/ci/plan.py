@@ -2,13 +2,16 @@
 """Which engine trees an Engine CI run builds.
 
   plan.py --event pull_request --base <sha>    tree= and build= (Linux-runner platforms whose key differs from the
-                                               base's), mac=, generation-<platform>= for each platform, and reseed=
+                                               base's and isn't published yet), mac=, generation-<platform>= for
+                                               each platform, and reseed=
                                                (platforms left out because the pull request changes what their tree is
                                                seeded from); only the PR_PLATFORMS build for a pull request
   plan.py --event push|schedule|workflow_dispatch [--only <platform>]
-                                               every Linux-runner tree to mount, the ones whose key isn't published
-                                               yet to build, macrunner= the Mac-runner platforms (mac-arm64, mac-x64,
-                                               win-arm64) to build; with --only, needed=true|false for one platform
+                                               tree= the Linux-runner trees whose key isn't published yet (on a
+                                               schedule every one, so each sticky disk is mounted well inside
+                                               Blacksmith's 7-day eviction), build= the ones to build, macrunner= the
+                                               Mac-runner platforms (mac-arm64, mac-x64, win-arm64) to build; with
+                                               --only, needed=true|false for one platform
   plan.py --generation-only --only <platform>  value=<chromium version>-<digest of the pins and the seed-only inputs>
 
 A tree's generation covers everything its seed reads that a build doesn't sync again: the Helium pins, step 1 and
@@ -121,7 +124,7 @@ def wanted_platforms(pr, base, head, gens, only=""):
             base_key = key(platform, base)
             if head_key is None and base_key is not None:
                 sys.exit(f"plan: the {platform} engine key of {head} can't be computed (engine/engine-key.sh)")
-            wanted[name] = head_key is not None and base_key != head_key
+            wanted[name] = head_key is not None and base_key != head_key and not published(name, head_key)
             if wanted[name] and gens[name] != generation(name, base):
                 wanted[name] = False
                 reseed.append(name)
@@ -132,10 +135,10 @@ def wanted_platforms(pr, base, head, gens, only=""):
     return wanted, reseed
 
 
-def outputs(pr, wanted):
+def outputs(pr, wanted, keepalive=False):
     build = [n for n in TREE_PLATFORMS if wanted.get(n)]
     return {
-        "tree": build if pr else list(TREE_PLATFORMS),
+        "tree": list(TREE_PLATFORMS) if keepalive and not pr else build,
         "build": build,
         "mac": wanted.get("mac-arm64", False),
         "macrunner": [n for n in MAC_RUNNER_PLATFORMS if wanted.get(n) and not pr],
@@ -163,7 +166,7 @@ def main():
     if a.only:
         print(f"needed={'true' if wanted.get(a.only) else 'false'}")
         return
-    plan = outputs(pr, wanted)
+    plan = outputs(pr, wanted, keepalive=a.event == "schedule")
     print(f"tree={json.dumps(plan['tree'])}")
     print(f"build={json.dumps(plan['build'])}")
     print(f"mac={'true' if plan['mac'] else 'false'}")

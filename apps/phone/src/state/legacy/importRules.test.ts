@@ -48,6 +48,19 @@ test("visits keep their transitions, an unknown one reads as other, and anything
   assert.equal(planVisit(null), "malformed");
 });
 
+test("imported visit titles and URLs use the same bounds as new history", () => {
+  const prefix = "https://example.com/";
+  const visit = { url: prefix, title: "a".repeat(1023) + "😀", visitedAt: T, transition: "link" };
+  const imported = planVisit(visit);
+  assert.ok(typeof imported !== "string");
+  assert.equal(imported.title, "a".repeat(1023));
+  const atLimit = prefix + "界".repeat(10_916);
+  const fullUrl = planVisit({ ...visit, url: atLimit });
+  assert.ok(typeof fullUrl !== "string");
+  assert.equal(fullUrl.url, atLimit);
+  assert.equal(planVisit({ ...visit, url: atLimit + "a" }), "tooLong");
+});
+
 test("preferences arrive as strings and land only when their value is one the app understands", () => {
   const { values, excluded } = importPreferences(legacyRead().preferences);
   assert.deepEqual(Object.keys(values).sort(), [

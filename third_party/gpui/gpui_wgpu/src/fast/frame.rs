@@ -30,12 +30,14 @@ use gpui::{
     AtlasTextureId, PathCurve, PathPaint, PathTile, PrimitiveBatch, Scene, quad_depth,
     quad_depth_scale,
 };
+use smallvec::SmallVec;
 
 use crate::WgpuAtlas;
 use crate::fast::bind_groups::BindGroupCache;
 use crate::fast::globals::{DepthTargets, SceneGlobals};
 use crate::fast::layers::{TileCache, composite, raster};
 use crate::fast::pass_state::PassState;
+use crate::fast::rounded_clip::{Clip, ClipPass, ClipSets, Masks};
 use crate::wgpu_renderer::{
     GlobalParams, InstanceData, WgpuBindGroupLayouts, WgpuPipelines, WgpuRendererCore,
 };
@@ -51,7 +53,31 @@ pub(crate) struct FrameState {
     curves: Vec<PathCurve>,
     tiles: Vec<PathTile>,
     scene_globals: Vec<GlobalParams>,
+    masks: Masks,
     pub(crate) native_view_holes: Option<crate::wgpu_renderer::NativeViewHoles>,
+    pub(crate) window_shaped: bool,
+}
+
+impl FrameState {
+    pub(crate) fn invalidate_layer_caches(&mut self) {
+        self.masks = Masks::default();
+        self.layers.clear();
+    }
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(test, feature = "bench-support", feature = "test-support")
+))]
+pub(crate) fn check_headless_device(
+    context: &crate::WgpuContext,
+    state: &mut FrameState,
+) -> Result<()> {
+    if context.device_lost() {
+        state.invalidate_layer_caches();
+        anyhow::bail!("GPU device was lost during headless rendering");
+    }
+    Ok(())
 }
 
 /// The GPU objects a frame is recorded with, borrowed from whoever owns them:
@@ -173,7 +199,8 @@ pub(crate) struct PlannedScene<'a> {
     tiles_start: u32,
     /// Whether the scene is a rounded clip scope's content, drawn masked.
     clipped: bool,
-    native_view_erases: Option<Vec<gpui::Quad>>,
+    erases: Vec<gpui::Quad>,
+    corners: Range<usize>,
 }
 
 struct GroupPlan {
@@ -191,6 +218,40 @@ struct PathData<'a> {
     paints: &'a mut Vec<PathPaint>,
     curves: &'a mut Vec<PathCurve>,
     tiles: &'a mut Vec<PathTile>,
+}
+
+fn erase_corners(scene: &Scene, viewport: (u32, u32), erases: &mut Vec<gpui::Quad>) {
+    use gpui::{Bounds, ContentMask, ScaledPixels, point, size};
+
+    let radii = scene.client_corner_radii;
+    if radii == Default::default() {
+        return;
+    }
+    let w = ScaledPixels(viewport.0 as f32);
+    let h = ScaledPixels(viewport.1 as f32);
+    let bounds = Bounds::new(Default::default(), size(w, h));
+    for (radius, right, bottom) in [
+        (radii.top_left, false, false),
+        (radii.top_right, true, false),
+        (radii.bottom_left, false, true),
+        (radii.bottom_right, true, true),
+    ] {
+        if radius.0 <= 0. {
+            continue;
+        }
+        let x = if right { w - radius } else { ScaledPixels(0.) };
+        let y = if bottom { h - radius } else { ScaledPixels(0.) };
+        erases.push(gpui::Quad {
+            bounds,
+            content_mask: ContentMask {
+                bounds: Bounds::new(point(x, y), size(radius, radius)),
+            },
+            corner_radii: radii,
+            border_color: gpui::black(),
+            background: gpui::transparent_black().into(),
+            ..Default::default()
+        });
+    }
 }
 
 fn plan_scene<'a>(
@@ -218,14 +279,18 @@ fn plan_scene<'a>(
         path.append_to(paths.paints, paths.curves, paths.tiles);
     }
     let index = scenes.len();
+    let erases = holes
+        .map(|holes| crate::wgpu_renderer::native_view_erases(&scene.native_views, holes))
+        .unwrap_or_default();
+    let first = erases.len();
     scenes.push(PlannedScene {
         scene,
         groups,
         viewport,
         tiles_start,
         clipped,
-        native_view_erases: holes
-            .map(|holes| crate::wgpu_renderer::native_view_erases(&scene.native_views, holes)),
+        corners: first..first,
+        erases,
     });
     index
 }
@@ -300,7 +365,7 @@ fn record_with(
         ));
     }
     let viewport = (size.width.0 as u32, size.height.0 as u32);
-    plan_scene(
+    let root = plan_scene(
         scene,
         viewport,
         false,
@@ -308,6 +373,12 @@ fn record_with(
         &mut scenes,
         &mut path_data,
     );
+
+    if !state.window_shaped {
+        let plan = &mut scenes[root];
+        erase_corners(scene, viewport, &mut plan.erases);
+        plan.corners.end = plan.erases.len();
+    }
 
     let result = upload(host, &state.bind_groups, &scenes, &paints, &curves, &tiles)
         .with_context(|| {
@@ -407,7 +478,7 @@ fn upload(
                 bytes_of(&scene.monochrome_sprites),
                 bytes_of(&scene.subpixel_sprites),
                 bytes_of(&scene.polychrome_sprites),
-                bytes_of(planned.native_view_erases.as_deref().unwrap_or_default()),
+                bytes_of(&planned.erases),
             ]);
         }
         arrays.extend([bytes_of(paints), bytes_of(curves), bytes_of(tiles)]);
@@ -598,7 +669,7 @@ unsafe fn bytes_of<T>(instances: &[T]) -> &[u8] {
 #[allow(clippy::too_many_arguments)]
 fn record(
     target: &FrameTarget,
-    state: &FrameState,
+    state: &mut FrameState,
     globals: &[GlobalParams],
     scene: &Scene,
     frame_view: &wgpu::TextureView,
@@ -607,6 +678,8 @@ fn record(
     raster_indices: &[usize],
     graph: &DrawGraph,
 ) -> wgpu::SubmissionIndex {
+    let mut masks = std::mem::take(&mut state.masks);
+    masks.begin_frame();
     let mut encoder = target
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -617,6 +690,7 @@ fn record(
         raster::rasterize(
             target,
             state,
+            &mut masks,
             globals,
             &mut encoder,
             &scene.layers,
@@ -629,6 +703,7 @@ fn record(
     draw_scene(
         target,
         state,
+        &mut masks,
         globals,
         &mut encoder,
         &SceneDraw {
@@ -637,8 +712,11 @@ fn record(
             clear,
             label: "main_pass",
             graph,
+            clip_pass: ClipPass::Main,
         },
     );
+    masks.finish_frame();
+    state.masks = masks;
     target.queue.submit(std::iter::once(encoder.finish()))
 }
 
@@ -650,6 +728,7 @@ pub(crate) struct SceneDraw<'a> {
     pub(crate) clear: wgpu::Color,
     pub(crate) label: &'a str,
     pub(crate) graph: &'a DrawGraph<'a>,
+    pub(crate) clip_pass: ClipPass,
 }
 
 enum StepKind {
@@ -682,11 +761,11 @@ struct DrawStep {
 fn collect_steps(
     index: usize,
     graph: &DrawGraph,
-    clips: &mut Vec<crate::fast::rounded_clip::Clip>,
+    clips: &mut SmallVec<[Clip; 8]>,
     binding: Option<usize>,
     range: (f32, f32),
     steps: &mut Vec<DrawStep>,
-    clip_sets: &mut Vec<Vec<crate::fast::rounded_clip::Clip>>,
+    clip_sets: &mut ClipSets,
 ) {
     let plan = &graph.scenes[index];
     let scene = plan.scene;
@@ -733,8 +812,7 @@ fn collect_steps(
                     &scene.polychrome_sprites[index],
                     child.scene,
                 ));
-                let child_binding = clip_sets.len();
-                clip_sets.push(clips.clone());
+                let child_binding = clip_sets.push(clips);
                 collect_steps(
                     group.content,
                     graph,
@@ -781,6 +859,7 @@ fn collect_steps(
 pub(crate) fn draw_scene(
     target: &FrameTarget,
     state: &FrameState,
+    masks: &mut Masks,
     globals: &[GlobalParams],
     encoder: &mut wgpu::CommandEncoder,
     draw: &SceneDraw,
@@ -803,28 +882,16 @@ pub(crate) fn draw_scene(
     };
 
     let mut steps = Vec::new();
-    let mut clip_sets = Vec::new();
     collect_steps(
         draw.scene,
         graph,
-        &mut Vec::new(),
+        &mut SmallVec::new(),
         None,
         (0., 1.),
         &mut steps,
-        &mut clip_sets,
+        masks.begin_pass(),
     );
-    let clip_data = (!clip_sets.is_empty()).then(|| {
-        target.bind_group_layouts.fast_rounded_clip.clip_sets(
-            target.device,
-            target.queue,
-            &clip_sets,
-        )
-    });
-    let clip_binding = clip_data
-        .as_ref()
-        .map(|data| &data.0)
-        .unwrap_or(&target.bind_group_layouts.fast_rounded_clip.unmasked);
-    let clip_alignment = clip_data.as_ref().map_or(0, |data| data.1);
+    let (clip_binding, clip_alignment) = masks.bind(target, draw.clip_pass);
 
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(draw.label),
@@ -995,7 +1062,7 @@ pub(crate) fn draw_scene(
             // implemented by the WGPU renderer.
             PrimitiveBatch::Surfaces(_surfaces) => {}
             PrimitiveBatch::NativeViews(range) => {
-                if graph.scenes[step.scene].native_view_erases.is_some() {
+                if graph.scenes[step.scene].corners.start > 0 {
                     draw_batch(
                         &mut pass,
                         &mut bound,
@@ -1008,6 +1075,20 @@ pub(crate) fn draw_scene(
                 }
             }
         }
+    }
+    let corners = graph.scenes[draw.scene].corners.clone();
+    if !corners.is_empty() {
+        pass.set_viewport(0., 0., width as f32, height as f32, 1., 1.);
+        pass.set_bind_group(3, clip_binding, &[0]);
+        draw_batch(
+            &mut pass,
+            &mut bound,
+            state.globals.bind_group(draw.scene),
+            &pipelines.native_views,
+            &graph.uploads[draw.scene].native_views,
+            None,
+            corners,
+        );
     }
     drop(pass);
 }

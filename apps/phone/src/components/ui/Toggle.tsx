@@ -1,11 +1,11 @@
 import { useEffect, type ReactNode, type RefObject } from "react";
-import { Platform, PlatformColor, Pressable, StyleSheet, Text, View, type ColorValue, type StyleProp, type ViewStyle, type ViewInstance } from "react-native";
+import { Platform, PlatformColor, StyleSheet, Text, View, type ColorValue, type StyleProp, type ViewStyle, type ViewInstance } from "react-native";
 import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from "react-native-reanimated";
 import { useReduceMotion } from "./contrast";
 import { useDesign } from "./design";
 import { MaterialSwitchTrack } from "./MaterialSurfaces";
-import { motionAliases } from "./motion";
-import { usePressStyle } from "./pressFeedback";
+import { motionAliases, reducedFade } from "./motion";
+import { Press } from "./Press";
 import { useTheme } from "./theme";
 import { capsule, font, ink, press, shadowRadius, space, toggleLayout } from "./tokens";
 
@@ -19,19 +19,9 @@ type ToggleProps = { value: boolean; disabled?: boolean; onChange: (value: boole
 
 export function Toggle({ value, disabled, onChange, label, hint, testID, buttonRef }: ToggleProps) {
   return (
-    <Pressable
-      ref={buttonRef}
-      testID={testID}
-      accessibilityRole="switch"
-      accessibilityLabel={label}
-      accessibilityHint={hint}
-      accessibilityState={{ checked: value, disabled: Boolean(disabled) }}
-      disabled={disabled}
-      hitSlop={KNOB_SLOP}
-      onPress={() => onChange(!value)}
-    >
-      <ToggleTrack value={value} disabled={disabled} />
-    </Pressable>
+    <Press ref={buttonRef} testID={testID} kind="row" shades={false} role="switch" checked={value} label={label} hint={hint} disabled={disabled} hitSlop={KNOB_SLOP} onPress={() => onChange(!value)}>
+      <ToggleTrack value={value} />
+    </Press>
   );
 }
 
@@ -39,7 +29,6 @@ type ToggleRowProps = ToggleProps & { press?: TogglePress; detail?: string; deta
 
 export function ToggleRow({ value, disabled = false, onChange, label, hint, detail, detailInset = 0, press: pressMode = "row", testID, buttonRef, children, style }: ToggleRowProps) {
   const theme = useTheme();
-  const rowStyle = usePressStyle("row", { style: [styles.row, style] });
   const words = (
     <View style={styles.words} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
       {children ?? <Text style={[font.body, { color: disabled ? theme.disabled : theme.label }]}>{label}</Text>}
@@ -55,20 +44,10 @@ export function ToggleRow({ value, disabled = false, onChange, label, hint, deta
     );
   }
   return (
-    <Pressable
-      ref={buttonRef}
-      testID={testID}
-      accessibilityRole="switch"
-      accessibilityLabel={detail ? `${label}, ${detail}` : label}
-      accessibilityHint={hint}
-      accessibilityState={{ checked: value, disabled }}
-      disabled={disabled}
-      onPress={() => onChange(!value)}
-      style={rowStyle}
-    >
+    <Press ref={buttonRef} testID={testID} kind="row" role="switch" checked={value} label={detail ? `${label}, ${detail}` : label} hint={hint} disabled={disabled} onPress={() => onChange(!value)} style={[styles.row, style]}>
       {words}
-      <ToggleTrack value={value} disabled={disabled} />
-    </Pressable>
+      <ToggleTrack value={value} />
+    </Press>
   );
 }
 
@@ -90,12 +69,13 @@ function ClassicToggleTrack({ value, disabled }: { value: boolean; disabled?: bo
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const position = useSharedValue(value ? 1 : 0);
+  const target = value ? 1 : 0;
   useEffect(() => {
-    position.value = reduceMotion ? withTiming(value ? 1 : 0, { duration: motionAliases.toggleKnobReducedMs }) : withSpring(value ? 1 : 0, motionAliases.toggleKnob);
-  }, [position, value, reduceMotion]);
+    position.value = reduceMotion ? withTiming(target, reducedFade(motionAliases.toggleKnobReducedMs)) : withSpring(target, motionAliases.toggleKnob);
+  }, [position, target, reduceMotion]);
   const colors = switchColors(theme, Platform.OS);
   const onStyle = useAnimatedStyle(() => ({ opacity: position.value }));
-  const knobStyle = useAnimatedStyle(() => ({ transform: [{ translateX: position.value * TRAVEL }] }));
+  const knobStyle = useAnimatedStyle(() => ({ transform: [{ translateX: (reduceMotion ? target : position.value) * TRAVEL }] }));
   return (
     <View testID="toggleTrack" importantForAccessibility="no-hide-descendants" accessibilityElementsHidden style={[styles.track, { backgroundColor: colors.off }, disabled ? styles.disabled : null]}>
       <Animated.View testID="toggleTrackOn" pointerEvents="none" style={[StyleSheet.absoluteFill, styles.onFill, { backgroundColor: colors.on }, onStyle]} />

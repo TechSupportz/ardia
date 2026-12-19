@@ -1,92 +1,76 @@
+import Foundation
+
+@MainActor
+public enum ShareOpenHandoff {
+  public typealias Open = @MainActor (URL, @escaping @MainActor (Bool) -> Void) -> Void
+
+  public enum Result: Equatable, Sendable {
+    case opened
+    case queued
+    case failed
+  }
+
+  public static func open(_ item: SystemInboxItem, store: SystemStore?, using open: Open, done: @escaping @MainActor (Result) -> Void) {
+    guard item.action == .open, let url = SharedLink.sendable(item.url) else { return done(.failed) }
+    let saved = store?.enqueue(item) == true
+    let key = store.flatMap { SystemLinkKey.stored(in: $0.directory) }
+    if saved && key == nil { return done(.queued) }
+    open(link(to: url, id: item.id, key: key)) { succeeded in
+      if succeeded {
+        if saved, let store, store.hasConsumedShareOpen(item.id) { store.removeFromInbox(item.id) }
+        done(.opened)
+      } else {
+        done(saved ? .queued : .failed)
+      }
+    }
+  }
+
+  static func link(to url: URL, id: UUID, key: String?) -> URL {
+    let link = SystemLink.open(url).url
+    guard let key, var components = URLComponents(url: link, resolvingAgainstBaseURL: false) else { return link }
+    components.queryItems = (components.queryItems ?? []) + [
+      URLQueryItem(name: "share", value: "1"),
+      URLQueryItem(name: "id", value: id.uuidString),
+    ]
+    return SystemLinkKey.sign(components.url ?? link, with: key)
+  }
+
+  public nonisolated static func requestID(_ url: URL) -> UUID? {
+    guard case .open? = SystemLink(url),
+      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+      items.contains(URLQueryItem(name: "share", value: "1")),
+      let id = items.first(where: { $0.name == "id" })?.value
+    else { return nil }
+    return UUID(uuidString: id)
+  }
+}
+
 #if canImport(UIKit)
   import ObjectiveC
   import UIKit
-  import UniformTypeIdentifiers
 
   @MainActor
   public enum ContainingApp {
-    public static func open(_ url: URL, from responder: UIResponder) -> Bool {
+    public static func open(_ url: URL, from responder: UIResponder, done: @escaping @MainActor (Bool) -> Void) {
+      guard SystemInputLimits.fitsLink(url.absoluteString) else { return done(false) }
       let selector = NSSelectorFromString("openURL:options:completionHandler:")
       var current: UIResponder? = responder
       while let candidate = current {
         if let application = candidate as? UIApplication,
           let method = class_getInstanceMethod(type(of: application), selector)
         {
-          typealias OpenURL = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+          typealias Completion = @convention(block) (Bool) -> Void
+          typealias OpenURL = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, Completion?) -> Void
           let open = unsafeBitCast(method_getImplementation(method), to: OpenURL.self)
-          open(application, selector, url as NSURL, NSDictionary(), nil)
-          return true
+          let completion: Completion = { succeeded in
+            Task { @MainActor in done(succeeded) }
+          }
+          open(application, selector, url as NSURL, NSDictionary(), completion)
+          return
         }
         current = candidate.next
       }
-      return false
-    }
-  }
-
-  public struct SharedPage: Equatable, Sendable {
-    public var url: URL?
-    public var title: String
-    public var text: String?
-
-    public init(url: URL?, title: String, text: String?) {
-      self.url = url
-      self.title = title
-      self.text = text
-    }
-
-    public var displayTitle: String {
-      let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !trimmed.isEmpty { return trimmed }
-      if let host = url.flatMap({ SystemTab(title: "", url: $0.absoluteString).host }) { return host }
-      return text ?? ""
-    }
-
-    @MainActor
-    public static func read(from context: NSExtensionContext?) async -> SharedPage {
-      let items = context?.inputItems.compactMap { $0 as? NSExtensionItem } ?? []
-      var url: URL?
-      var text: String?
-      var title = items.lazy.compactMap { $0.attributedContentText?.string }.first ?? ""
-      for provider in items.flatMap({ $0.attachments ?? [] }) {
-        if url == nil, provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
-          let loaded = await loadURL(from: provider), let scheme = loaded.scheme?.lowercased(),
-          scheme == "http" || scheme == "https"
-        {
-          url = loaded
-        } else if text == nil, provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-          text = await loadText(from: provider)
-        }
-      }
-      if url == nil, let text, let detected = firstLink(in: text) {
-        url = detected
-        if title.isEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines) != detected.absoluteString { title = text }
-      }
-      if title == url?.absoluteString { title = "" }
-      let cleanText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
-      return SharedPage(url: url, title: title, text: cleanText?.isEmpty == false ? cleanText : nil)
-    }
-
-    @MainActor
-    private static func loadURL(from provider: NSItemProvider) async -> URL? {
-      await withCheckedContinuation { continuation in
-        _ = provider.loadObject(ofClass: URL.self) { url, _ in continuation.resume(returning: url) }
-      }
-    }
-
-    @MainActor
-    private static func loadText(from provider: NSItemProvider) async -> String? {
-      await withCheckedContinuation { continuation in
-        _ = provider.loadObject(ofClass: String.self) { text, _ in continuation.resume(returning: text) }
-      }
-    }
-
-    static func firstLink(in text: String) -> URL? {
-      guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
-      let range = NSRange(text.startIndex..., in: text)
-      return detector.matches(in: text, range: range).lazy.compactMap(\.url).first {
-        let scheme = $0.scheme?.lowercased()
-        return scheme == "http" || scheme == "https"
-      }
+      done(false)
     }
   }
 #endif

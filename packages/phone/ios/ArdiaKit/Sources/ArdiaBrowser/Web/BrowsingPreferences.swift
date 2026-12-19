@@ -139,7 +139,7 @@ public final class BrowsingPreferences {
     self.defaults = defaults
     nightShade = defaults.string(forKey: Self.keys.nightShade).flatMap(NightShadeMode.init(rawValue:)) ?? .disabled
     pageScheme = defaults.string(forKey: Self.keys.pageScheme).flatMap(PageScheme.init(rawValue:))
-    swipeNavigation = defaults.string(forKey: Self.keys.swipe).flatMap(SwipeNavigationMode.init(rawValue:)) ?? .anywhere
+    swipeNavigation = defaults.string(forKey: Self.keys.swipe).flatMap(SwipeNavigationMode.init(rawValue:)) ?? .screenEdges
     appLinks = defaults.string(forKey: Self.keys.appLinks).flatMap(AppLinkPreference.init(rawValue:)) ?? .ardia
     searchSuggestions = defaults.object(forKey: Self.keys.suggestions) as? Bool ?? true
     searchEngineID = defaults.string(forKey: Self.keys.engine) ?? "google"
@@ -169,6 +169,15 @@ public final class BrowsingPreferences {
     privateSites.removeAll()
     nightShadeVerdicts.endPrivateBrowsing()
     if hadNightShade { onNightShadeChange?() }
+  }
+
+  func updatePageZoom(_ zoom: Double, url: URL?, expectedURL: String?, generation: Int, expectedGeneration: Int?, isPrivate: Bool) -> Bool {
+    if let expectedGeneration, generation != expectedGeneration { return false }
+    if let expectedURL, url?.absoluteString != expectedURL { return false }
+    if let url, let host = BrowserURL.host(of: url.absoluteString) {
+      update(host, isPrivate: isPrivate) { $0.pageZoom = zoom == 1 ? nil : zoom }
+    }
+    return true
   }
 
   public func update(_ host: String, isPrivate: Bool = false, _ change: (inout SiteSettings) -> Void) {

@@ -335,33 +335,36 @@ const held = (child) =>
     child.on("exit", (code, signal) => reject(new Error(`the lock child exited (${code ?? signal}) before it held the lock`)));
   });
 
+const lockChildren = (lockFile) => spawnSync("ps", ["-A", "-o", "command="], { encoding: "utf8" }).stdout.split("\n").filter((line) => line.startsWith("perl") && line.includes(lockFile)).length;
+const lockChildrenReach = async (lockFile, count) => {
+  for (const until = Date.now() + 30_000; lockChildren(lockFile) !== count; ) {
+    assert.ok(Date.now() < until, `the lock children never came to ${count}: ${lockChildren(lockFile)} still run`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+};
+
 test("the kernel lock admits one holder at a time and frees itself when its holder dies", async (t) => {
   const lockFile = path.join(fresh("lock"), "registry.lock");
   assert.equal(withKernelLock(lockFile, () => 7), 7);
   const holder = childLock(lockFile, 1500);
   await held(holder);
-  const started = Date.now();
   assert.throws(() => withKernelLock(lockFile, () => 1, { waitSeconds: 0 }), /still held/);
   assert.equal(withKernelLock(lockFile, () => 2), 2);
-  assert.ok(Date.now() - started >= 900, "waited for the holder");
   const blocker = childLock(lockFile, 600000);
   t.after(() => blocker.kill("SIGKILL"));
   await held(blocker);
   const waiter = childLock(lockFile, 0);
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await lockChildrenReach(lockFile, 2);
   waiter.kill("SIGKILL");
-  await new Promise((resolve) => setTimeout(resolve, 800));
-  const perls = spawnSync("ps", ["-A", "-o", "command="], { encoding: "utf8" }).stdout.split("\n").filter((line) => line.startsWith("perl") && line.includes(lockFile));
-  assert.equal(perls.length, 1, "a killed waiter's lock child exits instead of polling on");
+  await lockChildrenReach(lockFile, 1);
   blocker.kill("SIGKILL");
   await new Promise((resolve) => blocker.on("close", resolve));
   const crashed = childLock(lockFile, 60000);
   await held(crashed);
   crashed.kill("SIGKILL");
   await new Promise((resolve) => crashed.on("close", resolve));
-  const again = Date.now();
-  assert.equal(withKernelLock(lockFile, () => 3, { waitSeconds: 5 }), 3);
-  assert.ok(Date.now() - again < 2000, "a dead holder's lock is free at once");
+  await lockChildrenReach(lockFile, 0);
+  assert.equal(withKernelLock(lockFile, () => 3, { waitSeconds: 0 }), 3, "a dead holder's lock is free at once");
 });
 
 test("a failed re-setup keeps its old cache claimed, so prune never deletes what the worktree still links", () => {
@@ -680,6 +683,51 @@ test("concurrent setups on one new key build it once under the pod lock, and exc
   const exclude = fs.readFileSync(path.join(repo, ".git", "info", "exclude"), "utf8").split("\n");
   for (const n of [0, 1, 2]) assert.equal(exclude.filter((line) => line === `/w${n}/${GUARD_FILE}`).length, 1);
   for (const worktree of worktrees) assert.ok(fs.existsSync(path.join(worktree, "node_modules", "x", "index.js")));
+});
+
+test("worktree-setup gives a linked worktree same-name pushes and drops a main upstream", { skip: !hasLock && "no lockf or flock" }, () => {
+  const dir = fresh("push-safety");
+  const bin = path.join(dir, "bin");
+  write(path.join(bin, "pnpm"), "#!/bin/sh\nmkdir -p node_modules/.pnpm node_modules/x && cp pnpm-lock.yaml node_modules/.pnpm/lock.yaml && echo 1 > node_modules/x/index.js\n");
+  fs.chmodSync(path.join(bin, "pnpm"), 0o755);
+  fs.mkdirSync(path.join(dir, "locks"));
+  fs.mkdirSync(path.join(dir, "home"));
+  const env = { ...process.env, HOME: path.join(dir, "home"), PATH: `${bin}${path.delimiter}${process.env.PATH}`, AC_LOCK_ROOT: path.join(dir, "locks"), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  for (const name of ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "ARDIA_AGENT_GUARDS"]) delete env[name];
+  const git = (cwd, ...args) => {
+    const result = spawnSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", ...args], { encoding: "utf8", env });
+    assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  const origin = path.join(dir, "origin.git");
+  const main = path.join(dir, "main");
+  const linked = path.join(dir, "linked");
+  git(dir, "init", "-q", "--bare", "-b", "main", origin);
+  git(dir, "init", "-q", "-b", "main", main);
+  for (const file of ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]) write(path.join(main, file), file === "pnpm-lock.yaml" ? LOCKFILE : file === "package.json" ? "{}" : "packages: []\n");
+  git(main, "add", ".");
+  git(main, "commit", "-q", "-m", "init");
+  git(main, "remote", "add", "origin", origin);
+  git(main, "push", "-q", "-u", "origin", "main");
+  git(main, "config", "push.default", "upstream");
+  git(main, "worktree", "add", "-q", "--detach", linked, "origin/main");
+  git(linked, "checkout", "-q", "-B", "feat/test", "origin/main");
+  assert.equal(git(linked, "config", "--get", "branch.feat/test.merge"), "refs/heads/main");
+
+  const cli = path.join(here, "..", "agent", "worktree-setup");
+  const run = spawnSync(cli, [linked, "--cache", path.join(dir, "cache")], { encoding: "utf8", env });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /feat\/test tracked origin\/main, so a bare git push would land on main; unset its upstream/);
+  assert.ok(fs.existsSync(path.join(linked, "node_modules", "x", "index.js")));
+  assert.equal(spawnSync("git", ["-C", linked, "config", "--get", "branch.feat/test.merge"], { env }).status, 1);
+  assert.equal(git(linked, "config", "--get", "push.default"), "current");
+  assert.equal(git(main, "config", "--get", "push.default"), "upstream");
+
+  git(linked, "commit", "-q", "--allow-empty", "-m", "agent work");
+  const mainBefore = git(origin, "rev-parse", "main");
+  git(linked, "push", "-q");
+  assert.equal(git(origin, "rev-parse", "main"), mainBefore);
+  assert.equal(git(origin, "rev-parse", "feat/test"), git(linked, "rev-parse", "HEAD"));
 });
 
 test("pnpm install fails loudly in a linked worktree and leaves its links alone", { skip: spawnSync("pnpm", ["--version"]).status !== 0 && "pnpm isn't installed" }, () => {

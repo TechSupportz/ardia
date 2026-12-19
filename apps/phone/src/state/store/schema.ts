@@ -2,7 +2,7 @@ import type { SqlDatabase } from "../../lib/sqlDatabase.ts";
 
 export const DATABASE_FILE = "browser.db";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
 
 const MIGRATIONS: Record<number, string[]> = {
   0: [
@@ -20,13 +20,21 @@ const MIGRATIONS: Record<number, string[]> = {
     "CREATE TABLE preferences (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)",
   ],
   1: ["ALTER TABLE tabs ADD COLUMN pinnedKey TEXT"],
+  2: [
+    "CREATE TABLE share_add_acknowledgements (key TEXT PRIMARY KEY NOT NULL)",
+    "CREATE TRIGGER retain_share_add_acknowledgement AFTER DELETE ON tabs " +
+      "WHEN OLD.origin = 'share' AND OLD.receivedKey GLOB 'share-*' BEGIN " +
+      "INSERT OR IGNORE INTO share_add_acknowledgements (key) VALUES (OLD.receivedKey); END",
+  ],
+  3: ["ALTER TABLE share_add_acknowledgements ADD COLUMN acknowledgedAt INTEGER"],
 };
 
 export type MigrationResult = { from: number; to: number } | { refused: number };
 
-export function migrate(db: SqlDatabase): MigrationResult {
+export function migrate(db: SqlDatabase, prepare?: () => void): MigrationResult {
   const from = db.first<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0;
   if (from > SCHEMA_VERSION) return { refused: from };
+  prepare?.();
   if (from === SCHEMA_VERSION) return { from, to: from };
   db.transaction(() => {
     for (let version = from; version < SCHEMA_VERSION; version++) {

@@ -239,6 +239,21 @@ pub fn watches(window: AnyWindowHandle) -> bool {
     PAGE_KEYS.with_borrow(|keys| keys.watched.iter().any(|watched| watched.window == window))
 }
 
+pub(crate) fn take_keyboard_from_page(window: AnyWindowHandle) {
+    let keyboard = KEYBOARD.get();
+    let Some(owner) = hosted_page_owner((keyboard.holder)()) else {
+        return;
+    };
+    let matches = PAGE_KEYS.with_borrow(|keys| {
+        keys.watched
+            .iter()
+            .any(|watched| watched.window == window && watched.owner == owner)
+    });
+    if matches {
+        (keyboard.give)(owner as HWND);
+    }
+}
+
 fn class_of(window: HWND) -> String {
     let mut name = [0u16; 64];
     let length = unsafe { GetClassNameW(window, name.as_mut_ptr(), name.len() as i32) };
@@ -306,7 +321,13 @@ fn alt_gr_types_text(wparam: WPARAM, lparam: LPARAM) -> bool {
     alt_gr_types_text_on(layout, &state, (wparam & 0xFFFF) as u32, scan)
 }
 
-fn taken_for(message: u32, target: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<Taken> {
+fn taken_for(
+    message: u32,
+    target: HWND,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    escape: bool,
+) -> Option<Taken> {
     if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
         return None;
     }
@@ -320,10 +341,19 @@ fn taken_for(message: u32, target: HWND, wparam: WPARAM, lparam: LPARAM) -> Opti
     if alt_gr_types_text(wparam, lparam) {
         return None;
     }
-    let keystroke = gpui_platform::windows_key_down_keystroke(message, wparam, lparam)?;
+    let dismiss = escape && crate::page_inert::is_inert(owner);
+    let keystroke = if dismiss {
+        None
+    } else {
+        Some(gpui_platform::windows_key_down_keystroke(
+            message, wparam, lparam,
+        )?)
+    };
     match cx.update_window(window, |_, window, cx| {
-        ardia_ui::keybindings::reserved_command_for(&keystroke, &window.context_stack(), cx)
-            .map(|_| window.focused(cx))
+        if let Some(keystroke) = keystroke {
+            ardia_ui::keybindings::reserved_command_for(&keystroke, &window.context_stack(), cx)?;
+        }
+        Some(window.focused(cx))
     }) {
         Ok(focused) => focused.map(|focused| Taken {
             owner,
@@ -338,10 +368,6 @@ fn taken_for(message: u32, target: HWND, wparam: WPARAM, lparam: LPARAM) -> Opti
             None
         }
     }
-}
-
-fn is_plain_escape_down(key: usize, repeat: bool, held: impl Fn(u16) -> bool) -> bool {
-    key == usize::from(VK_ESCAPE) && !repeat && !MODIFIERS.into_iter().any(held)
 }
 
 fn forward_page_escape(target: HWND) -> bool {
@@ -386,12 +412,18 @@ fn route(message: u32, target: HWND, wparam: WPARAM, lparam: LPARAM) -> Route {
             if let Some(route) = again {
                 return route;
             }
-            let Some(taken) = taken_for(message, target, wparam, lparam) else {
-                if message == WM_KEYDOWN
-                    && is_plain_escape_down(wparam & 0xFFFF, repeat, |key| unsafe {
-                        GetKeyState(i32::from(key)) < 0
-                    })
-                {
+            let escape = message == WM_KEYDOWN
+                && crate::popup_host::plain_escape(
+                    wparam & 0xFFFF == usize::from(VK_ESCAPE),
+                    repeat,
+                    || {
+                        MODIFIERS
+                            .into_iter()
+                            .any(|key| unsafe { GetKeyState(i32::from(key)) < 0 })
+                    },
+                );
+            let Some(taken) = taken_for(message, target, wparam, lparam, escape) else {
+                if escape {
                     forward_page_escape(target);
                 }
                 return Route::Leave;
@@ -640,6 +672,26 @@ mod tests {
     const C: u16 = 0x43;
 
     #[gpui::test]
+    fn taking_the_keyboard_for_find_only_moves_it_from_this_windows_page(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let handle = browser(cx);
+        let ardia = hosted();
+        let other = hosted();
+        watch(ardia.owner as isize, handle, cx.to_async());
+        keyboard_moves(true);
+        for page in [ardia.page, ardia.page_window] {
+            FAKE_FOCUS.set(page as isize);
+            take_keyboard_from_page(handle);
+            assert_eq!(FAKE_FOCUS.get(), ardia.owner as isize);
+        }
+        FAKE_FOCUS.set(other.page as isize);
+        take_keyboard_from_page(handle);
+        assert_eq!(FAKE_FOCUS.get(), other.page as isize);
+        forget(handle);
+    }
+
+    #[gpui::test]
     fn a_reserved_shortcut_pressed_in_a_hosted_page_goes_to_its_ardia_window(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -731,6 +783,27 @@ mod tests {
                     }
                 })
         }
+    }
+
+    #[gpui::test]
+    fn an_inert_page_redirects_plain_escape_and_its_release_to_the_overlay(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let handle = browser(cx);
+        let ardia = hosted();
+        let id = ardia_state::WindowId::from("held-for-escape");
+        watch(ardia.owner as isize, handle, cx.to_async());
+        keyboard_moves(true);
+        crate::page_inert::hold(std::sync::Weak::new(), id.clone(), ardia.owner as isize);
+        {
+            let _shift = Held::keys(&[VK_SHIFT]);
+            assert_eq!(sent(ardia.page, WM_KEYDOWN, VK_ESCAPE, true), ardia.page);
+        }
+        assert_eq!(sent(ardia.page, WM_KEYDOWN, VK_ESCAPE, true), ardia.owner);
+        crate::page_inert::release(&id);
+        assert_eq!(sent(ardia.page, WM_KEYUP, VK_ESCAPE, true), ardia.owner);
+        assert_eq!(sent(ardia.page, WM_KEYDOWN, VK_ESCAPE, true), ardia.page);
+        forget(handle);
     }
 
     #[gpui::test]
@@ -974,11 +1047,7 @@ mod tests {
     #[gpui::test]
     fn closing_the_last_browser_window_takes_the_key_hook_out(cx: &mut gpui::TestAppContext) {
         use ardia_ui::UiHost;
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(Default::default()),
-                1_795_000_000_000,
-            ),
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(
             ardia_state::ids::IdGen::with_launch("page-keys-close"),
         ));
         let window_id = store

@@ -1,7 +1,7 @@
 # Building the engine for Windows
 
-The Windows engine is the same tree as the Mac's (`spec/engine/build.md`): **Chromium 158.0.8127.88**, **Helium**
-0.22.4 (helium-chromium) with **helium-windows** 0.22.4.1 in place of helium-macos, then our patch series. **x64**
+The Windows engine is the same tree as the Mac's (`spec/engine/build.md`): **Chromium 159.0.8154.112**, **Helium**
+0.23.4 (helium-chromium) with **helium-windows** 0.23.4.1 in place of helium-macos, then our patch series. **x64**
 engines are cross-built on a **Linux host**, in **`msi`'s WSL 2 Ubuntu** ([On a Linux host](#on-a-linux-host)):
 Linux is Chromium's supported host for Windows cross builds (`docs/win_cross.md` in the tree). **ARM64** engines
 cannot safely be built on x86_64 hosts (including `msi`'s WSL) while V8's `mksnapshot` arm64 simulator produces
@@ -73,7 +73,7 @@ The times below are the first Mac build's; the Linux VM's are in its section.
 | 3 | `03-helium.py` | The Mac step 3 with helium-windows (below) | 2 min 51 s |
 | 4 | `04-series.sh` | Our patches (below), `engine/chromium`, ArdiaCore's hook headers, the offline game | 6 s |
 | 2 | `02-gn-args.sh` | `out/Release_GN_win_$WIN_CPU/args.gn` from `gn_defines.sh` (`WIN_CPU` `x64`, the default, or `arm64`), then `gn gen` | 7 s (38,372 targets; arm64 39,189) |
-| 5 | `05-build.sh` | `autoninja` on `TARGETS` (default `base_unittests`) with `JOBS` local jobs (default 8); for `chrome`, Blink's bindings generators first at `BINDINGS_JOBS` (default 3) | `base_unittests`: 3 min (7,852 steps); `chrome`: about 2 h from the first start (90,670 steps), 35 min of it lost to swap before the job count came down; the last pass at 16 jobs compiled 31,000 steps in 52 min, and `chrome.dll` links in about 25 s (not an official build: no ThinLTO) |
+| 5 | `05-build.sh` | `autoninja` on `TARGETS` (default `base_unittests`) with `JOBS` local jobs (default 8); for `chrome`, Blink's bindings generators first at `BINDINGS_JOBS` (default 3) | `base_unittests`: 3 min (7,852 steps); `chrome`: about 2 h from the first start (90,670 steps), 35 min of it lost to swap before the job count came down; the last pass at 16 jobs compiled 31,000 steps in 52 min, and `chrome.dll` linked in about 25 s (measured on the earlier non-official build, before ThinLTO and PGO were enabled) |
 | 6 | `06-package.sh` | `ardia-chromium-win-$WIN_CPU.zip` and `SHA256SUMS` in `~/ardia-windows/out` ([Packaging](#packaging)) | under a minute |
 
 Disk: 52 GB in `~/chromium-build-win`: the checkout 42 GB with its 9.5 GB out dir, `win-toolchain/` 8.4 GB (the unpacked download 4.3 GB and the zip 4.4 GB; the toolchain unpacked in the tree's depot_tools is in the checkout's share).
@@ -200,32 +200,39 @@ must not be published, and the repo is public.
 
 ## Helium for Windows
 
-helium-windows 0.22.4.1 (`4f7143d`) is Helium's Windows packaging for 0.22.4; its `helium-chromium` submodule is exactly
-the 0.22.4 tag we pin (`41a32da`), and its series is the same as 0.22.2.1's. No Windows engine has been built from it yet: the prebuilt in `prebuilt.json` is still Chromium 158.0.8127.36 (its `source` pins Helium 0.22.2, and the release source archive follows it). `prebuilt.json`'s `chromium` may lag the pins like this, never lead them (`upstream-pins.mjs --check`). The weekly Upstream pins workflow reports that lag as the Windows published engine behind ([engine-build.md](build.md#tracking-upstream)). Under 0.21.1.1 (`d6806de`) the submodule sat one commit past the tag (`42da6c5`, only `devutils/set_quilt_vars`), so
-the patches are the same. `helium-pins.ini` pins both. Over helium-chromium's series it adds:
+helium-windows 0.23.4.1 (`a2c0cdd`) is Helium's Windows packaging for 0.23.4; its `helium-chromium` submodule is exactly
+the 0.23.4 tag we pin (`e90dedf`). No Windows engine has been built from it yet: the prebuilt in `prebuilt.json` is still Chromium 159.0.8154.107 (its `source` pins Helium 0.23.3, and the release source archive follows it). `prebuilt.json`'s `chromium` may lag the pins like this, never lead them (`upstream-pins.mjs --check`). The weekly Upstream pins workflow reports that lag as the Windows published engine behind ([engine-build.md](build.md#tracking-upstream)). Under 0.21.1.1 (`d6806de`) the submodule sat one commit past the tag (`42da6c5`, only `devutils/set_quilt_vars`), so
+the patches are the same. `helium-pins.ini` pins both. Since 0.23 the Windows patches are in helium-chromium's own
+series, which every platform applies whole (as Helium does), and helium-windows' series keeps only four WinSparkle
+patches and a clang backport. The Windows patches are:
 
 - ungoogled-chromium's Windows patches: build fixes (`windows-fix-*`, `windows-disable-reorder-fix-linking`,
   `windows-compile-mini-installer`), no RLZ in the installer, no event log, no machine id, no download-warning prompt,
   and checks against `third_party/win_build_output` turned into copies (only on a Windows host: a Mac host
   copies the checked-in MIDL and message-compiler outputs anyway);
 - Helium's Windows branding, versioning, setup migration, the elevation service in the installer, SwiftShader behind
-  its build flag, PlayReady support;
+  its build flag (on top of the Mac's `respect-swiftshader-buildflag`), PlayReady support;
 - WinSparkle as Helium's updater, and its remote build setup.
 
-`03-helium.py` runs the Mac's `03-helium.py` (imported, so the stages, the guard, the omitted downloads and the
-substitutions are the same code) with helium-windows for helium-macos. The Mac's skips of helium-macos patches are
-left out; the skips of helium-chromium patches stay, and these are added (`WINDOWS_SKIP`):
+`03-helium.py` runs the Mac's `03-helium.py` (imported, so the stages, the guard, the omitted downloads, the
+substitutions and the one skip list of helium-chromium patches are the same code) with helium-windows for
+helium-macos. The Windows patches the shared list skips:
 
 | Patch | Why |
 |---|---|
 | `ungoogled-chromium/windows/windows-disable-encryption` | a `--disable-encryption` switch that stores cookies and passwords unencrypted |
-| `helium/windows/updater/*` (8 patches) | WinSparkle; the app has its own updater |
-| `helium/windows/rbe-linux-workers` | Helium's remote build setup |
+| `helium/windows/updater/*` (5 in helium-chromium's series) | WinSparkle; the app has its own updater |
+| `helium/build/rbe-win-linux-workers` | Helium's remote build setup |
+
+and helium-windows' own series skips its four `helium/windows/updater/winsparkle-*` patches (`WINDOWS_REPO_SKIP`,
+in place of helium-macos' `sparkle-sources`).
 
 The guard also watches Windows' key storage (`os_crypt`, `DPAPI`, `app_bound`, `elevation_service`). Its reviewed hits
-(`WINDOWS_GUARD_ALLOWED`): Helium's sync backends take an `os_crypt_async::Encryptor` (no key change), the event-log
-patch edits the elevation service's build, and the installer bundles the elevation service. Tonight: 16 skips guarded,
-356 applied patches checked, 11 allowlisted hits.
+(`WINDOWS_GUARD_ALLOWED`): Helium's sync backends, sync client (`helium/core/sync/provider/sync-client.patch`), and private sync coordinator take an `os_crypt_async::OSCryptAsync` / `Encryptor` (no key change; in
+its copied `components/sync/service/sync_client.cc` and `chrome/browser/sync/private_sync/private_sync_coordinator.{h,cc}`), the event-log
+patch edits the elevation service's build, the installer bundles the elevation service, and the Mac keychain patch
+(`prevent-reset-on-keychain-unavailability`, applied everywhere since 0.23) edits its Mac files inside `IS_MAC`. On
+0.23.4: 45 skips guarded, 421 applied patches and 315 Helium sources checked, 35 allowlisted hits.
 
 Resources: Helium's (its icons made with `sips`), then `ardia_resources.txt` as on the Mac, then
 `ardia_resources_win.txt`: the app's `Ardia.ico` as `chrome/app/theme/chromium/win/chromium.ico`. helium-windows'
@@ -324,7 +331,6 @@ a Windows build needs.
 | `chromium-page-prompt-hooks.patch` | applies | OS-neutral | `//ardia/win`'s `external_apps.cc` sets `g_ardia_external_protocol_dialog`, so a link to another app asks the app; the other three hooks stay null and Chrome shows its own prompts |
 | `chromium-ntp-promo-without-side-panel.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-storage-pressure-bubble-without-browser-view.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
-| `chromium-remoting-dialog-without-browser-view.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-action-open-popup-without-active-tab.patch` | applies | OS-neutral | Handles an empty strip when resolving an extension popup |
 | `chromium-initial-document-access.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-hidden-window-current-window.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
@@ -361,7 +367,7 @@ a Windows build needs.
 | `chromium-component-extension-restricted-urls.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-component-extension-disk-messages.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-helium-ublock-off.patch` | applies | OS-neutral | Shared; nothing more |
-| `chromium-component-loader-parsed-manifest.patch` | left out (`linux`) | OS-neutral | Linux only; `profile_ops.cc` calls the path overload |
+| `chromium-component-loader-parsed-manifest.patch` | applies (`linux,win`) | OS-neutral | Shared by `//ardia/desktop:host` (`ac_desktop_profile_ops.cc`) so Linux and Windows both load bundled component extensions from parsed manifests off the UI thread |
 | `chromium-helium-onboarding-off.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-helium-services-page-off.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-helium-behavior-switches-off.patch` | applies | OS-neutral | OS-neutral; applies as on the Mac |
@@ -369,10 +375,12 @@ a Windows build needs.
 | `chromium-helium-bangs-off.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-helium-web-push-off.patch` | applies | OS-neutral | OS-neutral; applies as on the Mac |
 | `chromium-helium-translate-providers-off.patch` | applies | OS-neutral | OS-neutral; applies as on the Mac |
+| `chromium-spellcheck-dictionary-downloads.patch` | applies (`linux,win`) | OS-neutral | Lets Windows download Hunspell `.bdic` dictionaries from Chromium's server for languages the Windows OS spell checker lacks, matching Linux without moving the Mac engine key |
 | `chromium-helium-rlz-for-cdm-storage-id.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-helium-ntp-third-party.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-helium-context-menu-cast.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-helium-devtools-inspect-shortcut.patch` | applies | OS-neutral | Shared; nothing more |
+| `chromium-helium-canvas-noise-keeps-channel-limits.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-neterror-game.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-branding.patch` | applies | OS-neutral | The `BRANDING` file; its bundle and team ids are Mac's. Windows install names come from the same file and Helium's Windows branding |
 | `chromium-safe-storage-name.patch` | left out (`mac`) | Mac only | Names the Mac Keychain item. Windows encrypts its Local State key with DPAPI |
@@ -387,17 +395,19 @@ a Windows build needs.
 | `chromium-window-docked-devtools.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-window-hosted.patch` | applies | OS-neutral | Keeps the Browser that owns a hosted Windows window open with no tabs |
 | `chromium-window-hosted-mac.patch` | left out (`mac`) | Mac only | Changes AppKit hit testing in the Remote Cocoa content view |
-| `chromium-mac-secure-input-window-focus.patch` | left out (`mac`) | Mac only | Its files are `render_widget_host_view_mac.mm` and its unit test `render_widget_host_view_mac_unittest.mm`, neither of which Windows builds |
 | `chromium-linux-document-close.patch` | applies (`linux,win`) | OS-neutral | The close gate (`GateLinuxClose`, cancellation tokens) in `BrowserCloseManager`, `UnloadController` and `RenderFrameHostImpl`; its GN deps are `is_linux \|\| is_win`, and `linux-hooks.gn` gives Windows `//ardia/linux:close_hooks`. With no `g_ardia_linux_close_hooks.defer` registered, every gate answers no and closing runs as stock |
 | `chromium-linux-devtools-authority.patch` | applies (`linux,win`) | OS-neutral | Its DevTools lease code is all behind `IS_LINUX` and its GN dep is `is_linux`, so Windows compiles stock DevTools; it rides along so `-devtools-open-tab` and `chromium-win-devtools-other-clients.patch` (content, no shared file) apply on the same tree |
 | `chromium-extension-installed-bubble.patch` | applies | OS-neutral | Keeps install confirmations anchored in the hosted Windows browser |
 | `chromium-pip-overlay-window.patch` | applies | OS-neutral | Windows doesn't build `chrome/browser/ardia/pip/` yet, so `VideoOverlayWindowViews::Create` keeps Chrome's own window there (`#if BUILDFLAG(IS_WIN)`); the methods it makes virtual are only overridden on the Mac and Linux |
 | `chromium-tab-sharing-capturer.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-desktop-capture-window-audio.patch` | applies | OS-neutral | Shared; nothing more |
+| `chromium-desktop-capture-native-picker.patch` | left out (`mac`) | Mac only | The changed check is inside `#if BUILDFLAG(IS_MAC)`, and only macOS has `SCContentSharingPicker` |
 | `chromium-video-super-resolution.patch` | applies (`mac,win`) | Mac and shared | Its compositor hunks are Mac only; a Windows version would sit in viz's Windows output surface |
 | `chromium-keep-old-frame-on-swap.patch` | left out (`mac`) | Mac only | Retains the displayed frame in the Mac browser compositor during tab swaps |
 | `chromium-keep-compositor-on-occlusion.patch` | left out (`mac`) | Mac only | Keeps the Mac browser compositor attached while its window is occluded |
+| `chromium-hold-compositor-for-recent-tabs.patch` | left out (`mac`) | Mac only | Keeps the Mac browser compositor of recently hidden tabs, suspended, for instant tab switches |
 | `chromium-mac-async-root-frame-sink-teardown.patch` | left out (`mac`) | Mac only | Its only change, the root frame sink's `maybe_wait_on_destruction` (#3688), is compiled for macOS alone, so taking it would move the Windows engine key and change nothing |
+| `chromium-share-picker-finishes-once.patch` | left out (`mac`) | Mac only | Its only file, `content/app_shim_remote_cocoa/sharing_service_picker.mm`, is the macOS share sheet's delegate and isn't compiled on Windows |
 | `chromium-windowless-page-screen-rects.patch` | applies (`mac,win`) | Mac and shared | Its `render_widget_host_impl.cc` half builds and stays inert until a host hides a page's widget; the `_mac.mm` half isn't compiled on Windows |
 | `chromium-mac-soft-navigation-time-origin.patch` | left out (`mac`) | Mac only | Its only change widens `soft_navigation_heuristics.cc`'s `#if BUILDFLAG(IS_FUCHSIA)` to the Mac (#4318), so on Windows it would only move the engine key |
 | `chromium-freeze-spares-live-connections.patch` | applies | OS-neutral | Shared; nothing more |
@@ -429,14 +439,15 @@ a Windows build needs.
 | `chromium-webstore-icon-optional.patch` | applies | OS-neutral | OS-neutral; applies as on the Mac |
 | `chromium-enterprise-context-info.patch` | applies | OS-neutral | Shared; `getContextInfo` answers with the device's context in a build without cloud content analysis, which Windows is too (`enterprise_cloud_content_analysis` defaults to false in its tree), so Endpoint Verification gets an answer there as well. Applies strictly to the Windows tree's copy of the file (checked 2026-11-16) |
 | `chromium-password-store-conditional-writes.patch` | applies | OS-neutral | Shared; `chromium-win-strict-login-list.patch` lands after it in two of the same files, at an offset |
-| `chromium-mac-passkey-configured-cached.patch` | left out (`mac`) | Mac only | Its only change is in `chrome_authenticator_request_delegate_mac.mm`, which Windows doesn't build, so it would only move the engine key |
+| `chromium-mac-passkey-configured-cached.patch` | left out (`mac`) | Mac and shared | Only the macOS WebAuthn path uses the shared AuthenticationServices query. Windows keeps its native availability check. |
+| `chromium-mac-window-restoration.patch` | left out (`mac`) | Mac only | Remote Cocoa handles AppKit window restoration only on macOS. |
 | `chromium-ardia-layer.patch` | left out (`mac`) | Mac only | Links Ardia exports from the macOS framework target in `chrome/BUILD.gn` |
 | `chromium-session-ending-hook.patch` | left out (`mac`) | OS-neutral | Its `g_ardia_session_ending` call at the top of `BrowserProcessImpl::EndSession()` is set only by the Mac layer, for the GPUI app's drain when the session ends; Windows has no such app, so the patch would do nothing but move the engine key |
 | `chromium-ardia-linux-layer.patch` | left out (`linux`) | OS-neutral | Linux only |
 | `chromium-linux-background-windows.patch` | applies (`linux,win`) | OS-neutral | Its `--ardia-background` check stays `IS_LINUX`, so it is inert on Windows; its launch-config half is `chromium-linux-launch-config.patch`, a `linux` line Windows doesn't take |
 | `chromium-linux-launch-config.patch` | left out (`linux`) | OS-neutral | Linux only |
 | `chromium-linux-companion-browsers.patch` | applies (`linux,win`) | OS-neutral | Null hooks (`g_ardia_linux_companion_owner`, `-present_companion`, `-is_companion`, `-window_tab_count`) in `BrowserView`, the unload controller and permission prompts |
-| `chromium-linux-page-agent.patch` | applies (`linux,win`) | OS-neutral | The browser-side binder (`g_ardia_linux_page_host_binder`) and `ISOLATED_WORLD_ID_ARDIA_PAGE` are widened; the renderer agent (`//ardia/linux:page_agent`) stays `IS_LINUX` until Windows builds it |
+| `chromium-linux-page-agent.patch` | applies (`linux,win`) | OS-neutral | `//ardia/win:page_agent` installs link handling and main-frame theme sampling in `ISOLATED_WORLD_ID_ARDIA_PAGE`. The Windows host binds `PageLinksHost` through `g_ardia_linux_page_host_binder` for watched tabs |
 | `chromium-linux-page-prompts.patch` | applies (`linux,win`) | OS-neutral | Null hooks for the autofill and password bubbles drawn by the shell; inert until the desktop host sets them |
 | `chromium-linux-navigation-hold-hook.patch` | applies (`linux,win`) | OS-neutral | `g_ardia_linux_navigation_throttles`, widened; null until the host sets it |
 | `chromium-linux-autoplay-policy.patch` | left out (`linux`) | OS-neutral | Linux only |
@@ -463,9 +474,20 @@ a Windows build needs.
 | `chromium-agent-tab-interceptors.patch` | applies | OS-neutral | Shared; hooks `BrowserWebContentsDelegate` and `WebContentsImpl::RunFileChooser` for `ac_cli_tab_interceptors.cc`, which Windows builds and registers in `ardia/win/main.cc` |
 | `chromium-lean-mode-loader-hook.patch` | applies | OS-neutral | Shared; hooks `ChromeContentBrowserClient::WillCreateURLLoaderFactory` for `kDocumentSubResource` so `ardia/win/main.cc` installs `ardia::MaybeProxyLeanURLLoaderFactory` for `Ardia.setLeanMode` |
 | `chromium-page-window-drag-listeners.patch` | left out (`mac`) | OS-neutral | The macOS GPUI shell uses this Blink listener check to classify blank page-header presses |
+| `chromium-ardia-container-partitions.patch` | applies | OS-neutral | Shared; Windows refuses container tabs (`Unsupported`), so no `ardia-container-*` partition exists there and every check this patch adds is false |
+| `chromium-adaptive-dark-web-content.patch` | applies | OS-neutral | Shared; `ac_adaptive_dark.cc` is a shared `chrome/browser/ardia` source Windows builds, and the app's `ac_adaptive_dark_set` engine service sets the hook there as on the Mac and Linux |
+| `chromium-hidden-document-pip-focus.patch` | applies | OS-neutral | The shared navigator shows Document Picture-in-Picture from hidden tabs without activating its window on Windows too (#9219). |
+| `chromium-extension-tab-opener.patch` | applies | OS-neutral | Windows reads the opener from the same strip at insertion. |
+| `chromium-hidden-window-navigate.patch` | applies | OS-neutral | Shared; keeps external navigations out of hidden internal windows when `g_ardia_hidden_from_extensions` is set (#8906), and stays a no-op while both hooks are null on Windows. |
+| `chromium-hosted-link-preview.patch` | left out (`linux`) | OS-neutral | Linux only |
+| `chromium-idle-timers-off.patch` | left out (`mac,linux`) | OS-neutral | `TerminationTargetPolicy` reads the process memory metrics the notifier's interest token keeps fresh, and Windows' HTTP cache is blockfile, so Windows keeps these timers |
+| `chromium-isolated-world-trusted-events.patch` | applies (`linux,win`) | OS-neutral | Shared (`linux,win`); opts in the Windows `ardia-links` inspector isolated world under `#if BUILDFLAG(IS_WIN)` in `DOMWrapperWorld::EnsureInspectorIsolatedWorldWithName`. |
+| `chromium-blink-memory-monitor-off.patch` | applies | OS-neutral | Shared; Windows renderers build `HighestPmfReporter` and `memory_usage_monitor_win.cc` like the Mac and Linux, so they stop the same 1 s ping |
+| `chromium-lazy-subframe-input-hook.patch` | applies (`linux,win`) | OS-neutral | Shared (`linux,win`); invokes `WinPageAgent::PrepareSubframe` before trusted subframe `mousedown`, `click`, `keydown`, or `play` events so untouched subframes skip isolated-world creation until first interaction (#11419) |
+| `chromium-selector-token-collector-fast-path.patch` | applies | OS-neutral | Shared; fast-paths `HeliumSelectorTokenCollector` DOM mutation hooks in Blink on Windows as on macOS and Linux (#11415) |
 
-The plan (`series_win.py`) is the 113 shared lines above marked "applies", in the series' order, then the 20
-Windows-only patches (`series-win`, [below](#windows-only-patches)): 133 in all. `test_patch_docs.py` fails when a
+The plan (`series_win.py`) applies the shared patches marked "applies" in series order, followed by the
+[Windows-only patches](#windows-only-patches) in `series-win`. `test_patch_docs.py` fails when a
 shared line has no row here or its row says otherwise than its platforms. The file classes come from paths, so a shared
 file can still call into code Windows doesn't build: `chromium-pip-overlay-window.patch` keeps Chrome's own window
 behind `#if BUILDFLAG(IS_WIN)`, and `chromium-extension-management-policy-hook.patch`'s call links against the Windows
@@ -493,13 +515,14 @@ names a line `series-win` no longer has.
 | `chromium-win-reauth-app-window.patch` | The app path's reauth hook (only its startup sets `g_ardia_win_prompt_window`; the `--ardia-shell=webui` shell doesn't). Password export's confirmation (Windows Hello, or the Windows Security prompt without it) opens over the app window the user is in, not over `GetLastActiveBrowser()`'s window, a page window that is often hidden. The legacy credential prompt waits on a pool thread instead of the UI thread, so other engine calls and quitting don't wait on it. At 110 s (the app gives up at two minutes) a confirmation still pending is refused, so nothing is written once the app has given up, and the patch attempts to close the credential dialogs (`Credential Dialog Xaml Host`) owned by that window | Upstream, all of: the prompt parented to a window the embedder names, the legacy prompt off the UI thread, and a deadline that refuses a late answer and attempts to close the dialogs it owns. Or the Windows host that opens the prompt gives the same four itself: the window the user sees, off the UI thread, the timeout and the dismissal attempt |
 | `chromium-win-hosted-popups-and-menus.patch` | A page's sized `window.open` (`NEW_POPUP`) stays a tab of its window (`g_ardia_win_open_as_offer`) instead of a bare Chromium pop-up, and the page, link and image menus ask the host first, which leaves out what Windows can't do (split view, Cast, reading mode and the like; `g_ardia_win_context_menu`) | Never while the app owns tabs and windows on Windows |
 | `chromium-win-strict-login-list.patch` | `GetAllLogins`, Sync's read, fails when one login can't be decrypted (`kKeychainError`) or the database errs (`kUncategorized`) instead of leaving logins out; the affiliation read Settings, export and autofill use stays lenient, and the affiliation prefetcher moves to it | Chromium's Windows store reports partial reads itself |
-| `chromium-win-keep-every-login.patch` | Chromium never deletes or replaces a login this PC can't decrypt: `ShouldDeleteUndecryptablePasswords` answers false whatever `kClearUndecryptablePasswords` says, `LoginDatabase::DeleteUndecryptableLogins`, the one place that deletes such logins, deletes none for any caller (`kEncryptionUnavailable`), and Sync's merge never replaces an undecryptable local login with the server's copy (`kClearUndecryptablePasswordsOnSync` ignored). A login with an empty password reaches the engine as passwordless (`ac_passwords_logins.cc`, on Windows only) | Never while a lost or changed DPAPI key must not cost the user their logins, through cleanup or Sync |
-| `chromium-win-devtools-other-clients.patch` | `content::ArdiaHasOtherDevToolsClient`: whether a DevTools client other than the engine's own is attached to a page, so the engine's always-attached Peek client doesn't count as DevTools open | Never while the engine keeps its own DevTools client on pages |
+| `chromium-win-keep-every-login.patch` | Chromium never deletes or replaces a login this PC can't decrypt: `ShouldDeleteUndecryptablePasswords` answers false whatever `kClearUndecryptablePasswords` says, `LoginDatabase::DeleteUndecryptableLogins`, the one place that deletes such logins, deletes none for any caller (`kEncryptionUnavailable`), and Sync's merge never replaces an undecryptable local login with the server's copy (`kClearUndecryptablePasswordsOnSync` ignored). A login with an empty password reaches the engine as passwordless (`ac_passwords_logins.cc`, on every platform) | Never while a lost or changed DPAPI key must not cost the user their logins, through cleanup or Sync |
+| `chromium-win-devtools-other-clients.patch` | `content::ArdiaHasOtherDevToolsClient` lets discard checks distinguish a user inspecting a tab from the engine's own DevTools calls | When the engine no longer needs a DevTools client for tab calls |
 | `chromium-win-autoplay-policy.patch` | Per-site and global autoplay blocking, as on the Mac: a navigation commits with `ardia_autoplay_blocked`, which `//ardia/win` decides, Blink's autoplay policy reads it, and the host counts the plays Blink refused and the media commands that may start playback | Never: Ardia feature (autoplay blocking) |
 | `chromium-win-hosted-theme-change.patch` | A window the app path hosts skips the frame regeneration Chrome does on every theme change (`RegenerateFrameOnThemeChange`): `PerformDwmTransition` CHECKs a system-drawn frame, and hosted windows are custom drawn, so resetting or changing the theme killed the browser process | Chromium stops assuming a DWM frame on a theme change; the `--ardia-shell=webui` shell never sets the hook |
 | `chromium-win-renderer-efficiency.patch` | The launcher hands each renderer priority it applies, on its own thread, to `//ardia/win` (`g_ardia_win_renderer_priority`, and `g_ardia_win_renderer_gone` when the launcher helper is destroyed, fast shutdown included; both atomic, since `//ardia/win` installs them after startup), which lowers a best-effort renderer's memory priority and ignores its timer resolution requests, then puts both back. Running there serializes its throttling writes with Chromium's own EcoQoS writes and follows loading and other boosts (#3840) | Chromium applies memory priority and timer throttling to background renderers itself |
 | `chromium-win-app-user-model-id.patch` | Every browser window, toast and profile shortcut uses the AppUserModelID `Ardia.Browser` (`ShellUtil::GetBrowserModelId`, with no per-user or per-profile suffix), the one the installer's Start Menu shortcut carries, so the taskbar groups the windows with it and notifications show as Ardia. Chromium's own Jump List is off (`JumpListFactory` builds none): on that shared ID, every profile and every separate data directory would overwrite one another's list, and its New incognito window task (`--incognito`) opens a regular window in the WebUI shell. Ardia can publish its own private-window-aware list later (#4206) | Never: Ardia's Windows identity |
 | `chromium-win-companion-fullscreen.patch` | A hidden companion browser (a window's tabs of another profile, `chromium-linux-companion-browsers.patch`) is full screen exactly when its owning window is (`BrowserView::IsFullscreen` asks `g_ardia_linux_companion_owner`), and its `ProcessFullscreen` puts the owning window in or out of full screen and then finishes the companion's own transition (`FullscreenController::WindowFullscreenStateChanged`) instead of dropping the request. Before it, a page in another profile entering full screen left its controller waiting for a window change that never came: Esc and the page's exit button did nothing and later requests on that tab were ignored (#4619). When the owning window leaves full screen any other way, `ShellHostView::ReleasePageFullScreen` tells each of the window's browsers still holding tab full screen, its own and its companions, from weak pointers it rechecks before each one | Never: companions are Ardia's |
+| `chromium-win-hot-cold-split.patch` | Passes `-mllvm:-hot-cold-split` and `-mllvm:-enable-cold-section` in `chrome_dll` `ldflags` on official non-debug Clang ThinLTO non-component phase-2 Windows builds so LLVM splits cold basic blocks out of hot renderer code paths into `__llvm_cold` (#11413) | Upstream Chromium enables LLVM hot-cold splitting on Windows official ThinLTO builds itself |
 
 ## GN args
 
@@ -511,16 +534,18 @@ The resulting `out/Release_GN_win_x64/args.gn`:
 alternate_cdm_storage_id_key="968b476909da4373b08903c28e859454"
 blink_symbol_level=0
 branding_file_path="//chrome/app/theme/ardia/BRANDING"
-chrome_pgo_phase=0
+chrome_pgo_phase=2
 clang_use_chrome_plugins=false
 dcheck_always_on=false
 disable_fieldtrial_testing_config=true
 enable_background_mode=false
+enable_cdm_host_verification=false
 enable_cdm_storage_id=true
 enable_downgrade_processing=false
 enable_hangout_services_extension=false
 enable_iterator_debugging=false
 enable_mse_mpeg2ts_stream_parser=true
+enable_pdf_save_to_drive=false
 enable_precompiled_headers=false
 enable_remoting=false
 enable_reporting=false
@@ -528,6 +553,7 @@ enable_resource_allowlist_generation=false
 enable_rlz=true
 enable_swiftshader=false
 enable_updater=false
+enable_webui_generate_code_cache=false
 enable_widevine=true
 exclude_unwind_tables=true
 fatal_linker_warnings=false
@@ -538,31 +564,28 @@ google_default_client_id=""
 google_default_client_secret=""
 is_component_build=false
 is_debug=false
-is_official_build=false
+is_official_build=true
 optimize_webui=true
 proprietary_codecs=true
 safe_browsing_mode=0
+safe_browsing_use_unrar=false
 symbol_level=0
 target_cpu="x64"
 target_os="win"
 treat_warnings_as_errors=false
 use_official_google_api_keys=false
-use_thin_lto=false
 use_unofficial_version_number=false
 v8_drumbrake_bounds_checks=true
 v8_symbol_level=0
 ```
 
-| Dropped or changed | Why | For the official configuration |
+| Dropped or changed | Why | Notes |
 |---|---|---|
-| `is_official_build=true` → `false` | the first build proves the tree, not the shipping configuration | back to `true` |
-| `chrome_pgo_phase=2` → `0` | PGO comes with the official build | `2`, with `chrome/build/win64.pgo.txt` (`checkout_pgo_profiles` is already on) |
-| ThinLTO (`use_thin_lto=false`) | official builds turn it on; it multiplies link memory | on, with the official build |
-| `target_cpu="arm64"` → `"x64"`, `target_os="win"` | the target | arm64 Windows later, as its own out dir |
-| `enable_cdm_host_verification=true` | on Windows it signs `chrome.exe` and `chrome.dll` for Widevine at build time (`widevine_sign_file`, `signature_generator.py`); not needed to prove the tree | back on, with Widevine's VMP signing |
+| `target_cpu="arm64"` → `"${WIN_CPU:-x64}"`, `target_os="win"` | the target | `WIN_CPU=x64` or `arm64`, each in its own out dir |
+| `enable_cdm_host_verification=true` → `false` | on Windows it signs `chrome.exe` and `chrome.dll` for Widevine at build time (`widevine_sign_file`, `signature_generator.py`), and `is_official_build=true` sets `ignore_missing_widevine_signing_cert=false` | back to `true` once Widevine VMP signing is wired |
 | `enable_swiftshader=false` (added) | Helium's Windows flags; `honor-swiftshader-buildflag.patch` makes it hold | keep |
 
-`exclude_unwind_tables=true` stays: it only changes POSIX targets' flags, so it does nothing on Windows.
+Inherited from the shared official configuration: `is_official_build=true` (which enables ThinLTO and official compiler optimizations) and `chrome_pgo_phase=2` (using `chrome/build/win64.pgo.txt` / `chrome/build/win-arm64.pgo.txt`, fetched by `checkout_pgo_profiles` in `01-sync.sh`). Windows PGO training is not wired into the step scripts (`env.sh` pins `GN_OUT_CONFIGS` to `Release_GN_win_$WIN_CPU`, so `gn_defines.sh` rejects `AC_PGO_PHASE` overrides on that release out dir). `exclude_unwind_tables=true` stays: it only changes POSIX targets' flags, so it does nothing on Windows.
 
 Kept: proprietary codecs (`ffmpeg_branding="Chrome"`), Widevine, the CDM storage id and its
 `alternate_cdm_storage_id_key` (never changes), RLZ for it, no Google API keys, Safe Browsing mode 0, no reporting,
@@ -580,7 +603,10 @@ package that installs and registers itself is more than a throwaway test needs.
 
 The configs' paths are written for a Windows host (`locales\*.pak`, `IwaKeyDistribution\manifest.json`) and
 `make_zip.py` hands them to `glob` as they are, so on a Mac they match nothing. `06-package.sh` gives it a copy with
-forward slashes. Then `package_win.py` compares the zip with `gn desc out/Release_GN_win_<cpu> //chrome:chrome
+forward slashes. First `package_win.py` verifies that `out/Release_GN_win_<cpu>/args.gn` matches an official Windows
+ThinLTO + PGO build for that CPU and that `.ardia-chrome-built.json` matches a completed `TARGETS=chrome` build
+(`WIN_CPU=<cpu> 02-gn-args.sh --apply`, then `WIN_CPU=<cpu> TARGETS=chrome 05-build.sh --apply`) of those exact `args.gn`,
+`chrome.exe` and `chrome.dll` files, then compares the zip with `gn desc out/Release_GN_win_<cpu> //chrome:chrome
 runtime_deps` (case-insensitively, as Windows does: the config says `D3DCompiler_47.dll`, the build writes
 `d3dcompiler_47.dll`), writes what differs to `~/chromium-build-win/package/<cpu>/missing-runtime-deps.txt`, and adds
 `chrome-win/RUN.txt`: how to unblock, unzip and start it with a throwaway profile, and that nothing in it is signed.
@@ -679,15 +705,22 @@ Helium checkouts and `out/Release_GN_win_x64`. With the scripts in a clone of th
 
 ```
 lock() { lockf -k "$AC_LOCK_ROOT/ac-chromium.lockf" "$@" < /dev/null; }
-TARGETS=chrome lock scripts/windows/engine/05-build.sh --apply
+WIN_CPU=x64 lock scripts/windows/engine/02-gn-args.sh --apply
+WIN_CPU=x64 TARGETS=chrome lock scripts/windows/engine/05-build.sh --apply
 WIN_CPU=x64 lock scripts/windows/engine/06-package.sh --apply
+WIN_CPU=arm64 lock scripts/windows/engine/02-gn-args.sh --apply
 WIN_CPU=arm64 TARGETS=chrome JOBS=16 lock scripts/windows/engine/05-build.sh --apply
 WIN_CPU=arm64 lock scripts/windows/engine/06-package.sh --apply
 ```
 
 16 jobs held on this 24 GB machine once Blink's bindings generators were done (`05-build.sh` runs those first, at 3).
 
-The build is incremental: a rerun compiles only what is left. Steps 1 to 4 never need to run again on this tree; step 3
-refuses a second run (`.helium-stages-src`), and step 4 skips what is applied. To start over on a new Chromium version,
+The build is incremental: a rerun compiles only what is left. Steps 1, 3 and 4 never need to run again on this tree;
+step 3 refuses a second run (`.helium-stages-src`), and step 4 skips what is applied. Re-run step 2 (`02-gn-args.sh`)
+and step 5 (`TARGETS=chrome 05-build.sh`) for each CPU whenever `gn_defines.sh` changes (including upgrading an existing
+tree from an earlier non-official build to official ThinLTO + PGO); `02-gn-args.sh` and `05-build.sh` clear
+`.ardia-chrome-built.json` before regenerating or rebuilding `chrome`, `05-build.sh` writes it only when a
+`TARGETS=chrome` build finishes, and `package_win.py` refuses to pack an out dir whose `args.gn` or stamp does not
+match. To start over on a new Chromium version,
 follow the Mac's "Moving to a new Chromium version" (`spec/engine/build.md`) with `~/chromium-build-win`, the pins in
 `helium-pins.ini` here, a new `cipd.ensure` and, when `vs_toolchain.py` names a new SDK, `toolchain.sh` again.

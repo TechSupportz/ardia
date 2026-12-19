@@ -1,11 +1,11 @@
 use std::rc::Rc;
-use std::time::Instant;
 
 use ardia_state::{Action, Topics};
 use gpui::{Context, PinchEvent, Window};
 
 use crate::content::peek_motion::{DriveInput, PeekOutcome, PeekPhase, stage_input};
 use crate::content::peek_overlay::{PeekShown, peek_click_point};
+use crate::sidebar::motion_clock;
 use crate::window::browser_window::BrowserWindowView;
 use crate::window::layout::{ChromeLayout, Rect};
 
@@ -53,7 +53,7 @@ impl BrowserWindowView {
                 reduce: cx.reduce_motion(),
                 stage,
             },
-            Instant::now(),
+            motion_clock::now(),
         );
         if let Some(outcome) = outcome {
             cx.defer_in(window, move |view, window, cx| {
@@ -86,7 +86,7 @@ impl BrowserWindowView {
         ];
         let claimed = self.peek_motion.claims_pinch();
         self.peek_motion
-            .pinch(event.phase, event.delta, at, Instant::now());
+            .pinch(event.phase, event.delta, at, motion_clock::now());
         if claimed || self.peek_motion.claims_pinch() {
             cx.stop_propagation();
         }
@@ -108,7 +108,7 @@ impl BrowserWindowView {
         if !self.peek_motion.owns(&peek.tab_id) {
             return false;
         }
-        let now = Instant::now();
+        let now = motion_clock::now();
         let started = if closing {
             self.peek_motion.close(now)
         } else {

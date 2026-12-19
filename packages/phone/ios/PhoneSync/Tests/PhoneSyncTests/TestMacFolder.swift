@@ -1,7 +1,8 @@
 import ArdiaShared
-import ArdiaSync
+@testable import ArdiaSync
 import ArdiaSyncCore
 import Foundation
+import Synchronization
 import Testing
 
 final class TestMac {
@@ -112,6 +113,54 @@ final class TestMac {
   static let profile = "personal000000000000000000"
   static let work = "work000000000000000000000"
   static var target: URL? { ProcessInfo.processInfo.environment["PHONE_SYNC_TEST_MAC"].map { URL(filePath: $0, directoryHint: .isDirectory) } }
+
+  @Test func cancelledLiveSpaceRecoveryThrowsCancellation() async throws {
+    let scratch = try Scratch()
+    let folder = scratch.root.appending(path: "Ardia Sync")
+    let directory = scratch.root.appending(path: "state")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let entropy = RecoveryPhrase.generateEntropy()
+    let mac = try TestMac(folder: folder, entropy: entropy, creating: true)
+    let scope = "p:\(Self.profile)"
+    try mac.put("app", "prof:\(Self.profile)", #"{"n":"Personal","d":true}"#)
+    try mac.put(scope, "tabs:\(mac.device)", #"{"n":"Mac","tabs":[]}"#)
+    try mac.sync(["app", scope])
+    let (grant, _) = try SyncFolderAccess.grant(picked: folder)
+    let device = SyncKeys.newFileId()
+    let local = LocalBrowsing(deviceName: "iPhone", tabs: nil, visits: nil)
+    try SyncEngine.prepareFresh(directory: directory, deviceId: device, ghosts: [])
+    let seed = try SyncEngine(directory: directory, deviceId: device, entropy: entropy, folder: grant)
+    let joined = try await seed.cycle(local)
+    #expect(joined.snapshot?.profiles.map(\.syncId) == [Self.profile])
+    seed.disown()
+
+    let expired = Int(Date().timeIntervalSince1970 * 1000) - 8 * 86_400_000
+    let key = UUID()
+    let batch = """
+    {"v":1,"kind":"log","device":"\(device)","seq":100,"at":\(expired),"ops":[{"k":"send:\(key.uuidString.lowercased())","h":"000000000.0000.\(device)","v":{"at":\(expired),"from":"\(device)","to":"\(mac.device)","u":"https://share.example/","t":"Share"}}]}
+    """
+    var journal = SyncJournal()
+    try journal.add(scope: scope, batches: [batch])
+    let files = SyncFiles(directory: directory)
+    try files.writeSealed(JSONEncoder().encode(journal), to: files.journalURL, keys: mac.keys, fileId: SyncFiles.journalFile)
+
+    let reads = Mutex(0)
+    let cancellable = Mutex<SyncEngine?>(nil)
+    let engine = try SyncEngine(directory: directory, deviceId: device, entropy: entropy, folder: grant, coordinationSchedule: { _, _ in
+      let read = reads.withLock { count in
+        count += 1
+        return count
+      }
+      if read == 3 { cancellable.withLock { $0 }?.cancelCoordination() }
+    })
+    cancellable.withLock { $0 = engine }
+    defer { cancellable.withLock { $0 = nil } }
+
+    await #expect(throws: CancellationError.self) { try await engine.cycle(local) }
+    #expect(reads.withLock { $0 } == 3)
+    #expect(try await engine.sendState(key: key, profileSyncId: Self.profile) == "pendingRecovery")
+    #expect(try await engine.cycle(local).status == .ok)
+  }
 
   @Test(.enabled(if: target != nil && ProcessInfo.processInfo.environment["PHONE_SYNC_TEST_MAC_MODE"] == "create"))
   func makeATestMacFolder() throws {

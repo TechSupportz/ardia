@@ -41,8 +41,8 @@ thread_local! {
 pub(crate) fn forget_window(window: &str) {
     DOCKS.with(|docks| {
         let mut docks = docks.borrow_mut();
-        crate::window::forget::drop_window_keys(&mut docks.drags, window);
-        crate::window::forget::drop_window_keys(&mut docks.landings, window);
+        crate::window::forget::forget_in(&mut docks.drags, window);
+        crate::window::forget::forget_in(&mut docks.landings, window);
     });
 }
 
@@ -53,11 +53,11 @@ pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
         vec![
             (
                 "dock_drag::DOCKS.drags",
-                crate::window::forget::count_window_keys(&docks.drags, window),
+                crate::window::forget::kept_in(&docks.drags, window),
             ),
             (
                 "dock_drag::DOCKS.landings",
-                crate::window::forget::count_window_keys(&docks.landings, window),
+                crate::window::forget::kept_in(&docks.landings, window),
             ),
         ]
     })

@@ -90,13 +90,7 @@ impl FallbackBackdrop {
     }
 
     pub fn material(&self) -> Rgba {
-        let grey = ardia_theme::profile_theme::backdrop_under_grey(0.0, self.dark()) as f32;
-        Rgba {
-            r: grey,
-            g: grey,
-            b: grey,
-            a: 1.0,
-        }
+        self.spec.appearance.opaque_material()
     }
 
     pub fn overlay_opacity(&self) -> f32 {
@@ -108,16 +102,9 @@ impl FallbackBackdrop {
     }
 
     pub fn base_gradient(&self, size: [f32; 2]) -> BackdropGradient {
-        self.gradients.base.unwrap_or_else(|| {
-            let (start, end) = spec_gradient_points(self.spec.gradient_angle, size[0], size[1]);
-            BackdropGradient::new(
-                [self.spec.top, self.spec.mid, self.spec.bottom]
-                    .into_iter()
-                    .zip(self.spec.gradient_stops),
-                start,
-                end,
-            )
-        })
+        self.gradients
+            .base
+            .unwrap_or_else(|| crate::window::backdrop::spec_gradient(&self.spec, size))
     }
 
     pub fn color_at(&self, at: [f32; 2], size: [f32; 2]) -> Rgba {
@@ -306,6 +293,98 @@ pub fn element(image: Arc<RenderImage>, grain: Option<GrainPaint>) -> impl IntoE
     .size_full()
 }
 
+#[derive(Clone)]
+pub struct PanelFallback {
+    pub image: Arc<RenderImage>,
+    pub grain: Option<GrainPaint>,
+}
+
+pub fn centered_grain_tiles(frame: Bounds<Pixels>, points: f32) -> Vec<Bounds<Pixels>> {
+    if !points.is_finite() || points <= 0.0 {
+        return Vec::new();
+    }
+    let lead = |side: Pixels| {
+        let side = f32::from(side).max(0.0);
+        let leftover = side - (side / points).floor() * points;
+        (points - leftover) / 2.0
+    };
+    let (lead_x, lead_y) = (lead(frame.size.width), lead(frame.size.height));
+    let start = point(frame.origin.x - px(lead_x), frame.origin.y - px(lead_y));
+    grain_tiles(
+        Bounds::new(
+            start,
+            size(
+                frame.size.width + px(lead_x),
+                frame.size.height + px(lead_y),
+            ),
+        ),
+        points,
+    )
+}
+
+pub fn tile_corners(
+    frame: Bounds<Pixels>,
+    tile: Bounds<Pixels>,
+    radius: Pixels,
+) -> Corners<Pixels> {
+    let left = tile.origin.x <= frame.origin.x;
+    let top = tile.origin.y <= frame.origin.y;
+    let right = tile.right() >= frame.right();
+    let bottom = tile.bottom() >= frame.bottom();
+    let at = |touches: bool| if touches { radius } else { Pixels::ZERO };
+    Corners {
+        top_left: at(top && left),
+        top_right: at(top && right),
+        bottom_right: at(bottom && right),
+        bottom_left: at(bottom && left),
+    }
+}
+
+pub fn panel_element(fallback: PanelFallback, radius: f32) -> impl IntoElement {
+    let radius = crate::scale::px(radius.max(0.0));
+    canvas(
+        |_, _, _| {},
+        move |frame, (), window, _| {
+            let viewport = Bounds::new(point(px(0.0), px(0.0)), window.viewport_size());
+            let raster = fallback.image.size(0);
+            let interior = [raster.width.0, raster.height.0]
+                .map(|side| (side.max(0) as u32).saturating_sub(2 * RASTER_BORDER));
+            if let Err(error) = window.paint_image(
+                frame,
+                image_bounds(viewport, interior),
+                Corners::all(radius),
+                Arc::clone(&fallback.image),
+                0,
+                false,
+            ) {
+                log::warn!("the floating sidebar backdrop could not paint: {error:#}");
+            }
+            let Some(grain) = fallback.grain.as_ref() else {
+                return;
+            };
+            window.with_opacity(Some(grain.opacity), false, |window| {
+                for tile in centered_grain_tiles(frame, grain.points) {
+                    if let Err(error) = window.paint_image(
+                        frame,
+                        tile,
+                        tile_corners(frame, tile, radius),
+                        Arc::clone(&grain.image),
+                        0,
+                        false,
+                    ) {
+                        log::warn!("the floating sidebar grain could not paint: {error:#}");
+                        return;
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 pub fn spec_gradient_points(angle: f32, width: f32, height: f32) -> ([f32; 2], [f32; 2]) {
     let radians = angle.to_radians();
     let (dx, dy) = (radians.sin(), radians.cos());
@@ -394,8 +473,14 @@ mod tests {
             spec: clear_spec(BackdropAppearance::Light),
             ..dark
         };
-        assert!(dark.material().r < 0.3, "{:?}", dark.material());
-        assert!(light.material().r > 0.8, "{:?}", light.material());
+        assert_eq!(
+            dark.material(),
+            crate::primitives::theme_bridge::vibrancy_under(true)
+        );
+        assert_eq!(
+            light.material(),
+            crate::primitives::theme_bridge::vibrancy_under(false)
+        );
         assert!(close(dark.color_at([600.0, 380.0], SIZE), dark.material()));
         assert!(close(light.color_at([10.0, 10.0], SIZE), light.material()));
     }

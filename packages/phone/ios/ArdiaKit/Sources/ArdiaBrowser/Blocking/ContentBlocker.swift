@@ -204,10 +204,12 @@ public final class ContentBlocker {
   }
 
   private func apply(to controller: WKUserContentController, exempt: Bool) {
-    let key = ObjectIdentifier(controller)
-    let target = AppliedLists(revision: revision, exempt: exempt)
-    guard applied[key] != target else { return }
-    applied[key] = target
+    if controllers.contains(controller) {
+      let key = ObjectIdentifier(controller)
+      let target = AppliedLists(revision: revision, exempt: exempt)
+      guard applied[key] != target else { return }
+      applied[key] = target
+    }
     controller.removeAllContentRuleLists()
     installScriptlets(on: controller, exempt ? nil : scriptletScript)
     guard !exempt else { return }

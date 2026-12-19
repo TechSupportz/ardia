@@ -14,7 +14,7 @@ import { usePreferences } from "../../state/settings/hooks";
 import { useIncognito, useSelectedTab } from "../../state/tabs/hooks";
 import { currentTabs } from "../../state/tabs/store";
 import type { BrowserTab } from "../../state/tabs/tabModels";
-import { LookBackdrop, shadowCss, smoothCorners, tabsCurve, usePresence, useReduceMotion, useTheme } from "../ui";
+import { LookBackdrop, reducedFade, shadowCss, smoothCorners, tabsCurve, usePresence, useReduceMotion, useTheme } from "../ui";
 import { FindBar } from "../browsing/FindBar";
 import { PageCover } from "../browsing/PageCover";
 import { PageProgressLine } from "../browsing/PageProgressLine";
@@ -98,7 +98,7 @@ function useSidebar(reduceMotion: boolean) {
       "worklet";
       if (finished && target === 0) runOnJS(gone)();
     };
-    progress.value = reduceMotion ? withTiming(target, { duration: duoMotion.reducedFade, easing: tabsCurve.easeOut }, settled) : withSpring(target, duoMotion.slide, settled);
+    progress.value = reduceMotion ? withTiming(target, { ...reducedFade(duoMotion.reducedFade), easing: tabsCurve.easeOut }, settled) : withSpring(target, duoMotion.slide, settled);
   }, [shown, reduceMotion]);
   const show = useCallback((next: boolean) => {
     if (!next && useBrowse.getState().surface === "deck" && currentTabs().selectedId === null) leaveDeck();

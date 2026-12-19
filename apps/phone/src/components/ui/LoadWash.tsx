@@ -2,13 +2,13 @@ import { useMemo } from "react";
 import { StyleSheet, View, type LayoutChangeEvent } from "react-native";
 import Animated, { useAnimatedStyle, useSharedValue, type SharedValue } from "react-native-reanimated";
 import { withAlpha } from "../../lib/color";
-import type { MaterialScheme } from "../../lib/material/schemes";
+import type { MaterialScheme } from "@ardia/phone-native/src/materialSchemes.ts";
 import { spaceAccentFor } from "./accentRoles";
 import { neutralAccent } from "./paletteTokens";
 import { useProfileLook } from "./theme";
 import { loadWashLayout } from "./tokens";
 
-export type LoadWashValues = { fill: SharedValue<number>; alpha: SharedValue<number> };
+export type LoadWashValues = { pageId: string; fill: SharedValue<number>; alpha: SharedValue<number> };
 
 export type WashTint = { color: string; alpha: number };
 

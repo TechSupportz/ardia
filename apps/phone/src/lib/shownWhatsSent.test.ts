@@ -74,3 +74,11 @@ test("both phones' What's Sent list the download notification counts", () => {
     assert.ok(fields(os).includes("download_notification_cancels"));
   }
 });
+
+test("only iPhone's What's Sent lists pull-to-refresh start timeouts and element fullscreen entries", () => {
+  const listed = (os: string, field: string) => shownWhatsSent(os, false).some((section) => section.items.some((item) => item.fields.includes(field)));
+  for (const field of ["pull_refresh_start_timeouts", "page_element_fullscreen_entered"]) {
+    assert.ok(listed("ios", field), field);
+    assert.ok(!listed("android", field), field);
+  }
+});

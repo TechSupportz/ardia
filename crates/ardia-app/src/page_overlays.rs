@@ -69,44 +69,6 @@ impl PageOverlayBook {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub fn pointer_from_bottom(view: *mut std::ffi::c_void) -> Option<f64> {
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::{class, msg_send};
-    use objc2_foundation::{NSPoint, NSRect};
-    let view = view.cast::<AnyObject>();
-    if view.is_null() {
-        return None;
-    }
-    unsafe {
-        let window: *mut AnyObject = msg_send![view, window];
-        if window.is_null() {
-            return None;
-        }
-        let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
-        let in_window: NSPoint = msg_send![window, convertPointFromScreen: mouse];
-        let local: NSPoint =
-            msg_send![view, convertPoint: in_window, fromView: std::ptr::null_mut::<AnyObject>()];
-        let bounds: NSRect = msg_send![view, bounds];
-        let flipped: Bool = msg_send![view, isFlipped];
-        distance_from_bottom(
-            (local.x, local.y),
-            (
-                bounds.origin.x,
-                bounds.origin.y,
-                bounds.size.width,
-                bounds.size.height,
-            ),
-            flipped.as_bool(),
-        )
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn pointer_from_bottom(_view: *mut std::ffi::c_void) -> Option<f64> {
-    None
-}
-
 pub fn distance_from_bottom(
     point: (f64, f64),
     bounds: (f64, f64, f64, f64),
@@ -131,10 +93,9 @@ impl AppCoordinator {
         };
         let quitting = self.shutting_down.load(Ordering::Relaxed);
         let from_bottom = match event {
-            EngineEvent::StatusText { text, .. } if !text.is_empty() => self
-                .tab_views(&tab)
-                .and_then(|views| views.page_view)
-                .and_then(|view| pointer_from_bottom(view.as_ptr().cast())),
+            EngineEvent::StatusText { text, .. } if !text.is_empty() => {
+                crate::popup_host::with_bridge(|host| host.pointer_from_bottom(self, &tab))
+            }
             _ => None,
         };
         let changed = self
@@ -169,7 +130,24 @@ impl AppCoordinator {
     }
 
     pub(crate) fn page_overlay_of(&self, tab: &TabId) -> PageOverlay {
-        self.bridge.lock().page_overlays.overlay(tab)
+        let (mut overlay, handoff) = {
+            let bridge = self.bridge.lock();
+            (bridge.page_overlays.overlay(tab), bridge.handoffs.card(tab))
+        };
+        overlay.handoff = handoff.map(|mut card| {
+            if let Some(shown) = self.store().snapshot().tab(tab.as_str()) {
+                card.site = crate::handoff::site_of(&shown.url);
+            }
+            card
+        });
+        overlay.agent = self.agent_marks(tab);
+        overlay.cursor = overlay.agent.then(|| self.agent_cursor(tab)).flatten();
+        overlay
+    }
+
+    pub(crate) fn agent_marks(&self, tab: &TabId) -> bool {
+        crate::control_tabs::held_by_cli(tab)
+            && crate::control_methods::eligible_tab(&self.store().snapshot(), tab.as_str())
     }
 
     pub(crate) fn navigation_steps_of(&self, tab: &TabId) -> Vec<NavigationStep> {
@@ -357,13 +335,7 @@ mod tests {
         std::sync::Arc<ardia_engine::MockBrowserEngine>,
         WindowId,
     ) {
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(
             ardia_state::ids::IdGen::with_launch("notice"),
         ));
         let mock = std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());

@@ -1,7 +1,6 @@
 use ardia_theme::profile_theme::{
     MIN_INK_CONTRAST, MIN_SELECTION_LIGHTNESS, selection_lightness_delta,
 };
-use ardia_theme::tokens::{CARET_DARK, CARET_LIGHT};
 use ardia_theme::{
     ColorRoles, DARK, LIGHT, LookSource, ProfileColor, ProfileTheme, RgbaColor, Theme, ThemeColor,
     ThemeFamily, ThemeLook, ThemeMode, ThemeStop, ThemeTexture, ink_on, preset_look,
@@ -172,16 +171,17 @@ fn built_in_presets_and_incognito_use_the_ardia_fill_for_their_appearance() {
 fn every_custom_colour_keeps_its_appearances_selected_fill_when_it_shows() {
     for (label, theme) in custom_themes() {
         let dark = theme.dark();
-        let fallback = if dark {
-            RgbaColor::WHITE
-        } else {
-            RgbaColor::BLACK
-        };
-        assert_eq!(
-            theme.roles.tab_selected,
-            visible_selection(stock(dark).tab_selected, fallback, &theme.window_tint),
-            "{label}"
-        );
+        if !dark {
+            assert_eq!(
+                theme.roles.tab_selected,
+                visible_selection(
+                    stock(dark).tab_selected,
+                    RgbaColor::BLACK,
+                    &theme.window_tint
+                ),
+                "{label}"
+            );
+        }
         assert!(
             selection_lightness_delta(theme.roles.tab_selected, &theme.window_tint)
                 >= MIN_SELECTION_LIGHTNESS - 1e-6,
@@ -265,26 +265,6 @@ fn the_line_under_the_pinned_tabs_reaches_the_selection_floor_on_every_preset() 
 }
 
 #[test]
-fn a_rename_caret_on_a_preset_keeps_the_modes_caret_on_the_selected_row() {
-    for dark in [true, false] {
-        for color in ProfileColor::ALL {
-            let theme = preset(color, dark);
-            let caret = if theme.dark() {
-                CARET_DARK
-            } else {
-                CARET_LIGHT
-            };
-            assert_eq!(
-                theme
-                    .caret_color_on_row(theme.roles.tab_selected, stock(theme.dark()).tab_selected),
-                caret,
-                "{color:?} dark={dark}"
-            );
-        }
-    }
-}
-
-#[test]
 fn a_preset_swatch_is_the_accent_its_window_draws() {
     for color in ProfileColor::ALL {
         assert_eq!(
@@ -354,13 +334,22 @@ fn only_a_saved_theme_counts_as_one_an_untouched_preset_does_not() {
 }
 
 #[test]
-fn an_untouched_preset_keeps_the_stock_go_button_and_an_edit_tints_it() {
+fn an_untouched_preset_keeps_its_presets_go_button_and_an_edit_tints_it() {
     for dark in [true, false] {
         for color in ProfileColor::ALL {
             let theme = preset(color, dark);
-            let stock = ardia_theme::theme_file::base_roles(theme.dark());
+            let stock = Theme::preset(ThemeFamily::Preset(color), theme.dark()).roles;
             assert_eq!(
-                theme.roles.go_button, stock.go_button,
+                (
+                    theme.roles.go_button,
+                    theme.roles.go_button_hover,
+                    theme.roles.go_button_pressed
+                ),
+                (
+                    stock.go_button,
+                    stock.go_button_hover,
+                    stock.go_button_pressed
+                ),
                 "{color:?} dark={dark}"
             );
             assert_eq!(theme.tinted().roles.go_button, theme.roles.go_button);

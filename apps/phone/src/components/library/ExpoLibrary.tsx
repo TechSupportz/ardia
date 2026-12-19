@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { settingsUI } from "@ardia/phone-native";
 import { PlatformColor, StyleSheet, useWindowDimensions, View } from "react-native";
-import { BottomSheet, Button, ConfirmationDialog, ContentUnavailableView, ContextMenu, HStack, Host, Image, List, Menu, NavigationDestination, NavigationLink, NavigationStack, Picker, ProgressView, RNHostView, Spacer, SwipeActions, Text, Toolbar, ToolbarItem, useNativeState, VStack } from "@expo/ui/swift-ui";
+import { BottomSheet, Button, ConfirmationDialog, ContentUnavailableView, ContextMenu, HStack, Host, Image, List, Menu, NavigationDestination, NavigationLink, NavigationStack, ProgressView, RNHostView, Section, Spacer, SwipeActions, Text, Toolbar, ToolbarItem, useNativeState, VStack } from "@expo/ui/swift-ui";
 import {
   accessibilityAddTraits,
   accessibilityElement,
@@ -17,53 +17,45 @@ import {
   lineLimit,
   listRowBackground,
   listRowInsets,
-  listRowSeparator,
   listStyle,
   navigationBarTitleDisplayMode,
   navigationTitle,
   onAppear,
   padding,
-  pickerStyle,
   refreshable,
   scrollContentBackground,
   scrollDismissesKeyboard,
   searchable,
-  tag,
   tint,
   truncationMode,
 } from "@expo/ui/swift-ui/modifiers";
 import type { BookmarkItem } from "../../platform/sync";
-import { haptics } from "../../state/app/haptics";
 import { copyLink } from "../../state/browse/tabMenus";
 import { bookmarkMatches, bookmarkSections } from "../../state/library/bookmarkSearch";
-import { filterHistory, historyDays, historyDayTitle, historyHost, type HistoryEntry } from "../../state/library/historyTimeline";
+import { historyDays, historyDayTitle, historyHost, type HistoryEntry } from "../../state/library/historyTimeline";
 import { clockTime, downloadSubtitle, FILE_SYMBOLS } from "../../state/library/libraryText";
 import { eagerSections, LIST_PAGE_ROWS, sectionOverscan, sectionsWithin, sheetWasSlow } from "../../lib/sectionWindow";
 import { countUsage } from "../../state/telemetry/telemetry";
+import { useHistoryList } from "../../state/library/hooks";
 import {
   closeLibrary,
   deleteAllDownloads,
   deleteDownload,
-  deleteHistoryEntry,
   followLibraryPath,
   LIBRARY_CLEAR_DATA,
   LIBRARY_NAMES,
   LIBRARY_SEARCH_PROMPTS,
-  LIBRARY_SECTIONS,
-  LIBRARY_SYMBOLS,
   loadDownloads,
-  loadHistory,
+  loadMoreHistory,
   openFromLibrary,
   popLibraryPage,
   previewDownload,
   pushLibraryPage,
   shareDownload,
-  showLibrarySection,
   useLibrary,
   type DownloadedFile,
   type LibrarySection,
 } from "../../state/library/store";
-import { useSync } from "../../state/sync/store";
 import { useRunningDownloads } from "../../state/downloads/running";
 import { cancelDownloadLabel, downloadHeaders, DOWNLOADED_FILES, DOWNLOADS_IN_PROGRESS, FAILED_DETAIL_FALLBACK, FAILED_DOWNLOADS, removeFailedLabel, retryDownloadLabel, rowFraction, runningDetail, type FailedDownload, type RunningDownload } from "../../state/downloads/runningRules";
 import { useDownloadOutcomes } from "../../state/downloads/outcomes";
@@ -71,20 +63,19 @@ import { cancelDownload, refreshRunningDownloads, removeFailedDownload, retryDow
 import { downloadFailedTitle } from "../../state/page/pagePrompts";
 import { DownloadWarningGlyph } from "../browsing/DownloadIndicator";
 import { useSelectedProfile, useSyncEnabled } from "../../state/sync/hooks";
-import { useTabs } from "../../state/tabs/store";
 import { ExpoClearDataPage } from "../settings/ExpoClearDataPage";
-import { actionWords } from "../../lib/sharedWords";
+import { actionWords, listWords } from "../../lib/sharedWords";
 import { DoneToolbarItem } from "../settings/ExpoSettingsDone";
 import { bouncesWhenLong, contentMargins, iconRoles, modifierList, settingsChrome, sfName, useTheme } from "../ui";
 import { LinkMenuItems, ListLoading, ListNoResults, ListRow, ListRowSubtitle, listSheetWords, opensPage } from "./listSheet";
-import { libraryLayout as L, listRowLayout, listRowTitleLines } from "./listSheetTokens";
+import { LibrarySwitcher } from "./LibrarySwitcher";
+import { libraryLayout as L, libraryToolbarSwitcherBudget, listRowLayout, listRowTitleLines } from "./listSheetTokens";
 
 const SECONDARY = { type: "hierarchical", style: "secondary" } as const;
 const FILL = Number.MAX_SAFE_INTEGER;
 const FOLDER = "folder:";
 
 const ROW_CHROME = [listRowBackground(PlatformColor("secondarySystemGroupedBackground")), listRowInsets({ top: 0, leading: L.page, bottom: 0, trailing: L.page }), alignmentGuide("listRowSeparatorLeading", listRowLayout.icon + listRowLayout.gap)];
-const HEADER_ROW = [listRowBackground("transparent"), listRowSeparator("hidden"), listRowInsets({ top: 0, leading: L.page, bottom: 0, trailing: L.page }), accessibilityAddTraits(["isHeader"])];
 
 const shareable = (url: string) => /^https?:\/\//i.test(url);
 
@@ -117,7 +108,7 @@ export function LibraryNavigation() {
     navigationBarTitleDisplayMode("inline"),
     tint(PlatformColor("systemBlue")),
     settingsChrome(),
-    bouncesWhenLong(),
+    section === "history" ? null : bouncesWhenLong(),
     prompt ? searchable(searchText, { placement: "navigationBarDrawer", prompt, onChange: setQuery }) : null,
   );
   const content = section === "history" ? <HistoryContent query={query} page={page} /> : section === "bookmarks" ? <BookmarksContent query={query} page={page} /> : <DownloadsContent page={page} />;
@@ -131,7 +122,6 @@ export function LibraryNavigation() {
               role="destructive"
               label={listSheetWords.deleteAll}
               onPress={() => {
-                haptics.warning();
                 deleteAllDownloads();
               }}
             />
@@ -143,7 +133,7 @@ export function LibraryNavigation() {
         <Toolbar.Content>
           {alone ? null : (
             <ToolbarItem placement="principal">
-              <LibrarySwitcher section={section} />
+              <ToolbarSwitcher section={section} />
             </ToolbarItem>
           )}
           <ToolbarItem placement="primaryAction">
@@ -164,13 +154,12 @@ export function LibraryNavigation() {
   );
 }
 
-function LibrarySwitcher({ section }: { section: LibrarySection }) {
+function ToolbarSwitcher({ section }: { section: LibrarySection }) {
+  const { width } = useWindowDimensions();
   return (
-    <Picker selection={section} onSelectionChange={(next: LibrarySection) => showLibrarySection(next)} modifiers={[pickerStyle("segmented"), frame({ width: L.switcherSegment * LIBRARY_SECTIONS.length + L.tight * 2 })]}>
-      {LIBRARY_SECTIONS.map((item) => (
-        <Image key={item} systemName={LIBRARY_SYMBOLS[item] as never} modifiers={[tag(item), accessibilityLabel(LIBRARY_NAMES[item])]} />
-      ))}
-    </Picker>
+    <RNHostView matchContents>
+      <LibrarySwitcher section={section} budget={libraryToolbarSwitcherBudget(width)} chrome="toolbar" />
+    </RNHostView>
   );
 }
 
@@ -182,29 +171,28 @@ function LibraryDestination({ routeKey }: { routeKey: string }) {
 
 type PageModifiers = ReturnType<typeof modifierList>;
 
-const listModifiers = (page: PageModifiers, extra: PageModifiers = []) => modifierList(...page, listStyle("plain"), contentMargins({ edges: "top", length: L.tight }), scrollContentBackground("hidden"), scrollDismissesKeyboard("immediately"), ...extra);
+const listModifiers = (page: PageModifiers, extra: PageModifiers = []) => modifierList(...page, listStyle("insetGrouped"), contentMargins({ edges: "top", length: L.tight }), scrollContentBackground("hidden"), scrollDismissesKeyboard("immediately"), ...extra);
 
 const noResults = (query: string, page: PageModifiers) => <ListNoResults query={query} modifiers={page} />;
 
 function HistoryContent({ query, page }: { query: string; page: PageModifiers }) {
   const open = useLibrary((s) => s.open);
-  const entries = useLibrary((s) => s.history);
-  const loaded = useLibrary((s) => s.historyLoaded);
-  const syncRevision = useSync((s) => s.revision);
-  const space = useTabs((s) => s.spaces.current);
-  useEffect(() => {
-    if (open) loadHistory();
-  }, [open, syncRevision, space]);
-  const shown = useMemo(() => filterHistory(entries, query), [entries, query]);
-  const days = useMemo(() => historyDays(shown), [shown]);
+  const { entries, loaded, complete, failed, pending, query: searched, retry, remove } = useHistoryList(query);
+  const days = useMemo(() => historyDays(entries), [entries]);
   const sizes = useMemo(() => days.map((day) => day.entries.length), [days]);
   const eager = useMemo(() => eagerSections(sizes), [sizes]);
   const [pageRows, setPageRows] = useState(LIST_PAGE_ROWS);
   const listed = sectionsWithin(sizes, pageRows);
+  const tailSection = listed - 1;
   const more = useCallback(() => {
-    countUsage("list_pages_added");
-    setPageRows((rows) => rows + LIST_PAGE_ROWS);
-  }, []);
+    const shownRows = sizes.slice(0, listed).reduce((sum, size) => sum + size, 0);
+    const nextRows = shownRows + LIST_PAGE_ROWS;
+    if (nextRows > pageRows) {
+      countUsage("list_pages_added");
+      setPageRows(nextRows);
+    }
+    if (listed === days.length && !complete && !failed) void loadMoreHistory();
+  }, [complete, days.length, failed, listed, pageRows, sizes]);
   const requestedAt = useRef<number | null>(null);
   if (!open) requestedAt.current = null;
   else requestedAt.current ??= Date.now();
@@ -217,41 +205,58 @@ function HistoryContent({ query, page }: { query: string; page: PageModifiers })
     return () => cancelAnimationFrame(frame);
   }, [loaded]);
   const now = Date.now();
-  if (!loaded) return <ListLoading modifiers={page} />;
-  if (!entries.length) return <ContentUnavailableView title="No History" systemImage="clock" description="Pages you visit here and on your Mac show up here." modifiers={page} />;
-  if (!shown.length) return noResults(query, page);
+  const error = failed ? (
+    <HStack spacing={L.tight} modifiers={[padding({ leading: L.page, trailing: L.page, vertical: L.tight })]}>
+      <Text>Couldn't load History</Text>
+      <Spacer />
+      <Button label={actionWords.retry} onPress={retry} />
+    </HStack>
+  ) : null;
+  if (!entries.length) {
+    if (error) return <VStack modifiers={page}>{error}</VStack>;
+    if (!loaded || pending) return <ListLoading modifiers={page} />;
+    return searched ? noResults(searched, page) : <ContentUnavailableView title="No History" systemImage="clock" description="Pages you visit here and on your Mac show up here." modifiers={page} />;
+  }
   return (
-    <List modifiers={listModifiers(page)}>
-      {days.slice(0, listed).map((day, index) => (
-        <HistoryDaySection key={day.day} title={historyDayTitle(day.day, now)} entries={day.entries} eager={eager[index] ?? false} onLast={index === listed - 1 && listed < days.length ? more : undefined} />
-      ))}
-    </List>
+    <VStack spacing={0} modifiers={page}>
+      {error}
+      {pending ? <ProgressView modifiers={[accessibilityLabel(listWords.loading)]} /> : null}
+      <List modifiers={listModifiers(modifierList(bouncesWhenLong()))}>
+        {days.slice(0, listed).map((day, index) => (
+          <HistoryDaySection key={day.day} title={historyDayTitle(day.day, now)} entries={day.entries} onDelete={remove} eager={eager[index] ?? false} onLast={index === tailSection && (listed < days.length || (!complete && !failed)) ? more : undefined} />
+        ))}
+      </List>
+    </VStack>
   );
 }
 
-function HistoryDaySection({ title, entries, eager, onLast }: { title: string; entries: HistoryEntry[]; eager: boolean; onLast?: () => void }) {
-  const row = useCallback(({ item }: { item: HistoryEntry }) => <HistoryRow entry={item} />, []);
+function HistoryDaySection({ title, entries, eager, onDelete, onLast }: { title: string; entries: HistoryEntry[]; eager: boolean; onDelete: (entries: readonly HistoryEntry[]) => void; onLast?: () => void }) {
+  const tail = Math.max(0, entries.length - 10);
+  const row = useCallback(({ item, index }: { item: HistoryEntry; index: number }) => (
+    <HistoryRow entry={item} onDelete={() => onDelete([item])} onAppear={index === tail ? onLast : undefined} />
+  ), [onDelete, onLast, tail]);
   const [seen, setSeen] = useState(false);
   const near = eager || seen;
   const wake = useCallback(() => setSeen(true), []);
   return (
-    <>
-      <LibrarySectionHeader title={title} onAppear={near && !onLast ? undefined : () => {
-        wake();
-        onLast?.();
-      }} />
-      <List.ForEach data={entries} keyExtractor={(entry) => entry.url} onDelete={(indices) => indices.forEach((index) => entries[index] && deleteHistoryEntry(entries[index]))} estimatedItemSize={64} overscanCount={sectionOverscan(near)}>
+    <LibraryCard title={title} onAppear={near ? undefined : wake}>
+      <List.ForEach data={entries} keyExtractor={(entry) => entry.url} onDelete={(indices) => onDelete(indices.map((index) => entries[index]).filter((entry) => entry !== undefined))} estimatedItemSize={64} overscanCount={sectionOverscan(near)}>
         {row}
       </List.ForEach>
-    </>
+    </LibraryCard>
   );
 }
 
-function LibrarySectionHeader({ title, onAppear: appeared }: { title: string; onAppear?: () => void }) {
-  return <Text modifiers={[font({ textStyle: "headline" }), foregroundStyle(SECONDARY), frame({ maxWidth: FILL, alignment: "leading" }), padding({ top: L.headerTop, bottom: L.tight }), ...HEADER_ROW, ...(appeared ? [onAppear(appeared)] : [])]}>{title}</Text>;
+function LibraryCard({ title, onAppear: appeared, children }: { title?: string | null; onAppear?: () => void; children: ReactNode }) {
+  const header = title ? <Text modifiers={[accessibilityAddTraits(["isHeader"])]}>{title}</Text> : undefined;
+  return (
+    <Section header={header} modifiers={appeared ? [onAppear(appeared)] : undefined}>
+      {children}
+    </Section>
+  );
 }
 
-function HistoryRow({ entry }: { entry: HistoryEntry }) {
+function HistoryRow({ entry, onDelete, onAppear: appeared }: { entry: HistoryEntry; onDelete: () => void; onAppear?: () => void }) {
   const host = historyHost(entry.url);
   const time = clockTime(entry.visitedAt);
   const thisDevice = entry.source === "thisDevice";
@@ -264,18 +269,18 @@ function HistoryRow({ entry }: { entry: HistoryEntry }) {
   return (
     <ContextMenu modifiers={ROW_CHROME}>
       <ContextMenu.Trigger>
-        <LibraryRow title={entry.title} url={entry.url} subtitle={subtitle} label={`${entry.title || entry.url}, ${host}, ${time}, ${thisDevice ? "This iPhone" : "Another device"}`} />
+        <LibraryRow title={entry.title} url={entry.url} subtitle={subtitle} label={`${entry.title || entry.url}, ${host}, ${time}, ${thisDevice ? "This iPhone" : "Another device"}`} onAppear={appeared} />
       </ContextMenu.Trigger>
       <ContextMenu.Items>
         {shareable(entry.url) ? <LinkMenuItems url={entry.url} onCopy={() => copyLink(entry.url)} /> : null}
-        <Button label="Delete" systemImage="trash" role="destructive" onPress={() => deleteHistoryEntry(entry)} />
+        <Button label="Delete" systemImage="trash" role="destructive" onPress={onDelete} />
       </ContextMenu.Items>
     </ContextMenu>
   );
 }
 
-function LibraryRow({ title, url, subtitle, label }: { title: string; url: string; subtitle: ReactNode; label?: string }) {
-  return <ListRow title={title || url} subtitle={subtitle} label={label} leading={{ favicon: { url } }} hint="Opens the page." rowModifiers={[padding({ vertical: L.rowPadding })]} onPress={opensPage(() => openFromLibrary(url, title))} />;
+function LibraryRow({ title, url, subtitle, label, onAppear: appeared }: { title: string; url: string; subtitle: ReactNode; label?: string; onAppear?: () => void }) {
+  return <ListRow title={title || url} subtitle={subtitle} label={label} leading={{ favicon: { url } }} hint="Opens the page." rowModifiers={[padding({ vertical: L.rowPadding }), ...(appeared ? [onAppear(appeared)] : [])]} onPress={opensPage(() => openFromLibrary(url, title))} />;
 }
 
 function useBookmarks(): BookmarkItem[] {
@@ -294,23 +299,22 @@ function BookmarksContent({ query, page }: { query: string; page: PageModifiers 
   if (matches && !matches.length) return noResults(trimmed, page);
   return (
     <List modifiers={listModifiers(page)}>
-      {matches
-        ? matches.map((item) => <BookmarkRow key={item.key} item={item} />)
-        : sections.map((section) => (
-            <BookmarkGroup key={section.id} title={section.title} items={section.items} />
-          ))}
+      {matches ? (
+        <BookmarkGroup title={null} items={matches} />
+      ) : (
+        sections.map((section) => <BookmarkGroup key={section.id} title={section.title} items={section.items} />)
+      )}
     </List>
   );
 }
 
 function BookmarkGroup({ title, items }: { title: string | null; items: readonly BookmarkItem[] }) {
   return (
-    <>
-      {title ? <LibrarySectionHeader title={title} /> : null}
+    <LibraryCard title={title}>
       {items.map((item) => (
         <BookmarkRow key={item.key} item={item} />
       ))}
-    </>
+    </LibraryCard>
   );
 }
 
@@ -375,18 +379,27 @@ function DownloadsContent({ page }: { page: PageModifiers }) {
   const headers = downloadHeaders(running.length, failed.length, files.length);
   return (
     <List modifiers={listModifiers(page, [refreshable(async () => void (await Promise.all([loadDownloads(), refreshRunningDownloads()])))])}>
-      {headers.running ? <LibrarySectionHeader title={DOWNLOADS_IN_PROGRESS} /> : null}
-      {running.map((row) => (
-        <RunningRow key={row.id} row={row} />
-      ))}
-      {headers.failed ? <LibrarySectionHeader title={FAILED_DOWNLOADS} /> : null}
-      {failed.map((entry) => (
-        <FailedRow key={entry.id} entry={entry} />
-      ))}
-      {headers.files ? <LibrarySectionHeader title={DOWNLOADED_FILES} /> : null}
-      {files.map((file) => (
-        <DownloadRow key={file.uri} file={file} />
-      ))}
+      {running.length ? (
+        <LibraryCard title={headers.running ? DOWNLOADS_IN_PROGRESS : null}>
+          {running.map((row) => (
+            <RunningRow key={row.id} row={row} />
+          ))}
+        </LibraryCard>
+      ) : null}
+      {failed.length ? (
+        <LibraryCard title={headers.failed ? FAILED_DOWNLOADS : null}>
+          {failed.map((entry) => (
+            <FailedRow key={entry.id} entry={entry} />
+          ))}
+        </LibraryCard>
+      ) : null}
+      {files.length ? (
+        <LibraryCard title={headers.files ? DOWNLOADED_FILES : null}>
+          {files.map((file) => (
+            <DownloadRow key={file.uri} file={file} />
+          ))}
+        </LibraryCard>
+      ) : null}
     </List>
   );
 }

@@ -48,13 +48,13 @@ public enum LaunchBackdrop {
       rootView.backgroundColor = launchColor
     }
     shown.withLock { $0 = Date().timeIntervalSince1970 * 1000 }
-    WebKitWarmUp.queue()
     observer = NotificationCenter.default.addObserver(forName: contentDidAppear, object: nil, queue: .main) { _ in
       MainActor.assumeIsolated { contentAppeared() }
     }
   }
 
   public static func interfaceDrawn() {
+    WebKitWarmUp.queue()
     interfaceReady = true
     if contentShown { fade() }
   }

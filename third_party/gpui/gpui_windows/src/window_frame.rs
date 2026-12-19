@@ -54,6 +54,29 @@ pub(crate) fn window_styles(
     (WS_EX_APPWINDOW, style)
 }
 
+pub(crate) fn keep_on_top_insert_after(on: bool) -> HWND {
+    if on { HWND_TOPMOST } else { HWND_NOTOPMOST }
+}
+
+pub(crate) fn set_kept_on_top(hwnd: HWND, on: bool) -> windows::core::Result<()> {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(keep_on_top_insert_after(on)),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+    }
+}
+
+pub(crate) fn is_kept_on_top(hwnd: HWND) -> bool {
+    let extended = unsafe { crate::get_window_long(hwnd, GWL_EXSTYLE) } as u32;
+    extended & WS_EX_TOPMOST.0 == WS_EX_TOPMOST.0
+}
+
 pub(crate) fn keeps_system_frame(kind: &WindowKind) -> bool {
     matches!(kind, WindowKind::Normal | WindowKind::Floating)
 }
@@ -117,13 +140,13 @@ pub(crate) fn set_corner_preference(
     }
 }
 
-pub(crate) fn choose_chrome_appearance(appearance: Option<WindowAppearance>) {
+pub(crate) fn choose_chrome_appearance(appearance: Option<WindowAppearance>) -> bool {
     let chosen = match appearance {
         None => FOLLOW_SYSTEM,
         Some(appearance) if is_dark(appearance) => CHOSE_DARK,
         Some(_) => CHOSE_LIGHT,
     };
-    CHOSEN_CHROME.store(chosen, Ordering::Relaxed);
+    CHOSEN_CHROME.swap(chosen, Ordering::Relaxed) != chosen
 }
 
 pub(crate) fn chrome_is_dark(system: WindowAppearance) -> bool {
@@ -231,6 +254,18 @@ mod tests {
     }
 
     #[test]
+    fn choosing_the_same_chrome_appearance_again_reports_no_change() {
+        choose_chrome_appearance(Some(WindowAppearance::Dark));
+        assert!(!choose_chrome_appearance(Some(
+            WindowAppearance::VibrantDark
+        )));
+        assert!(choose_chrome_appearance(Some(WindowAppearance::Light)));
+        assert!(!choose_chrome_appearance(Some(WindowAppearance::Light)));
+        assert!(choose_chrome_appearance(None));
+        assert!(!choose_chrome_appearance(None));
+    }
+
+    #[test]
     fn app_windows_with_their_own_title_bar_keep_the_system_caption_frame() {
         for kind in [WindowKind::Normal, WindowKind::Floating] {
             let (extended, style) = window_styles(&kind, true, true, true);
@@ -251,6 +286,18 @@ mod tests {
             fixed & (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX),
             WINDOW_STYLE(0)
         );
+    }
+
+    #[test]
+    fn keep_on_top_moves_a_real_app_window_into_and_out_of_the_topmost_band() {
+        assert_eq!(keep_on_top_insert_after(true), HWND_TOPMOST);
+        assert_eq!(keep_on_top_insert_after(false), HWND_NOTOPMOST);
+        let window = app_window();
+        assert!(!is_kept_on_top(window.0));
+        set_kept_on_top(window.0, true).expect("the window joins the topmost band");
+        assert!(is_kept_on_top(window.0));
+        set_kept_on_top(window.0, false).expect("the window leaves the topmost band");
+        assert!(!is_kept_on_top(window.0));
     }
 
     #[test]
@@ -336,6 +383,76 @@ mod tests {
         set_corner_preference(window.0, Some(DWMWCP_DONOTROUND))
             .expect("DWM takes square corners for full screen");
         set_corner_preference(window.0, None).expect("no preference is a no-op");
+    }
+
+    fn sources() -> Vec<(std::path::PathBuf, String)> {
+        let mut found = Vec::new();
+        let mut folders = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).expect("the gpui_windows sources") {
+                let path = entry.expect("a source entry").path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let text = std::fs::read_to_string(&path).expect("a readable source");
+                    found.push((path, text));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn app_windows_are_made_in_one_place_that_rounds_them_and_shows_the_picked_icon() {
+        let app_window = concat!("WS_EX_", "APPWINDOW");
+        let styled = concat!("window_frame::", "window_styles(");
+        for (path, text) in sources() {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            let shown = path.display();
+            if name != "window_frame.rs" {
+                assert!(
+                    !text.contains(app_window),
+                    "{shown} makes its own taskbar window"
+                );
+            }
+            if name != "window.rs" {
+                assert!(
+                    !text.contains(styled),
+                    "{shown} styles an app window elsewhere"
+                );
+            }
+        }
+        let window = include_str!("window.rs");
+        let start = window.find(styled).expect("window.rs styles app windows");
+        let made = &window[start..];
+        let made = &made[..made.find("Ok(Self(this))").expect("the window is returned")];
+        assert_eq!(made.matches(concat!("CreateWindow", "ExW(")).count(), 1);
+        for step in [
+            concat!("set_corner_preference(", "hwnd, window_corner_preference("),
+            concat!("extend_frame(", "hwnd)"),
+            concat!("window_icon.show(", "hwnd, params.icon)"),
+        ] {
+            assert!(made.contains(step), "a new app window skips {step}");
+        }
+        let icon = include_str!("window_icon.rs");
+        assert!(icon.contains(concat!("taskbar_icon::show(", "hwnd, image.is_some())")));
+        let events = include_str!("events.rs");
+        let destroyed = &events[events
+            .find(concat!("fn handle_destroy", "_msg("))
+            .expect("the destroy handler")..];
+        let destroyed = &destroyed[..destroyed.find("\n    }\n").expect("its end")];
+        assert!(
+            destroyed.contains(concat!("window_icon.forget", "_taskbar(handle)")),
+            "a closed window keeps its taskbar details"
+        );
+        let platform = include_str!("platform.rs");
+        assert!(platform.contains(concat!("taskbar_icon::use", "_app_id(identifier)")));
     }
 
     #[test]

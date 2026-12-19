@@ -9,7 +9,7 @@ const appIcons = createAppIconStore(appIcon, {
   changed: () => countUsage("app_icons_changed"),
   failed: () => {
     countUsage("app_icon_changes_failed");
-    showToast(APP_ICON_COPY.failed, "warning");
+    showToast({ title: APP_ICON_COPY.failed, icon: "warning", outcome: "error" });
   },
 });
 

@@ -17,6 +17,23 @@ pub enum LinkPlan {
     },
 }
 
+impl LinkPlan {
+    pub fn profile(&self) -> &ProfileId {
+        match self {
+            LinkPlan::NewTab { profile, .. } | LinkPlan::NewWindow { profile, .. } => profile,
+        }
+    }
+
+    pub fn is_incognito(&self) -> bool {
+        match self {
+            LinkPlan::NewTab { profile, .. } => profile.is_incognito(),
+            LinkPlan::NewWindow { kind, profile } => {
+                kind == &WindowKind::Incognito || profile.is_incognito()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Batch {
     pub index: usize,
@@ -68,34 +85,86 @@ pub type SettledLink = Box<dyn FnOnce(&crate::AppCoordinator, &BatchOpened) + Se
 #[derive(Default)]
 pub struct BatchSlots {
     next: usize,
+    len: usize,
+    held: bool,
     ready: std::collections::BTreeMap<usize, Option<SettledLink>>,
     opened: BatchOpened,
 }
 
 #[derive(Default)]
-pub struct LinkBatches(std::collections::HashMap<u64, BatchSlots>);
+pub struct LinkBatches {
+    waiting: std::collections::HashMap<u64, BatchSlots>,
+    undecided: usize,
+    quit_held: bool,
+}
 
 impl LinkBatches {
+    pub fn arrived(&mut self) {
+        self.undecided += 1;
+    }
+
+    pub fn undecided(&self) -> bool {
+        self.undecided > 0
+    }
+
+    pub fn hold_quit(&mut self) -> bool {
+        self.quit_held |= self.undecided();
+        self.undecided()
+    }
+
+    pub fn decided(&mut self) -> bool {
+        self.undecided = self.undecided.saturating_sub(1);
+        self.undecided == 0 && std::mem::take(&mut self.quit_held)
+    }
+
     pub fn settle(
         &mut self,
         batch: Batch,
         link: Option<SettledLink>,
-    ) -> (Vec<SettledLink>, BatchOpened) {
+    ) -> (Option<SettledLink>, BatchOpened) {
         if batch.len <= 1 {
-            return (link.into_iter().collect(), BatchOpened::default());
+            return (link, BatchOpened::default());
         }
-        let slots = self.0.entry(batch.id).or_default();
-        let opened = slots.opened.clone();
+        let slots = self.waiting.entry(batch.id).or_default();
+        slots.len = batch.len;
         slots.ready.insert(batch.index, link);
-        let mut due = Vec::new();
-        while let Some(link) = slots.ready.remove(&slots.next) {
-            due.extend(link);
+        (None, slots.opened.clone())
+    }
+
+    pub fn next_due(&mut self, batch: Batch) -> Option<SettledLink> {
+        let slots = self.slots(batch)?;
+        let mut due = None;
+        while !slots.held && due.is_none() {
+            let Some(link) = slots.ready.remove(&slots.next) else {
+                break;
+            };
             slots.next += 1;
+            due = link;
         }
-        if slots.next >= batch.len {
-            self.0.remove(&batch.id);
+        if due.is_none() && !slots.held && slots.next >= slots.len {
+            self.waiting.remove(&batch.id);
         }
-        (due, opened)
+        due
+    }
+
+    pub fn hold(&mut self, batch: Batch) {
+        self.arrived();
+        if let Some(slots) = self.slots(batch) {
+            slots.held = true;
+        }
+    }
+
+    pub fn resume(&mut self, batch: Batch) -> Option<BatchOpened> {
+        let slots = self.slots(batch)?;
+        slots.held = false;
+        Some(slots.opened.clone())
+    }
+
+    fn slots(&mut self, batch: Batch) -> Option<&mut BatchSlots> {
+        if batch.len <= 1 {
+            return None;
+        }
+        self.waiting.get_mut(&batch.id)
     }
 }
 
@@ -407,6 +476,9 @@ fn admit_app_url(given: &str) -> Option<String> {
         return None;
     }
     let admitted = match app_url_route(&url)? {
+        AppRoute::Page("plugin") => rest
+            .strip_prefix("plugin/")
+            .is_some_and(ardia_state::plugin_pages::valid_key),
         AppRoute::Page(_) | AppRoute::NewTab => true,
         AppRoute::Settings(_) => app_link_action(&url).is_some(),
         AppRoute::Engine(_) => ENGINE_PAGES_OPENED_FROM_APPS.contains(&host),
@@ -924,6 +996,89 @@ mod tests {
     }
 
     #[test]
+    fn a_held_batch_opens_no_later_link_until_its_app_launch_settles() {
+        let mut batches = LinkBatches::default();
+        let at = |index| Batch {
+            index,
+            len: 3,
+            id: 7,
+        };
+        let link = || -> Option<SettledLink> {
+            Some(Box::new(|_: &crate::AppCoordinator, _: &BatchOpened| {}))
+        };
+        batches.arrived();
+        batches.arrived();
+        batches.settle(at(1), link());
+        assert!(
+            batches.next_due(at(1)).is_none(),
+            "the first link isn't decided yet"
+        );
+        batches.settle(at(0), link());
+        assert!(batches.next_due(at(0)).is_some(), "the first link opens");
+        batches.hold(at(0));
+        assert!(
+            batches.next_due(at(0)).is_none(),
+            "the second link waits while the first one's app launch is out"
+        );
+        batches.decided();
+        batches.decided();
+        assert!(batches.undecided(), "a quit waits for the held launch");
+        assert!(batches.resume(at(0)).is_some());
+        batches.decided();
+        assert!(!batches.undecided());
+        assert!(
+            batches.next_due(at(0)).is_some(),
+            "the second link opens after it"
+        );
+        batches.settle(at(2), None);
+        assert!(batches.next_due(at(2)).is_none());
+        assert!(batches.waiting.is_empty(), "a finished batch is forgotten");
+    }
+
+    #[test]
+    fn a_held_link_from_another_app_never_holds_a_queued_batch() {
+        let mut batches = LinkBatches::default();
+        let queued = Batch {
+            index: 0,
+            len: 2,
+            id: 1,
+        };
+        let link: SettledLink = Box::new(|_: &crate::AppCoordinator, _: &BatchOpened| {});
+        batches.settle(Batch { index: 1, ..queued }, Some(link));
+        batches.hold(Batch::SINGLE);
+        batches.settle(queued, None);
+        assert!(
+            batches.next_due(queued).is_some(),
+            "a single link's launch doesn't stall an unrelated batch"
+        );
+    }
+
+    #[test]
+    fn an_incognito_new_window_plan_counts_as_private_even_with_a_regular_profile() {
+        assert!(
+            LinkPlan::NewWindow {
+                kind: WindowKind::Incognito,
+                profile: ProfileId::default_profile(),
+            }
+            .is_incognito()
+        );
+        assert!(
+            !LinkPlan::NewWindow {
+                kind: WindowKind::Main,
+                profile: ProfileId::default_profile(),
+            }
+            .is_incognito()
+        );
+        assert!(
+            !LinkPlan::NewWindow {
+                kind: WindowKind::LittleArdia,
+                profile: ProfileId::default_profile(),
+            }
+            .is_incognito()
+        );
+    }
+
+    #[test]
     fn a_link_for_an_incognito_window_whose_profile_was_deleted_is_dropped() {
         let mut s = state();
         open_window(&mut s, WindowKind::Main);
@@ -981,7 +1136,7 @@ mod tests {
     mod incoming {
         use crate::coordinator::{AppCoordinator, CoordinatorConfig, ShellEffect};
         use ardia_engine::{BrowserEngine, MockBrowserEngine};
-        use ardia_state::BrowserStore;
+
         use ardia_state::actions::Action;
         use ardia_state::settings::SettingsPatch;
         use ardia_state::windows::WindowKind;
@@ -989,13 +1144,7 @@ mod tests {
         use std::sync::Arc;
 
         fn app(patch: SettingsPatch) -> Arc<AppCoordinator> {
-            let store = Arc::new(BrowserStore::in_memory(
-                ardia_state::BrowserState::from_session(
-                    ardia_state::persistence::session::SessionData::fresh(
-                        ardia_state::persistence::session::LoadOptions::default(),
-                    ),
-                    1_795_000_000_000,
-                ),
+            let store = Arc::new(crate::test_fixtures::fresh_store(
                 ardia_state::ids::IdGen::with_launch("incoming"),
             ));
             let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
@@ -1077,6 +1226,8 @@ mod tests {
                 "example.com",
                 "search words",
                 "ardia://settings/nowhere",
+                "ardia://plugin/reading/progress?extra",
+                "ardia://plugin/reading",
                 "ardia://flags",
                 "chrome://net-internals",
                 "about:config",
@@ -1092,6 +1243,7 @@ mod tests {
                 "https://ok.test/",
                 "about:blank",
                 "ardia://history",
+                "ardia://plugin/reading/progress",
                 "chrome://version",
             ] {
                 app.open_url(admitted);
@@ -1135,9 +1287,9 @@ mod tests {
                     ShellEffect::OpenSettings(Some(ardia_ui::settings::SettingsDestination::pane(
                         Pane::Appearance
                     ))),
-                    ShellEffect::OpenSettings(Some(ardia_ui::settings::SettingsDestination::pane(
-                        Pane::Advanced
-                    ))),
+                    ShellEffect::OpenSettings(
+                        ardia_ui::settings::SettingsDestination::from_section("webEngine", None)
+                    ),
                 ]
             );
         }

@@ -1,5 +1,6 @@
 import ActivityKit
 import ArdiaBrowser
+import ArdiaDesign
 import Darwin
 import Foundation
 import UIKit
@@ -292,7 +293,15 @@ extension DownloadNotifications: UNUserNotificationCenterDelegate {
   }
 
   public nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-    guard let downloadID = response.notification.request.content.userInfo["download"] as? String else { return }
+    let content = response.notification.request.content
+    if content.categoryIdentifier == ShareOutbox.notificationCategory,
+      let id = (content.userInfo["shareID"] as? String).flatMap(UUID.init(uuidString:)),
+      let failure = (content.userInfo["failure"] as? String).flatMap(ShareSendFailure.init(rawValue:))
+    {
+      await SystemStore.shared?.acknowledgeFailure(id, failure: failure)
+      return
+    }
+    guard let downloadID = content.userInfo["download"] as? String else { return }
     let action = response.actionIdentifier
     await MainActor.run { self.respond(action: action, downloadID: downloadID) }
   }

@@ -77,6 +77,7 @@ test("AddressFace only announces link options when hasMenu is true, even without
     Text,
     TextInput,
     View,
+    useWindowDimensions: () => ({ width: 412, height: 915 }),
     StyleSheet: { create: <T,>(s: T) => s, absoluteFill: {} },
   };
   const mod = loadTsx(ADDRESS_FACE_PATH, {
@@ -125,6 +126,7 @@ test("MaterialBarPill exposes the address long-press menu and screen-reader acti
     Pressable,
     Text,
     View,
+    useWindowDimensions: () => ({ width: 412, height: 915 }),
     StyleSheet: { create: <T,>(s: T) => s, absoluteFill: {} },
   };
   const mod = loadTsx(PERSISTENT_MATERIAL_BAR_PATH, {
@@ -142,10 +144,11 @@ test("MaterialBarPill exposes the address long-press menu and screen-reader acti
     zustand: { useStore: () => null },
     "zustand/vanilla": { createStore: () => ({ getState: () => ({}), setState: () => undefined }) },
     "../../state/app/haptics": { haptics: { barPress: () => undefined } },
-    "../../state/browse/hooks": { useSurface: () => "browsing" },
+    "../../state/browse/hooks": { useSurface: () => "browsing", usePageInsecure: () => false },
     "../../state/search/hooks": { useSearchOpen: () => false },
     "../../state/tabs/hooks": { useSelectedTab: () => null },
     "../../state/toasts/store": { noteDeckBarTop: () => undefined, watchDeckBar: () => undefined },
+    "../../lib/bottomBarSpan": { boundedBottomBarSide: () => 16 },
     "../ui": {
       Favicon: Symbol("Favicon"),
       LoadWash: Symbol("LoadWash"),
@@ -160,6 +163,7 @@ test("MaterialBarPill exposes the address long-press menu and screen-reader acti
     "./NotSecureLock": { NotSecureLock: Symbol("NotSecureLock") },
     "./DownloadIndicator": { DownloadIndicator: Symbol("DownloadIndicator") },
     "../ui/materialTheme": { useMaterialTheme: () => ({ scheme: {} }) },
+    "../ui/FabricCatchUp": { FabricCatchUp: Symbol("FabricCatchUp") },
     "../ui/materialTokens": {
       materialBarPill: { height: 36, shadowRoom: 12, maxWidth: 240, sideInset: 14, spacing: 8, siteIcon: 16, collapsedScale: 0.62 },
       materialBottomBar: { height: 56, inset: 8, edge: 12 },

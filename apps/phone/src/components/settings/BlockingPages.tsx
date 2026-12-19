@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, BackHandler, Keyboard, Platform, Pressable, StyleSheet, Text, TextInput, useWindowDimensions, View, type TextInputInstance } from "react-native";
-import Animated, { FadeIn, FadeOut, LinearTransition, useAnimatedKeyboard, useAnimatedStyle } from "react-native-reanimated";
+import { ActivityIndicator, BackHandler, Keyboard, Platform, StyleSheet, Text, TextInput, useWindowDimensions, View, type TextInputInstance } from "react-native";
+import Animated, { FadeIn, ReduceMotion, FadeOut, LinearTransition, useAnimatedKeyboard, useAnimatedStyle } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { PasteAction } from "../sync/SyncPage";
 import { openFromSettings,
@@ -15,7 +15,7 @@ import { openFromSettings,
   useBlocking,
   type FilterListInfo,
 } from "../../state/settings/actions";
-import { popSettings, pushSettings } from "../../state/settings/nav";
+import { popSettings, pushSettings, setSettingsLeaveGuard } from "../../state/settings/nav";
 import {
   formatNumber,
   listFacts,
@@ -31,7 +31,7 @@ import {
   filterListAddress,
   FILTER_LIST_ADDRESS,
 } from "../../state/settings/settingsRules";
-import { capsule, ConfirmSheet, duration, font, ink, screenReaderActions, Sheet, usePresence, settingsLayout, settingsTint, space, Symbol, Toggle, useTheme, type Confirmation, useWarningInk, Tappable, slopToReach, smoothCorners, controlSize } from "../ui";
+import { capsule, ConfirmSheet, duration, font, ink, screenReaderActions, Sheet, usePresence, settingsLayout, settingsTint, space, Symbol, Toggle, useTheme, type Confirmation, useWarningInk, Press, slopToReach, smoothCorners, controlSize } from "../ui";
 import { copy } from "../../lib/platformCopy";
 
 const FILTER_SYNTAX_URL = "https://github.com/gorhill/uBlock/wiki/Static-filter-syntax";
@@ -115,12 +115,12 @@ function ListRow({ list, now, divider }: { list: FilterListInfo; now: number; di
   return (
     <View>
       <View style={styles.listRow}>
-        <Tappable kind="text" label={list.title} hint="Shows the list’s details" onPress={() => pushSettings({ page: "filterList", id: list.id })} style={styles.fill}>
+        <Press kind="text" label={list.title} hint="Shows the list’s details" onPress={() => pushSettings({ page: "filterList", id: list.id })} style={styles.fill}>
           <Text style={[font.body, { color: theme.label }]} numberOfLines={2}>
             {list.title}
           </Text>
           <CrossfadeText testID="listFacts" text={facts.text} style={[font.footnote, { color: facts.isWarning ? warningInk : theme.secondaryLabel }]} />
-        </Tappable>
+        </Press>
         {listIsBusy(list) ? <ActivityIndicator testID="listBusy" size="small" color={theme.secondaryLabel} /> : null}
         <Toggle label={list.title} value={list.isEnabled} onChange={(on) => setListEnabled(list.id, on)} />
       </View>
@@ -196,16 +196,16 @@ function LinkRow({ text, small = false, divider = false, onPress }: { text: stri
   const theme = useTheme();
   return (
     <View>
-      <Pressable
+      <Press kind="row"
         accessibilityRole="link"
         accessibilityHint="Opens the link in a new tab"
         onPress={onPress}
-        style={({ pressed }) => [styles.linkRow, pressed ? { backgroundColor: theme.rowHighlight } : null]}
+        style={styles.linkRow}
       >
         <Text style={[small ? font.subheadline : font.body, { color: theme.formAccent }]} numberOfLines={2} ellipsizeMode="middle">
           {text}
         </Text>
-      </Pressable>
+      </Press>
       {divider ? <Divider /> : null}
     </View>
   );
@@ -249,7 +249,7 @@ function AddListSheet({ open, onClose, onHidden }: { open: boolean; onClose: () 
       ? { text: check.message, ink: theme.secondaryLabel }
       : { text: FILTER_LIST_ADDRESS.footer, ink: theme.secondaryLabel };
   return (
-    <Sheet open={open} onDismiss={close} onHidden={onHidden}>
+    <Sheet open={open} onDismiss={close} onHidden={onHidden} adaptOnWideWindows={false}>
       <View style={styles.sheetBar}>
         <View style={styles.sheetSide}>
           <BarButton title={dismissWords.cancel} onPress={close} />
@@ -285,7 +285,7 @@ function AddListSheet({ open, onClose, onHidden }: { open: boolean; onClose: () 
         </View>
         <CrossfadeText testID="addListFooter" text={footer.text} style={[font.footnote, styles.sheetLabel, { color: footer.ink }]} />
         {address === "" ? (
-          <Animated.View entering={FadeIn.duration(duration.crossfade)} exiting={FadeOut.duration(duration.crossfade)} style={styles.paste}>
+          <Animated.View entering={FadeIn.duration(duration.crossfade).reduceMotion(ReduceMotion.Never)} exiting={FadeOut.duration(duration.crossfade).reduceMotion(ReduceMotion.Never)} style={styles.paste}>
             <PasteAction onText={(text) => setAddress(text.trim())} />
           </Animated.View>
         ) : null}
@@ -300,6 +300,7 @@ export function MyFiltersPage() {
   const state = useBlocking((s) => s.state);
   const saved = state?.myFilters ?? "";
   const [draft, setDraft] = useState<string | null>(null);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const text = draft ?? saved;
   const changed = draft !== null && draft !== saved;
   const [applying, setApplying] = useState(false);
@@ -330,8 +331,26 @@ export function MyFiltersPage() {
   };
   useEffect(() => {
     if (!changed) return;
+    setSettingsLeaveGuard((proceed) => {
+      dismissKeyboard();
+      setConfirmation({
+        title: "Discard filter changes?",
+        message: "Apply or revert your edits before leaving My Filters.",
+        action: "Discard",
+        destructive: true,
+        run: () => {
+          setDraft(null);
+          setSettingsLeaveGuard(null);
+          proceed();
+        },
+      });
+      return true;
+    });
     const back = BackHandler.addEventListener("hardwareBackPress", () => true);
-    return () => back.remove();
+    return () => {
+      setSettingsLeaveGuard(null);
+      back.remove();
+    };
   }, [changed]);
   return (
     <SettingsPage
@@ -363,14 +382,15 @@ export function MyFiltersPage() {
           style={[font.footnote, styles.bold, { color: changed ? theme.formAccent : theme.secondaryLabel }]}
         />
         {large ? null : <Text style={[font.footnote, { color: theme.secondaryLabel }]}>||site.com^ blocks a site. site.com##.ad hides part of a page. Lines that start with ! are notes.</Text>}
-        <Tappable kind="text" role="link" label={FILTER_SYNTAX} hitSlop={slopToReach(controlSize.hitTarget, font.footnote.lineHeight + space.xs * 2)} onPress={() => {
+        <Press kind="text" role="link" label={FILTER_SYNTAX} hitSlop={slopToReach(controlSize.hitTarget, font.footnote.lineHeight + space.xs * 2)} onPress={() => {
           dismissKeyboard();
           openFromSettings(FILTER_SYNTAX_URL);
         }} style={styles.syntax}>
           <Text style={[font.footnote, styles.bold, { color: theme.formAccent }]}>{FILTER_SYNTAX}</Text>
-        </Tappable>
+        </Press>
       </View>
       <Animated.View style={lift} />
+      {confirmation ? <ConfirmSheet confirmation={confirmation} onClose={() => setConfirmation(null)} /> : null}
     </SettingsPage>
   );
 }
@@ -404,7 +424,7 @@ function TrustedSiteRow({ host, editing, divider }: { host: string; editing: boo
   const removeLabel = `Remove ${host}`;
   const remove = () => trustSite(host, false);
   return (
-    <Animated.View exiting={FadeOut.duration(duration.crossfade)} layout={LinearTransition.duration(duration.crossfade)}>
+    <Animated.View exiting={FadeOut.duration(duration.crossfade).reduceMotion(ReduceMotion.Never)} layout={LinearTransition.duration(duration.crossfade)}>
       <View
         testID={`trusted:${host}`}
         accessible
@@ -413,10 +433,10 @@ function TrustedSiteRow({ host, editing, divider }: { host: string; editing: boo
         style={styles.listRow}
       >
         {editing ? (
-          <Animated.View entering={FadeIn.duration(duration.crossfade)} exiting={FadeOut.duration(duration.crossfade)}>
-            <Tappable kind="icon" label={removeLabel} onPress={remove} hitSlop={slopToReach(settingsLayout.removeDot)} style={[styles.removeDot, { backgroundColor: theme.destructive }]}>
+          <Animated.View entering={FadeIn.duration(duration.crossfade).reduceMotion(ReduceMotion.Never)} exiting={FadeOut.duration(duration.crossfade).reduceMotion(ReduceMotion.Never)}>
+            <Press kind="icon" label={removeLabel} onPress={remove} hitSlop={slopToReach(settingsLayout.removeDot)} style={[styles.removeDot, { backgroundColor: theme.destructive }]}>
               <Symbol name="minus" size={settingsLayout.removeGlyph} color={ink.white} />
-            </Tappable>
+            </Press>
           </Animated.View>
         ) : null}
         <Animated.View layout={LinearTransition.duration(duration.crossfade)} style={styles.trustedLabel}>

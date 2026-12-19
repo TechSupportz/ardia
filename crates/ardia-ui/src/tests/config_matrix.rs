@@ -11,16 +11,13 @@ use gpui::AppContext as _;
 use gpui::{Bounds, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
 use serde_json::{Value, json};
 
-#[path = "config_matrix_plugins.rs"]
-mod plugin_surfaces;
-
 use super::motion_check::{
     self, GROUP_FOLD, LEFT, NO_MODS, Stage, add_site_tabs, enable_mac_glass, hover_edge,
     hover_redraw, leak, new_blank_tab, overlap_x_amount, pin_tabs, pxf, rect, scroll_at, sel,
     sorted_unique, step, swipe_at, unscaled, update_settings, view_tab_ids, visual, with_view,
     with_win,
 };
-use super::support::Browser;
+use super::support::{Browser, OpenWindow};
 use crate::msg::Msg;
 use crate::sidebar::motion_clock;
 
@@ -236,7 +233,6 @@ pub enum Probe {
     Key(Command),
     Fold { level: Level, active_inside: bool },
     Reveal,
-    PluginSurfaces { every_config: bool },
     TourAnchors,
 }
 
@@ -257,7 +253,6 @@ impl Probe {
                 format!("fold {which} group, active tab {where_}")
             }
             Probe::Reveal => "sidebar material, revealed if hidden".into(),
-            Probe::PluginSurfaces { .. } => "plugin surfaces".into(),
             Probe::TourAnchors => "tool tour anchors".into(),
         }
     }
@@ -270,9 +265,6 @@ impl Probe {
                 (config.vertical() || config.is_docked()) && config.depth >= need
             }
             Probe::Reveal => config.vertical(),
-            Probe::PluginSurfaces { every_config } => {
-                every_config || plugin_surfaces::covers(config)
-            }
         }
     }
 }
@@ -329,11 +321,7 @@ pub fn probes(full: bool) -> Vec<Probe> {
             });
         }
     }
-    out.extend([
-        Probe::Reveal,
-        Probe::PluginSurfaces { every_config: full },
-        Probe::TourAnchors,
-    ]);
+    out.extend([Probe::Reveal, Probe::TourAnchors]);
     out
 }
 
@@ -416,7 +404,7 @@ pub fn build(config: &Config, active: Active, cx: &mut Cx) -> Scene {
         (Active::Shown, Some(fresh)) => fresh,
         (Active::Shown | Active::BeforeTheGroup, _) => tabs[0].clone(),
     };
-    b.act(cx, Action::ActivateTab { tab: pick });
+    b.activate_tab(cx, &pick);
     let patch = SettingsPatch::new()
         .set("glassTintAmount", 0.5)
         .set("tabLayout", config.layout.key())
@@ -428,6 +416,7 @@ pub fn build(config: &Config, active: Active, cx: &mut Cx) -> Scene {
     if config.sidebar == Sidebar::Hidden && config.vertical() {
         b.keys(cx, "cmd-s");
     }
+    with_view(&b, cx, |v, _, _| v.snap_dock(v.dock.target()));
     if !config.key {
         visual(&b, cx).deactivate_window();
     }
@@ -1084,7 +1073,7 @@ fn run_reveal(config: &Config, cx: &mut Cx) -> Findings {
         if config.sidebar == Sidebar::Hidden {
             b.keys(cx, "cmd-s");
         }
-        with_view(b, cx, |v, _, _| v.dock.snap(0.0));
+        with_view(b, cx, |v, _, _| v.snap_dock(0.0));
         b.redraw(cx);
     }
     let name = leak(format!("reveal {}", config.label()));
@@ -1203,9 +1192,11 @@ fn run_tour(config: &Config, cx: &mut Cx) -> Findings {
         cx.update(|cx| tour::step(1, cx));
         b.redraw(cx);
     }
-    std::thread::sleep(tour::TOUR_OUT + Duration::from_millis(50));
+    motion_clock::step_by_hand();
+    motion_clock::advance(tour::TOUR_OUT + Duration::from_millis(50));
     b.redraw(cx);
     b.redraw(cx);
+    motion_clock::run_freely();
     if cx.update(|cx| tour::shown(cx)).is_some() {
         found.push(("tour ends", "Done left the tour up".into()));
     }
@@ -1220,7 +1211,6 @@ pub fn run(probe: Probe, config: &Config, cx: &mut Cx) -> Vec<Finding> {
             active_inside,
         } => run_fold(config, level, active_inside, cx),
         Probe::Reveal => run_reveal(config, cx),
-        Probe::PluginSurfaces { .. } => plugin_surfaces::run_plugin_surfaces(config, cx),
         Probe::TourAnchors => run_tour(config, cx),
     };
     to_findings(&probe.name(), &config.label(), found)
@@ -1268,7 +1258,6 @@ enum ProbeGroup {
     Keys,
     Folds,
     Reveal,
-    PluginSurfaces,
     TourAnchors,
 }
 
@@ -1278,7 +1267,6 @@ impl ProbeGroup {
             Probe::Key(_) => ProbeGroup::Keys,
             Probe::Fold { .. } => ProbeGroup::Folds,
             Probe::Reveal => ProbeGroup::Reveal,
-            Probe::PluginSurfaces { .. } => ProbeGroup::PluginSurfaces,
             Probe::TourAnchors => ProbeGroup::TourAnchors,
         }
     }
@@ -2110,8 +2098,6 @@ fast_matrix_parts! {
     the_fast_matrix_matches_its_baseline_for_folds_in_the_sidebar => (Folds, Sidebar),
     the_fast_matrix_matches_its_baseline_for_folds_in_the_top_strip => (Folds, Top),
     the_fast_matrix_matches_its_baseline_for_reveal_in_the_sidebar => (Reveal, Sidebar),
-    the_fast_matrix_matches_its_baseline_for_plugin_surfaces_in_the_sidebar => (PluginSurfaces, Sidebar),
-    the_fast_matrix_matches_its_baseline_for_plugin_surfaces_in_the_top_strip => (PluginSurfaces, Top),
     the_fast_matrix_matches_its_baseline_for_tour_anchors_in_the_sidebar => (TourAnchors, Sidebar),
     the_fast_matrix_matches_its_baseline_for_tour_anchors_in_the_top_strip => (TourAnchors, Top),
 }
@@ -2173,6 +2159,7 @@ fn the_full_matrix_matches_its_baseline(cx: &mut TestAppContext) {
 fn seeded_browser(cx: &mut Cx, dir: &Path) -> Browser {
     let opts = ardia_state::persistence::session::LoadOptions {
         restore_session: Some(true),
+        restore_tabs_unloaded: Some(false),
         retired_defaults_wait_for_sync: false,
     };
     let (state, _, _) = ardia_state::store::load_state(&ardia_state::DataDir::new(dir), opts, 0);
@@ -2196,9 +2183,7 @@ fn seeded_browser(cx: &mut Cx, dir: &Path) -> Browser {
         .expect("window opens")
         .downcast::<crate::window::browser_window::BrowserWindowView>()
         .expect("browser window");
-    handle
-        .update(cx, |_, w, _| w.activate_window())
-        .expect("open");
+    handle.with_view(cx, |_, w, _| w.activate_window());
     cx.run_until_parked();
     Browser {
         host,
@@ -2281,11 +2266,11 @@ fn dump_live_command_bar_geometry(cx: &mut TestAppContext) {
             settle_frames(&b, cx, 30);
             match probe {
                 "cmd-t-engine-page" => {
-                    b.keys(cx, "ctrl-cmd-m");
+                    b.run(cx, "toggleMinimalism");
                     b.keys(cx, "cmd-t");
                     engine_reports_the_page(&b, cx);
                     b.keys(cx, "escape");
-                    b.keys(cx, "ctrl-cmd-m");
+                    b.run(cx, "toggleMinimalism");
                     b.keys(cx, "cmd-t");
                 }
                 keys => b.keys(cx, keys),

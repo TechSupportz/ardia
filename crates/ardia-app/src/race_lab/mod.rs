@@ -4,9 +4,9 @@ mod closed_cleanup;
 mod cold_init;
 #[cfg(unix)]
 mod consent;
-mod control_restore;
 mod control_writes;
 mod off_main;
+mod pinned_close;
 mod quit_close;
 mod reply_context;
 mod site_moves;
@@ -16,6 +16,7 @@ mod wakes;
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
+#[cfg(not(windows))]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -65,6 +66,21 @@ pub(crate) fn set_offers_webkit(on: bool) {
     OFFERS_WEBKIT.with(|offers| offers.set(on));
 }
 
+#[must_use]
+pub(crate) struct OfferingWebkit(());
+
+impl Drop for OfferingWebkit {
+    fn drop(&mut self) {
+        set_offers_webkit(false);
+    }
+}
+
+pub(crate) fn offer_webkit() -> OfferingWebkit {
+    set_offers_webkit(true);
+    OfferingWebkit(())
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn webkit_page_url(tab: &TabId) -> Option<String> {
     WEBKIT_PAGES.with(|pages| pages.borrow().get(tab).cloned())
 }
@@ -89,7 +105,6 @@ pub(crate) enum Invariant {
     NoStalePrompt,
     EveryRequestSettled,
     HeldTabStaysInItsEngine,
-    RestoreCountedOnlyWhenBack,
 }
 
 impl fmt::Display for Invariant {
@@ -107,9 +122,6 @@ impl fmt::Display for Invariant {
             Self::EveryRequestSettled => "every request gets exactly one answer",
             Self::HeldTabStaysInItsEngine => {
                 "a tab the ardia command holds stays in the engine it attached to"
-            }
-            Self::RestoreCountedOnlyWhenBack => {
-                "a control restore is counted once, only when its own start comes back on"
             }
         })
     }
@@ -155,7 +167,7 @@ pub(crate) struct Worker {
 pub(crate) struct Lab {
     pub app: Arc<AppCoordinator>,
     pub engine: Arc<MockBrowserEngine>,
-    pub data: Option<tempfile::TempDir>,
+    _data: Option<tempfile::TempDir>,
     pub serial: u64,
     pub wakes: Arc<AtomicUsize>,
     workers: RefCell<Vec<Worker>>,
@@ -163,6 +175,19 @@ pub(crate) struct Lab {
     telemetry: RefCell<Option<crate::telemetry::test_client::Started>>,
     _quiet_telemetry: Option<parking_lot::MutexGuard<'static, ()>>,
     _scope: crate::control_scope::Entered,
+}
+
+pub(crate) struct HeldTime {
+    passed: Arc<parking_lot::Mutex<Duration>>,
+    clock: crate::clock::Clock,
+}
+
+impl HeldTime {
+    pub fn advance(&self, lab: &Lab, by: Duration) {
+        *self.passed.lock() += by;
+        self.clock.moved();
+        lab.settle();
+    }
 }
 
 type Prepare = Box<dyn FnOnce(&std::path::Path)>;
@@ -188,11 +213,10 @@ impl Lab {
         if let (Some(dir), Some(prepare)) = (&data, options.prepare_data) {
             prepare(dir.path());
         }
+        let mut session = SessionData::fresh(LoadOptions::default());
+        session.settings.cli_control = false;
         let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
+            BrowserState::from_session(session, 1_795_000_000_000),
             IdGen::with_launch(format!("race{serial}")),
         ));
         let engine = Arc::new(MockBrowserEngine::started());
@@ -215,7 +239,7 @@ impl Lab {
         let lab = Self {
             app,
             engine,
-            data,
+            _data: data,
             serial,
             wakes,
             workers: RefCell::new(Vec::new()),
@@ -228,8 +252,9 @@ impl Lab {
         lab
     }
 
+    #[cfg(not(windows))]
     pub fn data_dir(&self) -> Option<PathBuf> {
-        self.data.as_ref().map(|d| d.path().to_path_buf())
+        self._data.as_ref().map(|d| d.path().to_path_buf())
     }
 
     pub fn origin(&self, name: &str) -> String {
@@ -262,6 +287,17 @@ impl Lab {
             std::thread::sleep(Duration::from_millis(2));
         }
         self.settle();
+    }
+
+    pub fn hold_time(&self) -> HeldTime {
+        let start = Instant::now();
+        let passed = Arc::new(parking_lot::Mutex::new(Duration::ZERO));
+        let reading = passed.clone();
+        self.app.set_clock(move || start + *reading.lock());
+        HeldTime {
+            passed,
+            clock: self.app.clock(),
+        }
     }
 
     pub fn state(&self) -> Arc<BrowserState> {

@@ -39,6 +39,11 @@ scripts unless noted. Errors fail the check; warnings are printed.
 | `collect-then-iterate` | warning | `.collect::<Vec<_>>()` followed by `.iter()`, `.into_iter()`, `.len()` or `.is_empty()` |
 | `flex-text-without-min-width` | error | `.flex_1()` text columns without `.min_w_0()` (the consent card and settings overlaps) |
 | `unwrap-on-io` | warning | `unwrap`/`expect` on file, IPC or parse results in app code |
+| `no-raw-libc-dup` | error | `libc::dup`: the copy isn't close-on-exec and shares the directory's read offset; use `crate::posix::listing_copy` or `close_on_exec_copy` |
+| `no-proc-read-to-string` | error | `read_to_string("/proc/..")`: a process name that isn't UTF-8 fails the whole read; use `crate::posix::read_lossy` |
+| `no-pointer-address-map-key` | error | a pointer cast to `usize` used as a map key, directly or through a `let` in the same block: a freed object's address comes back for a new one |
+| `unsafe-clamp-bound` | error | `.clamp(min, a + w - b)` with a computed `min` and no `.max(min)` floor: the bound can round an ulp below `min` and panic |
+| `lock-held-across-self-call` | error | `if let` / `while let` / `match` / `for` on `x.lock()` whose body locks it again, calls `x.method()` or runs a callback taken from it: the guard lives through the body |
 
 Rules from the GPUI agent skills (https://github.com/cnwzhu/gpui-skills), each tagged with its source in its message and `metadata`:
 
@@ -67,8 +72,9 @@ can't see), `use gpui::*`, `.when()` over `if`, and the `-q`/`./script/clippy` b
 
 Exceptions: a finding a rule can't tell from a real one goes into that rule's `ignores` with the reason in its `note`.
 `tools/lint-rules/pending.txt` lists findings in code another change is replacing (`<rule> <path> <reason>`); they print
-as `pending` and don't fail. `tools/lint-rules/allow.txt` lists statics checked to be safe (`<rule> <path>::<NAME>
-<reason>`); a full scan fails on an entry no finding matches, so a removed static takes its entry with it.
+as `pending` and don't fail. `tools/lint-rules/allow.txt` lists statics and consts checked to be safe (`<rule> <path>::<NAME>
+<reason>`). Both lists only shrink: a full scan fails on an entry in either one that no finding matches, so fixed code
+takes its entry with it, and a new finding in a listed file still needs its own entry in `allow.txt` or a fix.
 
 `process-wide-view-state` flags a mutable `static` in `ardia-ui` (atomics, `Mutex`, `RwLock`, cells, `static mut`, and a `OnceLock` whose `set()` the file calls).
 Every window and every parallel test shares it, so one's write changes another's (#5490). Keep the state on the view,
@@ -96,8 +102,9 @@ the collect, a serde or validator signature that takes `&T`) the code carries `#
 The formatting step remembers its last run in `$CARGO_TARGET_DIR/check-fast/` (default `target/check-fast/`): it
 checks only files changed since then plus the files that failed last time; `--all-files` checks everything.
 
-`check-fast.sh` runs clippy with `-D warnings` on every crate that builds on macOS; the Linux-only plugin crates
-(`ardia-plugin-jail`, `ardia-plugin-integration`, `ardia-plugin-host`) and `ardia-update-verify` need their own hosts.
+`check-fast.sh` runs clippy with `-D warnings` on every crate that builds on macOS; `ardia-update-verify` needs its own
+host. On a Mac without a Metal compiler it adds the same `--features <dep>/runtime_shaders` as `gpui-checks.sh` (the
+Metal Toolchain entry in [gpui.md](gpui.md)).
 
 ## 3. Strict mode (debug builds)
 

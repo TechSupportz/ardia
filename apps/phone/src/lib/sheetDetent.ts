@@ -20,6 +20,11 @@ export function floatingSheetScale(width: number, inset: number): number {
   return width > 2 * inset ? (width - 2 * inset) / width : 1;
 }
 
+export function floatingSheetTravel(height: number, position: number, halfRest: number, inset: number): number {
+  "worklet";
+  return height - Math.min(position, halfRest) + inset;
+}
+
 export function halfSheetPosition(rest: number, translation: number): number {
   "worklet";
   const position = rest + translation;

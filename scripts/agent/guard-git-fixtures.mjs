@@ -40,6 +40,7 @@ export function verdict(command, cwd = shared, { guard = guardOf(shared), projec
   for (const [name, value] of Object.entries(extraEnv)) if (value === undefined) delete env[name];
   if (!("ARDIA_SKIP_PUSH_CHECKS" in extraEnv)) delete env.ARDIA_SKIP_PUSH_CHECKS;
   if (!("ARDIA_GUARD_COMMON_DIR" in extraEnv)) delete env.ARDIA_GUARD_COMMON_DIR;
+  if (!("ARDIA_ALLOW_PUSH_TO_MAIN" in extraEnv)) delete env.ARDIA_ALLOW_PUSH_TO_MAIN;
   if (project === null) delete env.CLAUDE_PROJECT_DIR;
   else env.CLAUDE_PROJECT_DIR = project;
   const result = spawnSync("python3", [guard], { input: JSON.stringify({ tool_input: { command }, cwd }), encoding: "utf8", env });
@@ -58,9 +59,9 @@ writeFileSync(join(fakeBin, "cargo"), '#!/bin/sh\necho "cargo $*" >> "${FAKE_CAR
 chmodSync(join(fakeBin, "cargo"), 0o755);
 
 export function quietEnv(extra = {}) {
-  const env = { ...process.env, ...extra };
+  const env = { ...process.env, GPUI_CHECKS_RUNTIME_SHADERS: "0", ...extra };
   for (const [name, value] of Object.entries(extra)) if (value === undefined) delete env[name];
-  for (const name of ["ARDIA_SKIP_PUSH_CHECKS", "ARDIA_GUARD_COMMON_DIR", "GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "CI"]) {
+  for (const name of ["ARDIA_SKIP_PUSH_CHECKS", "ARDIA_ALLOW_PUSH_TO_MAIN", "ARDIA_GUARD_COMMON_DIR", "GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "CI"]) {
     if (!(name in extra)) delete env[name];
   }
   return env;
@@ -98,6 +99,7 @@ export function rustFixture() {
   copyFileSync(checksScript, join(tree, "scripts", "gpui-checks.sh"));
   mkdirSync(join(tree, "scripts", "lib"), { recursive: true });
   copyFileSync(join(agentDir, "..", "lib", "current-copy.sh"), join(tree, "scripts", "lib", "current-copy.sh"));
+  copyFileSync(join(agentDir, "..", "lib", "runtime-shaders.sh"), join(tree, "scripts", "lib", "runtime-shaders.sh"));
   copyFileSync(source, join(tree, "scripts", "agent", "guard-git"));
   copyFileSync(launcherSource, join(tree, "scripts", "agent", "guard-launch"));
   copyFileSync(join(dirname(source), "deadline"), join(tree, "scripts", "agent", "deadline"));
@@ -134,6 +136,7 @@ export function passingChecks(directory, args = ["--touched", "fmt", "clippy", "
 
 export const markerOf = (directory) => join(rustGit(directory, "rev-parse", "--path-format=absolute", "--git-dir"), "gpui-checks-ok");
 export const push = (directory, command = "git push", options = {}) => verdict(command, directory, options);
+export const ownerMain = { extraEnv: { ARDIA_ALLOW_PUSH_TO_MAIN: "1" } };
 
 export function blockMessage(directory, command = "git push") {
   return spawnSync("python3", [guardOf(shared)], {

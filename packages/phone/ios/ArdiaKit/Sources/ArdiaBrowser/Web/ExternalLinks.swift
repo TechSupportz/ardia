@@ -89,22 +89,33 @@ struct ScrollDirectionTracker {
   private(set) var direction: ScrollDirection = .up
   private var anchor: Double = 0
 
-  mutating func offer(offset: Double, contentHeight: Double, viewportHeight: Double) -> ScrollDirection? {
+  static let projection = 0.12
+
+  mutating func offer(offset: Double, contentHeight: Double, viewportHeight: Double, velocity: Double = 0) -> ScrollDirection? {
+    guard offset.isFinite, contentHeight.isFinite, viewportHeight.isFinite, velocity.isFinite else { return nil }
+    guard viewportHeight > 0 else {
+      anchor = 0
+      return update(.up)
+    }
     let maxOffset = max(0, contentHeight - viewportHeight)
+    guard maxOffset > threshold else {
+      anchor = 0
+      return update(.up)
+    }
     if offset <= 0 {
       anchor = 0
       return update(.up)
     }
-    if offset >= maxOffset - 1, maxOffset > 0 {
+    if offset >= maxOffset - 1 {
       anchor = offset
-      return nil
+      return update(.up)
     }
-    let delta = offset - anchor
+    let delta = offset - anchor + velocity * Self.projection
     if direction == .up ? delta > threshold : delta < -threshold {
       anchor = offset
       return update(delta > 0 ? .down : .up)
     }
-    if direction == .down ? delta > 0 : delta < 0 { anchor = offset }
+    if direction == .down ? offset > anchor : offset < anchor { anchor = offset }
     return nil
   }
 

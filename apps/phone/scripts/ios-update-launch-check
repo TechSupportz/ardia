@@ -9,7 +9,7 @@ Check that the Expo iPhone app starts React Native when it updates the SwiftUI a
 
 Installs the SwiftUI build on a booted simulator, launches it and sends it to the background so iOS
 saves its scene session, installs the Expo build over it, launches it and waits up to 30 s for
-Documents/SQLite/browser.db, which only React Native writes. Exits 0 when it appears, 1 when it
+Library/Application Support/SQLite/browser.db, which only React Native writes. Exits 0 when it appears, 1 when it
 doesn't, 2 when a step fails. The simulator's Ardia data is replaced. A simulator outside the default set, such as a
 Simlock lease, is reached with ARDIA_SIM_SET=<device set path> (for Simlock: ~/.simlock/devices/ios).
 EOF
@@ -37,12 +37,12 @@ simctl install "$SIM" "$EXPO" || exit 2
 CONTAINER=$(simctl get_app_container "$SIM" "$ID" data) || exit 2
 PID=$(simctl launch "$SIM" "$ID" | awk '{print $NF}')
 for _ in $(seq 1 30); do
-  [ -f "$CONTAINER/Documents/SQLite/browser.db" ] && break
+  [ -f "$CONTAINER/Library/Application Support/SQLite/browser.db" ] && break
   sleep 1
 done
 THREADS=$(ps -M -p "$PID" 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')
 simctl terminate "$SIM" "$ID" >/dev/null 2>&1
-if [ -f "$CONTAINER/Documents/SQLite/browser.db" ]; then
+if [ -f "$CONTAINER/Library/Application Support/SQLite/browser.db" ]; then
   echo "PASS: React Native started after the update ($THREADS threads, browser.db written)"
   exit 0
 fi

@@ -32,12 +32,24 @@ final class FakeSource: LocalBrowsingSource {
   var removed: [(urls: Set<String>, profile: String?)] = []
   var visitFetches: [Date] = []
   var ready = true
+  var busy = false
   var failsRemovals = false
   var reads = 0
+  var beforeReturningRead: (@MainActor () async throws -> Void)?
 
   func beginRead() throws {
     guard ready else { throw LocalBrowsingNotReady() }
+    guard !busy else { throw LocalBrowsingBusy() }
     reads += 1
+  }
+
+  func read(_ request: LocalBrowsingRequest) async throws -> LocalBrowsingRead {
+    try beginRead()
+    var visits = request.visitsSince.map { syncedVisits(since: $0) }
+    if !request.dueUrls.isEmpty { visits = (visits ?? []) + syncedVisits(urls: request.dueUrls) }
+    let result = LocalBrowsingRead(tabs: syncedTabs(), visits: visits)
+    try await beforeReturningRead?()
+    return result
   }
 
   func syncedTabs() -> [LocalTabRecord] { tabs }

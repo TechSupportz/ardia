@@ -122,6 +122,7 @@ object PictureInPicture {
         this.sink = sink
         this.fullscreen = fullscreen
         fullscreen.onLayout = rule::layoutChanged
+        fullscreen.onFloat = { pageId -> rule.request(pageId) }
         fullscreen.onChanged = { pageId, shown ->
             lab("full screen ${if (shown) "shown" else "ended"}, floatable ${rule.canFloat(pageId)}")
             if (shown) rule.fullscreenShown(pageId) else rule.fullscreenEnded(pageId)

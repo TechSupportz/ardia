@@ -1,8 +1,13 @@
 import ArdiaBrowser
+import ArdiaDesign
 import ExpoModulesCore
 import UIKit
 
 enum PagePayloads {
+  static func pageTitle(_ title: String) -> String {
+    SystemInputLimits.pageTitle(title)
+  }
+
   static func error(_ code: String, _ message: String) -> Exception {
     Exception(name: code, description: message, code: code)
   }
@@ -14,8 +19,8 @@ enum PagePayloads {
   @MainActor
   static func state(_ page: WebTab, faviconURL: String?, isDesktopSite: Bool) -> [String: Any] {
     var state: [String: Any] = [
-      "title": page.title,
-      "progress": page.progress,
+      "title": pageTitle(page.title),
+      "progress": shownProgress(page.progress),
       "isLoading": page.isLoading,
       "canGoBack": page.canGoBack,
       "canGoForward": page.canGoForward,
@@ -28,13 +33,36 @@ enum PagePayloads {
       "isLive": page.isLive,
       "isPrivate": page.isPrivate,
       "document": page.navigationGeneration,
+      "navigationGeneration": page.navigationGeneration,
     ]
     if let url = page.url?.absoluteString, url != "about:blank" { state["url"] = url }
     if let faviconURL { state["faviconUrl"] = faviconURL }
     if let theme = ToneColor(page.themeColor) { state["themeColor"] = theme.hex }
     if let background = ToneColor(page.underPageBackgroundColor) { state["backgroundColor"] = background.hex }
-    if let failure = page.failure { state["failure"] = Self.failure(failure, reason: page.failureReason) }
+    if let failure = page.failure {
+      var payload = Self.failure(failure, reason: page.failureReason)
+      if let token = page.certificateVisitToken { payload["visitToken"] = token }
+      state["failure"] = payload
+    }
     return state
+  }
+
+  static let progressSteps = 20.0
+
+  static func shownProgress(_ progress: Double) -> Double {
+    progress >= 1 ? 1 : max(0, (progress * progressSteps).rounded(.down) / progressSteps)
+  }
+
+  static func changes(since sent: NSDictionary?, in state: [String: Any]) -> [String: Any] {
+    guard let sent else { return state }
+    var patch: [String: Any] = ["patch": true]
+    for (key, value) in state {
+      if let before = sent[key], (before as AnyObject).isEqual(value) { continue }
+      patch[key] = value
+    }
+    let cleared = sent.allKeys.compactMap { $0 as? String }.filter { state[$0] == nil }
+    if !cleared.isEmpty { patch["cleared"] = cleared }
+    return patch
   }
 
   static func security(_ security: PageSecurity) -> String {
@@ -91,6 +119,10 @@ enum PagePayloads {
     case .location:
       payload["kind"] = "permission"
       payload["permission"] = "location"
+    case .download(let fileName, let canView):
+      payload["kind"] = "download"
+      payload["fileName"] = fileName
+      payload["canView"] = canView
     }
     return payload
   }

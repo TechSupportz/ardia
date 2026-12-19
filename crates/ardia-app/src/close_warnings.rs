@@ -21,6 +21,10 @@ pub const MOVE_ASK_AGAIN: &str = "Don't warn me again";
 pub const MOVE_MESSAGE: &str = "Moving tabs between profiles could result in some data being lost.";
 pub const CANCEL: &str = "Cancel";
 
+pub(crate) fn quit_question_tag(attempt: u64) -> String {
+    format!("quit-question-{attempt}")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WarningKind {
     Quitting,
@@ -70,6 +74,7 @@ pub struct WarningAsk(std::sync::Arc<std::sync::atomic::AtomicU64>);
 const NO_SHEET: u64 = u64::MAX;
 
 impl WarningAsk {
+    #[cfg(target_os = "macos")]
     fn showing(&self, request: Option<u64>) {
         self.0
             .store(request.unwrap_or(0), std::sync::atomic::Ordering::Release);
@@ -591,7 +596,8 @@ impl AppCoordinator {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = dismissable_as;
-            if warning.kind == WarningKind::Quitting && !sheet_only {
+            let seen = warning.kind == WarningKind::Quitting || self.a_person_can_see_questions();
+            if !sheet_only && seen {
                 let confirmed = self.ask_confirm_with(
                     warning.window.clone(),
                     warning.title.clone(),
@@ -607,8 +613,9 @@ impl AppCoordinator {
                     });
                 });
             } else {
-                log::warn!(
-                    "{:?} has no dialog on this platform, so nothing changes",
+                ask.had_none();
+                log::info!(
+                    "{:?} needs a sheet or a person to see it, and has neither here",
                     warning.kind
                 );
                 let _ = answer.send(WarningAnswer::default());
@@ -716,11 +723,8 @@ impl AppCoordinator {
             return;
         };
         log::info!("asking before quitting");
-        let (reply, _) = self.ask_dismissable_warning(
-            &warning,
-            false,
-            Some(crate::coordinator::quit_question_tag(attempt)),
-        );
+        let (reply, _) =
+            self.ask_dismissable_warning(&warning, false, Some(quit_question_tag(attempt)));
         let me = self.weak();
         self.spawn(async move {
             let answer = reply.await.unwrap_or_default();

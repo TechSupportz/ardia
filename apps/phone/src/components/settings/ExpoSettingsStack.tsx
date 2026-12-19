@@ -6,6 +6,7 @@ import { refreshSettings } from "../../state/settings/actions";
 import { useAppIconOffered } from "../../state/settings/appIcon";
 import { useSettingsNav } from "../../state/settings/hooks";
 import { closeSettingsFrom, followSettingsPath, settingsDestinationKeys, settingsPath, settingsRouteFromKey, type SettingsRoute } from "../../state/settings/nav";
+import { noteToastHostSettings, useToastHost } from "../../state/toasts/store";
 import { nativeLookColors } from "../../lib/profileLook";
 import { PHONE_SHARING_COPY } from "../../lib/telemetryCopy";
 import { destinationWords, syncWords } from "../../lib/sharedWords";
@@ -73,7 +74,7 @@ const TITLES: Record<SettingsRoute["page"], string> = {
   searchEngine: "Search Engine",
   browseForMe: "Browse for Me",
   pageSummary: "Pinch to Summarize",
-  siteSettings: "Site settings",
+  siteSettings: "Site Settings",
   filterLists: "Filter Lists",
   filterList: "Filter List",
   myFilters: "My Filters",
@@ -110,6 +111,7 @@ export function ExpoSettingsSheet() {
   const generation = useSettingsNav((s) => s.generation);
   useRefreshWhileOpen(open);
   usePublishNativeChromeLook();
+  useEffect(() => () => useToastHost.setState({ settingsToken: null }), []);
   return (
     <Host testID="expoSettingsSheet" style={styles.anchor} pointerEvents="none">
       <BottomSheet isPresented={open} presentationToken={generation} onIsPresentedChange={presentationIgnored} onPresentation={settingsSheetPresentation}>
@@ -123,6 +125,7 @@ const presentationIgnored = () => undefined;
 
 function settingsSheetPresentation({ phase, token }: { phase: "appear" | "disappear" | "release" | "dismiss"; token: number }) {
   if (phase === "release" || phase === "dismiss") closeSettingsFrom(token);
+  if (phase === "appear" || phase === "dismiss") noteToastHostSettings(phase, token);
 }
 
 function useRefreshWhileOpen(open: boolean) {

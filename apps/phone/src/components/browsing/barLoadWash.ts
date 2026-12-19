@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { cancelAnimation, defineAnimation, runOnJS, useSharedValue, type AnimationObject, type SharedValue } from "react-native-reanimated";
 import { IDLE_WASH, IDLE_WASH_INPUT, stepWash, washRests, type WashInput, type WashState } from "../../lib/loadWash";
 import { launchArguments } from "../../state/app/launchFlags";
@@ -41,7 +41,7 @@ function washFrames(generation: number, drive: WashDrive): number {
   }) as unknown as number;
 }
 
-export function useBarLoadWash(tabId: string, isPrivate: boolean, enabled: boolean): LoadWashValues | null {
+export function useBarLoadWash(tabId: string, isPrivate: boolean, enabled: boolean, counts = true): LoadWashValues | null {
   const reduced = useReduceMotion();
   const fill = useSharedValue(0);
   const alpha = useSharedValue(0);
@@ -51,17 +51,17 @@ export function useBarLoadWash(tabId: string, isPrivate: boolean, enabled: boole
   const frames = useSharedValue(0);
   const generation = useRef(0);
   const snap = useRef(0);
-  const privately = useRef(isPrivate);
-  privately.current = isPrivate;
+  const countsNow = useRef(counts);
+  countsNow.current = counts;
   const revealed = useCallback(() => {
-    if (!privately.current) countUsage("bar_load_washes");
-  }, []);
+    if (!isPrivate && countsNow.current) countUsage("bar_load_washes");
+  }, [isPrivate]);
   const latest = useRef({ progress: 0, loading: false });
   const push = useCallback((reducedNow: boolean, trickles: boolean) => {
     input.value = { progress: latest.current.progress, loading: latest.current.loading, snap: snap.current, trickles, reduced: reducedNow };
     generation.current += 1;
     frames.value = washFrames(generation.current, { state, input, fill, alpha, lastFrame, revealed });
-  }, []);
+  }, [revealed]);
   const reducedNow = useRef(reduced);
   reducedNow.current = reduced;
   useEffect(() => {
@@ -85,5 +85,6 @@ export function useBarLoadWash(tabId: string, isPrivate: boolean, enabled: boole
     alpha.value = 0;
   }, [enabled]);
   useEffect(() => () => cancelAnimation(frames), []);
-  return enabled ? { fill, alpha } : null;
+  const values = useMemo(() => ({ pageId: tabId, fill, alpha }), [tabId]);
+  return enabled ? values : null;
 }

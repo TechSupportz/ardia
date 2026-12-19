@@ -60,6 +60,10 @@ impl<P: Clone> PinHandoffs<P> {
         s.tabs.get(copy).is_some_and(|t| !t.page.has_page()) && holder_of(s, copy).is_some()
     }
 
+    pub fn is_moving(&self, s: &BrowserState, tab: &TabId) -> bool {
+        family_key(s, tab).is_some_and(|family| self.pending.contains_key(&family))
+    }
+
     pub fn is_committing(&self, copy: &TabId) -> bool {
         self.committing.as_ref() == Some(copy)
     }

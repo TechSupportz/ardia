@@ -1,24 +1,24 @@
 import { create } from "zustand";
 import { nightShadeDefaultChanged } from "../page/actions";
-import type { InterfaceStyleChoice, SchemeChoice } from "../../lib/appearance";
+import type { BarTint, InterfaceStyleChoice, SchemeChoice } from "../../lib/appearance";
 import { appVersion } from "../../platform/appInfo";
-import { haptics } from "../app/haptics";
-import { blocking, type BlockingCategory, type BlockingState } from "../../platform/blocking";
+import { haptic } from "../app/haptics";
+import { blocking, type BlockingCategory, type BlockingState, type MyFiltersResult } from "../../platform/blocking";
 import { pages } from "../../platform/pages";
 import { cleanUrl, linkLines } from "@ardia/core/src/cleanUrl.ts";
 import { openExternal, shareLinkList } from "../../platform/system";
 import { openPage } from "../browse/store";
-import { history } from "../history/store";
-import { forgetHiddenHistory } from "../library/store";
+import { clearHistory } from "../library/store";
 import { settled } from "../pages/store";
 import { searchEngines } from "../search/omnibox";
 import { applySearchEngine } from "../search/store";
 import { showToast } from "../toasts/store";
 import { clearArchivedTabs, currentTabs, setAutoArchiveInterval } from "../tabs/store";
 import type { AutoArchiveInterval } from "../tabs/tabModels";
-import { countUsage } from "../telemetry/telemetry";
+import { countPublicUsage, countUsage } from "../telemetry/telemetry";
 import { refreshAppIcon } from "./appIcon";
 import { closeSettings } from "./nav";
+import { draggedSetting } from "./draggedSetting";
 import { clampGlassClarity, clampPageCornerRadius, type ColorChoice, type MediaSkipSeconds, type NightShadeMode, type Preferences, type SwipeNavigationMode } from "./preferences";
 import { CLEARED_TOAST, clearedDetail, clearSince, exportableUrls, FALLBACK_ENGINES, FILTER_LIST_ADDRESS, pickerEngines, listsUpdateFailed, websiteDataKinds, type ClearChoice, type ClearRange } from "./settingsRules";
 import { currentPreferences, savePreference, setPreference, showPreference } from "./store";
@@ -91,6 +91,22 @@ export function setBarMatchesPage(on: boolean) {
   setPreference("barMatchesPage", on);
   countUsage(on ? "bar_matches_page_turned_on" : "bar_matches_page_turned_off");
 }
+const BAR_TINT_USAGE: Record<BarTint, "bar_tint_whole_bar" | "bar_tint_new_tab_button" | "bar_tint_none"> = {
+  bar: "bar_tint_whole_bar",
+  plus: "bar_tint_new_tab_button",
+  none: "bar_tint_none",
+};
+
+export function setBarTint(choice: BarTint) {
+  if (currentPreferences().barTint === choice) return;
+  setPreference("barTint", choice);
+  countPublicUsage(BAR_TINT_USAGE[choice]);
+}
+export function setTintsNewTabMenu(on: boolean) {
+  if (currentPreferences().tintsNewTabMenu === on) return;
+  setPreference("tintsNewTabMenu", on);
+  countPublicUsage(on ? "tint_new_tab_menu_turned_on" : "tint_new_tab_menu_turned_off");
+}
 export const setInterfaceStyle = (choice: InterfaceStyleChoice) => setPreference("interfaceStyle", choice);
 export const setSchemeChoice = (choice: SchemeChoice) => setPreference("schemeChoice", choice);
 export const setPageBorder = (on: boolean) => setPreference("pageBorder", on);
@@ -99,30 +115,26 @@ export const setKeepsPlaying = (on: boolean) => setPreference("keepsPlaying", on
 export const setMiniPlayer = (on: boolean) => setPreference("miniPlayer", on);
 export const setMiniPlayerEverySpace = (on: boolean) => setPreference("miniPlayerEverySpace", on);
 export const setMediaSkipSeconds = (seconds: MediaSkipSeconds) => setPreference("mediaSkipSeconds", seconds);
-export const setPageCornerRadius = (radius: number) => setPreference("pageCornerRadius", clampPageCornerRadius(radius));
+const preferenceStore = <K extends "glassClarity" | "pageCornerRadius">(name: K, saved: () => void = () => undefined) => ({
+  read: () => currentPreferences()[name],
+  show: (value: Preferences[K]) => showPreference(name, value),
+  save: (value: Preferences[K]) => {
+    savePreference(name, value);
+    saved();
+  },
+});
 
-let clarityAtDragStart: number | null = null;
+const cornerRadius = draggedSetting(preferenceStore("pageCornerRadius"), clampPageCornerRadius);
 
-export function beginGlassClarityDrag() {
-  clarityAtDragStart ??= currentPreferences().glassClarity;
-}
+export const beginPageCornerRadiusDrag = cornerRadius.begin;
+export const setPageCornerRadius = (radius: number) => cornerRadius.change(radius);
+export const settlePageCornerRadius = cornerRadius.settle;
 
-export function setGlassClarity(clarity: number, settled = clarityAtDragStart === null) {
-  const next = clampGlassClarity(clarity);
-  if (!settled) {
-    beginGlassClarityDrag();
-    return showPreference("glassClarity", next);
-  }
-  const start = clarityAtDragStart ?? currentPreferences().glassClarity;
-  clarityAtDragStart = null;
-  if (next === start) return showPreference("glassClarity", next);
-  savePreference("glassClarity", next);
-  countUsage("glass_clarity_changed");
-}
+const glassClarity = draggedSetting(preferenceStore("glassClarity", () => countUsage("glass_clarity_changed")), clampGlassClarity);
 
-export function settleGlassClarity() {
-  if (clarityAtDragStart !== null) setGlassClarity(currentPreferences().glassClarity, true);
-}
+export const beginGlassClarityDrag = glassClarity.begin;
+export const setGlassClarity = (clarity: number, settled?: boolean) => glassClarity.change(clarity, settled);
+export const settleGlassClarity = glassClarity.settle;
 
 export const setArchiveInterval = (interval: AutoArchiveInterval) => setAutoArchiveInterval(interval);
 
@@ -157,8 +169,7 @@ export async function updateLists(): Promise<boolean> {
 }
 
 export async function updateListsFromButton() {
-  if (await updateLists()) haptics.error();
-  else haptics.success();
+  haptic((await updateLists()) ? "error" : "success");
 }
 
 const listRefusal = (error: unknown): string =>
@@ -173,16 +184,17 @@ export async function addList(url: string): Promise<string | null> {
   }
   const state = await settled(() => blocking.state(), null);
   if (state) useBlocking.setState({ state });
-  if (refusal) haptics.error();
-  else haptics.success();
+  haptic(refusal ? "error" : "success");
   return refusal;
 }
+
+const myFiltersOutcome = (result: MyFiltersResult | null) => (result === null || result.isTooLarge ? "error" : result.skippedCount > 0 ? "warning" : "success");
 
 export async function applyMyFilters(text: string) {
   const result = await settled(() => blocking.setMyFilters(text), null);
   const state = await settled(() => blocking.state(), null);
   if (state) useBlocking.setState({ state });
-  haptics.success();
+  haptic(myFiltersOutcome(result));
   return result;
 }
 
@@ -197,13 +209,20 @@ function clearsByTime(): boolean {
 export async function clearBrowsingData(choice: ClearChoice, range: ClearRange) {
   if (choice.history) {
     const since = clearSince(range, Date.now());
-    history().clear(since);
-    forgetHiddenHistory(since);
+    clearHistory(since);
     await settled(() => pages.forgetNightShadeVerdicts(since), undefined);
   }
   const kinds = websiteDataKinds(choice);
-  if (kinds.length) await settled(() => pages.clearWebsiteData(kinds, clearSince(range, Date.now())), undefined);
+  const cleared = !kinds.length || await settled(async () => {
+    await pages.clearWebsiteData(kinds, clearSince(range, Date.now()));
+    return true;
+  }, false);
   if (choice.archive && range === "allTime") clearArchivedTabs();
+  if (!cleared) {
+    showToast({ title: "Could Not Clear Website Data", icon: "warning", outcome: "error" });
+    return;
+  }
+  haptic("success");
   showToast({ title: CLEARED_TOAST, detail: clearedDetail(choice, range, clearsByTime()), icon: "checkmark" });
 }
 

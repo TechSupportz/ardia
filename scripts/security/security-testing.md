@@ -51,8 +51,9 @@ Counted per file.
 **`page_script.js`, parsed the same way:**
 - listeners: `addEventListener` called as a member, optionally, as the global `addEventListener(…)`, or through an
   alias bound as above (for example `const { addEventListener: listen } = EventTarget.prototype`), called directly, with
-  `.call`, or with `apply(alias, target, [name, …])`/`Reflect.apply`. A literal event name gets its own row; every call,
-  computed names included, counts toward the pinned total.
+  `.call`, or with `apply(alias, target, [name, …])`/`Reflect.apply`. A literal event name gets its own row.
+  The table counts aliases destructured from object arguments separately, whether the caller passes the object
+  inline or through a variable. Both counts include computed names.
 - messages: calls to a function named `send` or `post`, or to an alias of one bound as above, including a property of
   a locally declared object (`const bridge = { publish: send }; bridge.publish(…)`). A literal kind (string or template
   literal without substitutions) gets its own row; every call counts toward the pinned total.
@@ -70,8 +71,8 @@ resolved, and destructured aliases and computed names in these scripts are not g
 WebKit script message handlers (`method(userContentController:didReceiveScriptMessage:…)` or the same selector in
 `sel!(…)`), of URL scheme handlers (`webView:startURLSchemeTask:`) and of `ExternalPaths`/`ExternalItems` (files, links
 and text dropped or pasted from another app); a row per `impl Adapter for <Type>` sync adapter; and per area, a count
-of the control socket's `MethodSpec` entries in `control_protocol.rs` and its `SocketMethod` table entries in
-`control_ops/` (by the area before the first dot of `name`). Other Rust entry points (plugin channel
+of the control socket's `MethodSpec` entries in `control_protocol.rs` and its `SocketMethod` table
+entries in `control_ops/` (by the area before the first dot of the method name). Other Rust entry points (plugin channel
 methods, page message kinds inside a handler, Apple Events) need a hand-kept row.
 
 **Other tables, by pattern:** `ShellEvents.Channel` cases, exported sync adapters, `case "…":` in the plugin channel,

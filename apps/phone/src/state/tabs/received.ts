@@ -42,6 +42,33 @@ export function receiveTabs(
   return { change: { data: next, put: unique, remove: [], endedPages: [] }, opened };
 }
 
+export type SharedTab = { key: string; url: string; title: string; profileSyncId: string | null };
+
+export function addSharedTab(
+  data: TabsData,
+  shared: SharedTab,
+  known: ReadonlySet<string>,
+  now: number,
+  id: string,
+): { change: TabsChange; tab: BrowserTab } | null {
+  if (known.has(shared.key) || !isSyncableUrl(shared.url)) return null;
+  if ([...data.open, ...(data.archive ?? [])].some((tab) => tab.receivedKey === shared.key)) return null;
+  return openTab(
+    data,
+    {
+      url: shared.url,
+      title: shared.title,
+      origin: "share",
+      isPrivate: false,
+      selecting: false,
+      profileSyncId: shared.profileSyncId,
+      received: { key: shared.key, fromDevice: null },
+    },
+    now,
+    id,
+  );
+}
+
 export function historyCuts(removal: HistoryCut): { urls: readonly string[]; profileSyncId: string | null }[] {
   const cuts = [{ urls: removal.urls, profileSyncId: removal.profileSyncId }];
   if (removal.includesUnassigned && removal.profileSyncId !== null) cuts.push({ urls: removal.urls, profileSyncId: null });

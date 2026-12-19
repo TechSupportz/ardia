@@ -6,6 +6,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 string_enum!(WindowKind {
     Main = "main",
@@ -117,6 +118,13 @@ pub struct Toast {
     pub expires_at: Option<Millis>,
 }
 
+pub const TOAST_ACTION_MS: i64 = 4_000;
+static NEXT_TOAST: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_toast_id() -> u64 {
+    NEXT_TOAST.fetch_add(1, Ordering::Relaxed)
+}
+
 pub const MAX_TOASTS: usize = 3;
 pub const NEW_TAB_TOAST_ACTION: &str = "showNewTab:";
 pub const UNDO_CLEAR_TOAST_ACTION: &str = "undoClearTabs";
@@ -151,6 +159,7 @@ pub struct WindowChrome {
     pub selection: Vec<TabId>,
     pub selection_anchor: Option<TabId>,
     pub popover: Option<Popover>,
+    pub popover_generation: u64,
     pub command_bar: CommandBarState,
     pub peek: Option<PeekCard>,
     pub toasts: VecDeque<Toast>,
@@ -247,6 +256,15 @@ pub struct BrowserWindow {
 pub struct EmptiedProfile {
     pub profile_id: ProfileId,
     pub window_id: WindowId,
+}
+
+pub const LAST_WINDOW_PLACEMENT: &str = "lastWindowPlacement";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlacement {
+    pub frame: Frame,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 pub const LEGACY_WINDOW_KEYS: [&str; 3] = ["incognito", "sidebarOpen", "chromeWindow"];

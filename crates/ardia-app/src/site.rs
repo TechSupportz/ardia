@@ -14,7 +14,7 @@ use ardia_ui::site::model::{
     SecurityView, SelectionRect, SettingValue, SiteSettings,
 };
 use ardia_ui::site::{SiteAnswer, SitePage, SitePanel};
-use ardia_ui::{Confirmation, UiHost as _};
+use ardia_ui::{Confirmation, HostCommand, UiHost as _};
 use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
@@ -48,7 +48,7 @@ pub(crate) fn site_clear_note(outcome: Option<&Value>) -> (String, bool) {
             ),
             true,
         ),
-        (Some(_), true) => ("Cleared site data".to_owned(), true),
+        (_, true) => ("Cleared site data".to_owned(), true),
         (Some(count), false) if count > 0 => (
             format!(
                 "Cleared {count} cookie{}, but some site data couldn't be cleared",
@@ -501,7 +501,11 @@ impl AppCoordinator {
             return false;
         }
         ardia_telemetry::counts::count("notification_requests_auto_denied");
-        self.resolve_permission(request.id.clone(), PermissionResult::Deny, true);
+        self.send(HostCommand::ResolvePermission {
+            request: request.id.clone(),
+            result: PermissionResult::Deny,
+            remember: true,
+        });
         true
     }
 
@@ -633,8 +637,17 @@ impl AppCoordinator {
             let Some(me) = me.upgrade() else {
                 return;
             };
-            let reply = me.clear_one_site(engine, dir, carry_profile, origin.clone());
-            let outcome = reply.await.ok().and_then(Result::ok);
+            let container = current.container_id.as_ref().map(ToString::to_string);
+            let outcome = me
+                .clear_site_of(
+                    engine,
+                    &current.profile_id,
+                    container.as_deref(),
+                    dir,
+                    carry_profile,
+                    &origin,
+                )
+                .await;
             let (note, _) = site_clear_note(outcome.as_ref());
             let still_there = me
                 .store
@@ -642,10 +655,56 @@ impl AppCoordinator {
                 .tab(tab.as_str())
                 .is_some_and(|now| model::site_origin(&now.url).as_deref() == Some(&origin));
             if still_there {
-                me.reload(tab.clone(), false);
+                me.send(HostCommand::Reload(tab.clone(), false));
                 me.note_site_cleared(&tab, note);
             }
         });
+    }
+
+    pub(crate) async fn clear_site_of(
+        &self,
+        engine: Arc<dyn ardia_engine::BrowserEngine>,
+        profile: &ardia_state::ProfileId,
+        container: Option<&str>,
+        dir: String,
+        carry_profile: String,
+        origin: &str,
+    ) -> Option<Value> {
+        let cleared = match container {
+            Some(container) => {
+                let engine_profile = self.engine_profile(profile)?;
+                engine
+                    .clear_container(
+                        engine_profile,
+                        container,
+                        &[
+                            ardia_engine::BrowsingDataKind::SiteData,
+                            ardia_engine::BrowsingDataKind::Cache,
+                        ],
+                        None,
+                        Some(origin),
+                    )
+                    .await
+                    .map(|()| serde_json::json!({ "storage": true }))
+            }
+            None => self
+                .clear_one_site(
+                    engine,
+                    dir,
+                    carry_profile,
+                    origin.to_owned(),
+                    crate::webkit::site_data::SiteReach::OwnStorage,
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ardia_engine::EngineError::failed(
+                        "the site data clear didn't finish",
+                    ))
+                }),
+        };
+        cleared
+            .map_err(|problem| log::warn!("site data for {origin} wasn't cleared: {problem}"))
+            .ok()
     }
 
     pub(crate) fn note_site_cleared(&self, tab: &TabId, note: String) {
@@ -1035,15 +1094,15 @@ impl AppCoordinator {
             }
             return;
         }
-        self.resolve_permission(
-            request_id.to_owned(),
-            if open {
+        self.send(HostCommand::ResolvePermission {
+            request: request_id.to_owned(),
+            result: if open {
                 PermissionResult::Accept
             } else {
                 PermissionResult::Deny
             },
             remember,
-        );
+        });
     }
 }
 
@@ -1625,16 +1684,12 @@ mod tests {
         use ardia_engine::{BrowserEngine, MockBrowserEngine};
         use ardia_state::actions::Action;
         use ardia_state::ids::IdGen;
-        use ardia_state::persistence::session::{LoadOptions, SessionData};
+
         use ardia_state::windows::WindowKind;
-        use ardia_state::{BrowserState, BrowserStore};
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("site-s6"),
-        ));
+
+        let store = Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(
+            "site-s6",
+        )));
         let mock = Arc::new(MockBrowserEngine::started());
         let engine: Arc<dyn BrowserEngine> = mock.clone();
         let app = AppCoordinator::new(

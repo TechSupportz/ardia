@@ -1,6 +1,6 @@
 import type { PageNavigationState, PageState } from "./pageTypes";
 
-type NativeState = Omit<PageNavigationState, "url"> & { url?: string | null } & Partial<Omit<PageState, keyof PageNavigationState>>;
+export type NativeState = Omit<PageNavigationState, "url"> & { url?: string | null } & Partial<Omit<PageState, keyof PageNavigationState>>;
 
 export const normalizeState = (state: NativeState, isPrivate: boolean): PageState => ({
   url: state.url ?? null,
@@ -21,5 +21,6 @@ export const normalizeState = (state: NativeState, isPrivate: boolean): PageStat
   blockedRequests: state.blockedRequests ?? 0,
   isLive: state.isLive ?? true,
   isPrivate: state.isPrivate ?? isPrivate,
+  ...(typeof state.navigationGeneration === "number" ? { navigationGeneration: state.navigationGeneration } : {}),
   ...(typeof state.document === "number" ? { document: state.document } : {}),
 });

@@ -1,5 +1,6 @@
-import { Platform, StyleSheet } from "react-native";
-import { FLOATING_BAR_PLACE } from "../../lib/deckGeometry";
+import { Dimensions, Platform, StyleSheet } from "react-native";
+import { barInsetsFor } from "../../lib/barInsets";
+import { FLOATING_BAR_PLACE, settlePhoneBarEdge } from "../../lib/deckGeometry";
 import { withAlpha } from "../../lib/color";
 import { IPHONE_MENU_SIZES } from "../../lib/menuPlace";
 import { neutralFills } from "./paletteTokens";
@@ -18,20 +19,24 @@ export const controlSize = { bar: FLOATING_BAR_PLACE.control, hitTarget: Platfor
 export const stroke = { chrome: 0.5, hairline: StyleSheet.hairlineWidth, field: 1 } as const;
 
 export const press = {
-  textOpacity: 0.35,
+  textOpacity: 0.3,
   iconOpacity: 0.35,
   filledOpacity: 0.8,
   disabledOpacity: 0.4,
-  textScale: 0.97,
-  iconScale: 0.93,
-  filledScale: 0.97,
-  glyphScale: 0.94,
+  textScale: 1,
+  iconScale: 1,
+  filledScale: 1,
+  glyphScale: 1,
+  filledDarken: "rgba(0,0,0,0.12)",
+  filledLightenDark: "rgba(255,255,255,0.14)",
 } as const;
 
 
 const IOS_DARK_SURFACE = "#2C2C2E";
 
 const rowPress = { light: "rgba(0,0,0,0.06)", dark: "rgba(255,255,255,0.1)" };
+
+const rowPressedTint = { light: "rgba(116,116,128,0.34)", dark: "rgba(255,255,255,0.13)" };
 
 export const toggleLayout = { width: 51, height: 31, knob: 27, inset: 2 } as const;
 
@@ -81,7 +86,7 @@ const lightRoles = {
   appSurface: neutralFills.light.appSurface as string,
   groupedBackground: neutralFills.light.groupedBackground as string,
   groupedCell: neutralFills.light.groupedCell as string,
-  rowPressed: rowPress.light,
+  rowPressed: rowPressedTint.light,
   secondaryFill: "rgba(120,120,128,0.16)",
   switchOff: "rgba(120,120,128,0.16)",
 };
@@ -132,7 +137,7 @@ const darkRoles: ColorRoles = {
   appSurface: neutralFills.dark.appSurface,
   groupedBackground: neutralFills.dark.groupedBackground,
   groupedCell: neutralFills.dark.groupedCell,
-  rowPressed: rowPress.dark,
+  rowPressed: rowPressedTint.dark,
   secondaryFill: "rgba(120,120,128,0.32)",
   switchOff: "rgba(120,120,128,0.32)",
 };
@@ -163,7 +168,9 @@ export const pageMenuInk = {
   dark: { sheet: "#000000", group: "#171717", rowPressed: "rgba(120,120,128,0.36)" },
 } as const;
 
-export const toastLayout = { radius: shape.card, minHeight: 52, verticalPadding: 9, leadingPadding: 12, trailingPadding: 10, gap: 10, tile: 26, iconSize: 15, textGap: 1, buttonHeight: 30, buttonVerticalPadding: 5, buttonPadding: 12, barClearance: 64, shadowRadius: 18, shadowY: 4 } as const;
+const TOAST_INSET = 12;
+const TOAST_HEIGHT = 52;
+export const toastLayout = { radius: shape.card, minHeight: TOAST_HEIGHT, inset: TOAST_INSET, verticalPadding: TOAST_INSET, leadingPadding: TOAST_INSET, trailingPadding: TOAST_INSET, gap: 10, tile: TOAST_HEIGHT - 2 * TOAST_INSET, iconSize: 15, textGap: 1, buttonHeight: TOAST_HEIGHT - 2 * TOAST_INSET, buttonVerticalPadding: 5, buttonPadding: 12, barClearance: 64, shadowRadius: 18, shadowY: 4 } as const;
 
 export const pageInk = { findError: "#C93333" } as const;
 
@@ -207,7 +214,7 @@ export const settingsLayout = {
 } as const;
 
 export const themeEditorLayout = {
-  pad: 232,
+  pad: 184,
   padWedges: 90,
   knob: 30,
   knobHitSlop: 10,
@@ -223,7 +230,7 @@ export const themeEditorLayout = {
   dialNotch: 45,
   dialHand: 2,
   dialHub: 6,
-  preview: 150,
+  preview: 104,
   stepper: 32,
   accessibilityStep: 0.1,
   accessibilityTurn: 1 / 24,
@@ -401,10 +408,16 @@ export const archiveCardLayout = { radius: 16, tile: 28, maxWidth: 520, aboveBar
 
 export const onboardingArt = { appIcon: 60, linkCardWidth: 210, linkCardRadius: shape.card, stripHeight: 64, arrowLift: 26, arrowGlyph: 22, wordsVertical: 10, sheetRadius: 38 } as const;
 
+const screen = Dimensions.get("screen");
+
+export const phoneBarInsets = Platform.OS === "ios" ? barInsetsFor(screen.width, screen.height, FLOATING_BAR_PLACE.control) : { edge: FLOATING_BAR_PLACE.bottomGap, bottom: FLOATING_BAR_PLACE.bottomGap, gap: FLOATING_BAR_PLACE.gap, displayCorner: null };
+
+if (Platform.OS === "ios") settlePhoneBarEdge(phoneBarInsets.edge, !Platform.isPad, phoneBarInsets.bottom);
+
 export const floatingBarLayout = {
   control: FLOATING_BAR_PLACE.control,
-  gap: FLOATING_BAR_PLACE.gap,
-  bottomGap: FLOATING_BAR_PLACE.bottomGap,
+  gap: phoneBarInsets.gap,
+  bottomGap: phoneBarInsets.bottom,
   glyph: 19,
   menuGlyph: 17,
   menuSymbol: 23.3,
@@ -412,6 +425,11 @@ export const floatingBarLayout = {
   addressLead: 13,
   addressSpacing: 6,
   siteIcon: 16,
+  searchSymbol: 17,
+  tabCount: 21,
+  tabCountStroke: 1.75,
+  tabCountCorner: 6,
+  tabCountText: 12,
   hostText: 15,
   maxTextScale: 1.35,
 } as const;
@@ -454,6 +472,7 @@ export const startLayout = {
 } as const;
 
 export const deckChromeLayout = {
+  edge: 16,
   headerCircle: 44,
   headerCenter: 26,
   headerSide: 12,
@@ -464,12 +483,15 @@ export const deckChromeLayout = {
   pillSpacing: 8,
   pillSpecs: 20,
   barCircle: controlSize.bar,
-  barGap: 8,
-  searchLead: 13,
+  barSide: Platform.OS === "ios" ? phoneBarInsets.edge : 16,
+  barGap: Platform.OS === "ios" ? phoneBarInsets.gap : 8,
+  searchLead: floatingBarLayout.addressLead,
   searchTrail: 16,
   searchTrailFilled: 8,
-  searchSpacing: 8,
-  searchGlyph: 16.8,
+  searchSpacing: floatingBarLayout.addressSpacing,
+  searchGlyph: floatingBarLayout.siteIcon,
+  searchText: floatingBarLayout.hostText,
+  searchMaxTextScale: floatingBarLayout.maxTextScale,
   incognitoEyes: 30,
   clearHit: 32,
   archiveCenter: 78.5,
@@ -495,7 +517,7 @@ export const startInk = {
   dark: { pageDot: "rgba(255,255,255,0.32)", badgeInk: "#FFFFFF" },
 } as const;
 
-export const chromeLayout = { edge: stroke.chrome, shadowRadius: 10, shadowY: 2, barSideInset: 24, barCastsShadow: true } as const;
+export const chromeLayout = { edge: stroke.chrome, shadowRadius: 10, shadowY: 2, barSideInset: Platform.OS === "ios" ? phoneBarInsets.edge : 24, barCastsShadow: true } as const;
 
 export const chromeInk = {
   light: { surface: "#FFFFFF", edge: "rgba(0,0,0,0.12)", shadow: "rgba(0,0,0,0.12)", foreground: "rgba(14,15,16,0.9)", secondary: "rgba(0,0,0,0.5)", notSecure: lightRoles.destructive },
@@ -674,7 +696,7 @@ const appIconElevation = { y: 4, blur: 20, light: "rgba(0,0,0,0.12)", dark: "rgb
 export const appIconLayout = {
   maxScale: 1.4,
   corner: 0.225,
-  fill: "#F8F3E1",
+  fill: "#E8F1FA",
   shadow: cssShadowOf(appIconElevation, false),
   about: 72,
   welcome: 104,
@@ -736,9 +758,9 @@ export const loadWashLayout = {
 } as const;
 
 export const logoInk = {
-  sun: ["#FFCB45", "#F5A812"],
-  backHill: ["#8DAF63", "#5E7D3E"],
-  frontHill: ["#17604B", "#063528"],
+  sun: ["#FCE093", "#EAB347"],
+  backHill: ["#DFEDFA", "#91B9D9"],
+  frontHill: ["#225266", "#0E2733"],
   outline: "#FFFFFF",
 } as const;
 

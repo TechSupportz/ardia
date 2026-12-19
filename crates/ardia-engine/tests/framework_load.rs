@@ -129,6 +129,7 @@ mod mac {
                     url: "https://ardia.dev".into(),
                     profile,
                     foreground: true,
+                    container: None,
                 },
             ) == Err(EngineError::NotStarted),
             "a tab opened before Chromium started",

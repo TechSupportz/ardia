@@ -6,6 +6,7 @@ use serde_json::Value;
 pub mod documents;
 pub mod github;
 pub mod github_session;
+pub mod query;
 
 pub const MAX_KNOWN: usize = 600;
 pub const MAX_COMPLETED: usize = 20;
@@ -144,6 +145,8 @@ pub struct LiveFolder {
     pub sources: Vec<LiveSourceId>,
     #[serde(default)]
     pub filters: LiveFilters,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub query: String,
     #[serde(default = "yes")]
     pub group_stacks: bool,
     #[serde(default = "yes")]
@@ -564,12 +567,50 @@ pub enum FolderRow {
     },
 }
 
+fn stack_home_sections(items: &[LiveItem]) -> HashMap<&str, PullRequestSection> {
+    let mut bottoms: HashMap<&str, (u32, PullRequestSection)> = HashMap::new();
+    for it in items {
+        let Some(stack) = it.pr.as_ref().and_then(|p| p.stack.as_ref()) else {
+            continue;
+        };
+        let section = it.section_or_authored();
+        bottoms
+            .entry(stack.id.as_str())
+            .and_modify(|bottom| {
+                if stack.position < bottom.0 {
+                    *bottom = (stack.position, section);
+                }
+            })
+            .or_insert((stack.position, section));
+    }
+    bottoms
+        .into_iter()
+        .map(|(id, (_, section))| (id, section))
+        .collect()
+}
+
+fn listed_section(
+    it: &LiveItem,
+    stack_homes: &HashMap<&str, PullRequestSection>,
+) -> PullRequestSection {
+    it.pr
+        .as_ref()
+        .and_then(|p| p.stack.as_ref())
+        .and_then(|stack| stack_homes.get(stack.id.as_str()).copied())
+        .unwrap_or_else(|| it.section_or_authored())
+}
+
 pub fn folder_rows(
     folder: &LiveFolder,
     items: &[LiveItem],
     show_all: &BTreeMap<String, bool>,
     page: usize,
 ) -> Vec<FolderRow> {
+    let stack_homes = if folder.group_stacks && folder.kind == LiveFolderKind::PullRequests {
+        stack_home_sections(items)
+    } else {
+        HashMap::new()
+    };
     let sections: Vec<(&str, Option<&str>, Vec<&LiveItem>)> = match folder.kind {
         LiveFolderKind::PullRequests => [
             PullRequestSection::Authored,
@@ -583,7 +624,7 @@ pub fn folder_rows(
                 s.title(),
                 items
                     .iter()
-                    .filter(|it| it.section_or_authored() == s)
+                    .filter(|it| listed_section(it, &stack_homes) == s)
                     .collect(),
             )
         })
@@ -722,6 +763,7 @@ impl LiveState {
             collapsed: false,
             sources: sources.unwrap_or_else(|| vec![kind.default_source()]),
             filters: LiveFilters::default(),
+            query: String::new(),
             group_stacks: true,
             show_completed: true,
             hidden_repos: Vec::new(),
@@ -805,10 +847,6 @@ impl LiveState {
         self.expanded_stacks.insert(stack.to_owned(), expanded);
     }
 
-    pub fn stack_expanded(&self, stack: &str) -> bool {
-        self.expanded_stacks.get(stack).copied() != Some(false)
-    }
-
     pub fn mark_unread(&mut self, folder: &str, item: &str) {
         let unread = self.unread.entry(folder.to_owned()).or_default();
         if !unread.iter().any(|id| id == item) {
@@ -868,7 +906,6 @@ impl LiveState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn apply_fetch(
         &mut self,
         folder: &str,
@@ -1058,18 +1095,7 @@ impl LiveState {
         let hidden = self.hidden.entry(folder.to_owned()).or_default();
         hidden.retain(|it| !ids.contains(&it.id));
         hidden.extend(hiding);
-        if let Some(items) = self.items.get_mut(folder) {
-            items.retain(|it| !ids.contains(&it.id));
-        }
-        if let Some(unread) = self.unread.get_mut(folder) {
-            unread.retain(|id| !ids.contains(id));
-        }
-        if let Some(completing) = self.completing.get_mut(folder) {
-            completing.retain(|id| !ids.contains(id));
-        }
-        if let Some(completed) = self.completed.get_mut(folder) {
-            completed.retain(|c| !ids.contains(&c.item.id));
-        }
+        self.unlist(folder, &ids);
     }
 
     pub fn hide_stack(&mut self, folder: &str, stack: &str) {
@@ -1163,8 +1189,11 @@ impl LiveState {
             .unwrap_or_default();
         let in_hidden_repo =
             |it: &LiveItem| hidden_repos.contains(&repo_key(it).unwrap_or_default());
-        let (repo, back): (Vec<LiveItem>, Vec<LiveItem>) =
+        let (repo, mut back): (Vec<LiveItem>, Vec<LiveItem>) =
             hidden.into_iter().partition(|it| in_hidden_repo(it));
+        if let Some(shown) = self.folders.get(folder).map(LiveFolder::shown) {
+            back.retain(shown);
+        }
         self.items
             .entry(folder.to_owned())
             .or_default()
@@ -1497,6 +1526,10 @@ pub enum LiveCommand {
         folder: String,
         show: bool,
     },
+    SetQuery {
+        folder: String,
+        query: String,
+    },
     ShowAllIn {
         folder: String,
         section: String,
@@ -1631,6 +1664,7 @@ impl LiveState {
             } => self.set_repo_hidden(&folder, &repo, hidden),
             LiveCommand::ShowAllRepos { folder } => self.show_all_repos(&folder),
             LiveCommand::SetShowNewRepos { folder, show } => self.set_show_new_repos(&folder, show),
+            LiveCommand::SetQuery { folder, query } => self.set_query(&folder, &query),
             LiveCommand::ShowAllIn { folder, section } => self.show_all_in(&folder, &section),
             LiveCommand::ToggleStack { stack } => self.toggle_stack(&stack),
             LiveCommand::Arrange { placed } => {
@@ -1649,20 +1683,6 @@ impl LiveState {
         }
         true
     }
-}
-
-pub fn folder_icon(folder: &LiveFolder) -> (&'static str, Option<String>) {
-    let site = folder
-        .sources
-        .first()
-        .copied()
-        .unwrap_or(LiveSourceId::Github)
-        .site();
-    let icon = folder.icon.clone().or_else(|| {
-        (folder.sources.len() > 1 && folder.kind == LiveFolderKind::Documents)
-            .then(|| "symbol:doc.text".to_owned())
-    });
-    (site, icon)
 }
 
 #[cfg(test)]

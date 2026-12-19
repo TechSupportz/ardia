@@ -3,7 +3,7 @@ import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from
 import { APP_ICON_COPY, APP_ICON_STYLE_NAMES, appIconAccessibilityLabel, appIconRows, appIconsInStyle, appIconStylesOffered, appIconSummary, nameOf, styleOf, type AppIconStyle } from "../../lib/appIcons";
 import { chooseAppIcon, refreshAppIcon, useAppIcon, useAppIconOffered } from "../../state/settings/appIcon";
 import { popSettings, pushSettings } from "../../state/settings/nav";
-import { appIconPickerLayout, capsule, concentricRadius, controlSize, font, settingsLayout, space, useDesign, usePressStyle, useTheme } from "../ui";
+import { appIconPickerLayout, capsule, concentricRadius, controlSize, font, settingsLayout, space, useDesign, useTheme, Press } from "../ui";
 import { AppIconPicture, appIconPictureCorner } from "../ui/AppIconPicture";
 import { useMaterialRipple } from "../ui/MaterialSurfaces";
 import { useMaterialTheme } from "../ui/materialTheme";
@@ -33,7 +33,7 @@ export function useShownAppIconStyle(): [AppIconStyle, (style: AppIconStyle) => 
   const [picked, setPicked] = useState<AppIconStyle | null>(null);
   const styles = appIconStylesOffered(offered);
   const wanted = picked ?? styleOf(current);
-  return [styles.includes(wanted) ? wanted : (styles[0] ?? "paint"), setPicked, styles];
+  return [styles.includes(wanted) ? wanted : (styles[0] ?? "glass"), setPicked, styles];
 }
 
 export function AppIconPage() {
@@ -121,7 +121,6 @@ function IconChoice({ id, selected, width }: { id: string; selected: boolean; wi
   const formAccent = useContext(SettingsFormColorsContext)?.formAccent ?? theme.formAccent;
   const ring = isMaterial ? scheme.primary : formAccent;
   const label = isMaterial ? scheme.onSurface : theme.label;
-  const pressStyle = usePressStyle("icon", { style: [grid.cell, { width }] });
   const ripple = useMaterialRipple();
   const choiceProps = {
     testID: `appIconChoice:${id}`,
@@ -143,33 +142,28 @@ function IconChoice({ id, selected, width }: { id: string; selected: boolean; wi
   );
   if (isMaterial) {
     return (
-      <Pressable {...choiceProps} style={[grid.cell, { width }]}>
-        {({ pressed }) => (
-          <>
-            <Pressable
-              accessible={false}
-              focusable={false}
-              importantForAccessibility="no-hide-descendants"
-              onPress={choiceProps.onPress}
-              style={[grid.ringBox, grid.rippleClip]}
-              android_ripple={ripple}
-            >
-              {picture}
-              {pressed ? <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: ripple.color }]} /> : null}
-            </Pressable>
-            <View pointerEvents="none" importantForAccessibility="no-hide-descendants" style={grid.titleBox}>
-              {title}
-            </View>
-          </>
-        )}
+      <Pressable {...choiceProps} style={[grid.cell, { width }]} android_ripple={ripple}>
+        <Pressable
+          accessible={false}
+          focusable={false}
+          importantForAccessibility="no-hide-descendants"
+          onPress={choiceProps.onPress}
+          style={[grid.ringBox, grid.rippleClip]}
+          android_ripple={ripple}
+        >
+          {picture}
+        </Pressable>
+        <View pointerEvents="none" importantForAccessibility="no-hide-descendants" style={grid.titleBox}>
+          {title}
+        </View>
       </Pressable>
     );
   }
   return (
-    <Pressable {...choiceProps} style={pressStyle}>
+    <Press kind="icon" {...choiceProps} style={[grid.cell, { width }]}>
       <View style={grid.ringBox}>{picture}</View>
       {title}
-    </Pressable>
+    </Press>
   );
 }
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { bottomBarCollapses } from "../../lib/barCollapse";
 import { siteOrigin } from "../../lib/siteOrigin";
 import { permissionSummary, PERMISSION_NAMES, sortedPermissions } from "../../lib/sitePermissionNames";
@@ -9,15 +9,15 @@ import { setBlockingCategory, setCollapsesBottomBar, setDefaultNightShade, setSw
 import { usePreferences } from "../../state/settings/hooks";
 import { popSettings, pushSettings, type SettingsRoute } from "../../state/settings/nav";
 import { formatNumber } from "../../state/settings/settingsRules";
-import { Dialog, Favicon, font, settingsLayout, settingsTint, Symbol, useDesign, useTheme, type DialogButton } from "../ui";
+import { Dialog, Favicon, font, settingsLayout, settingsTint, Symbol, useDesign, useTheme, type DialogButton, Press } from "../ui";
 import { Divider, Group, NavRow, PickerRow, SettingsPage, ToggleRow } from "./SettingsKit";
 import { useSyncEnabled, useSyncView } from "../../state/sync/hooks";
 import { syncedEngineName } from "../../state/sync/syncRules";
 import { dismissWords } from "../../lib/sharedWords";
 
 export const SWIPE_NAVIGATION = [
-  { id: "anywhere" as const, title: "Anywhere" },
   { id: "screenEdges" as const, title: "Edges" },
+  { id: "anywhere" as const, title: "Anywhere" },
   { id: "disabled" as const, title: "Off" },
 ];
 
@@ -51,15 +51,15 @@ export function SearchEnginePage() {
       <Group>
         {engines.map((engine, index) => (
           <View key={engine.id}>
-            <Pressable
+            <Press kind="row"
               accessibilityRole="radio"
               accessibilityState={{ selected: engine.id === selected }}
               onPress={() => setSearchEngine(engine.id)}
-              style={({ pressed }) => [styles.row, pressed ? { backgroundColor: theme.rowHighlight } : null]}
+              style={styles.row}
             >
               <Text style={[font.body, styles.fill, { color: theme.label }]}>{engine.name}</Text>
               {engine.id === selected ? <Symbol name="checkmark" size={18} color={theme.formAccent} /> : null}
-            </Pressable>
+            </Press>
             {index < engines.length - 1 ? <Divider /> : null}
           </View>
         ))}
@@ -110,13 +110,13 @@ function AllowedSite({ grant, divider }: { grant: SitePermissionGrant; divider: 
   ];
   return (
     <View>
-      <Pressable
+      <Press kind="row"
         testID="allowedSite"
         accessibilityRole="button"
         accessibilityLabel={`${grant.host}, ${summary}`}
         accessibilityHint="Revoke access"
         onPress={() => setAsking(true)}
-        style={({ pressed }) => [styles.row, styles.site, pressed ? { backgroundColor: theme.rowHighlight } : null]}
+        style={[styles.row, styles.site]}
       >
         <Favicon iconUrl={null} pageUrl={grant.origin} size={SITE_FAVICON} />
         <View style={styles.fill}>
@@ -127,7 +127,7 @@ function AllowedSite({ grant, divider }: { grant: SitePermissionGrant; divider: 
             {summary}
           </Text>
         </View>
-      </Pressable>
+      </Press>
       {divider ? <Divider /> : null}
       {asking ? <Dialog title={grant.host} message={`Allowed: ${summary}`} buttons={buttons} onDismiss={() => setAsking(false)} /> : null}
     </View>

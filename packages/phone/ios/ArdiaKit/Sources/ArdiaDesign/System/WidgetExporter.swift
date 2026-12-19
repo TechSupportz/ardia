@@ -1,7 +1,8 @@
-#if canImport(UIKit)
-import ArdiaBrowser
 import ArdiaSync
 import Foundation
+
+#if canImport(UIKit)
+import ArdiaBrowser
 import UIKit
 import WidgetKit
 
@@ -55,14 +56,37 @@ public final class WidgetExporter {
     let targets = sync.devicesThatReceiveTabs(in: profile.syncId).map {
       SystemDevice(id: $0.id, name: $0.name, kind: $0.kind)
     }
+    let shareTargets = Self.shareTargets(sync: sync, selected: profile.syncId)
     return SystemSnapshot(
       isSyncEnabled: true,
       macTabs: macs,
       sendTargets: targets,
       gradient: choice == nil ? profile.theme?.colors ?? [] : [],
       darkGradient: choice == nil ? profile.theme?.darkColors : nil,
-      color: choice ?? profile.color
+      color: choice ?? profile.color,
+      spaces: shareTargets.spaces,
+      macs: shareTargets.macs
     )
+  }
+
+  static func shareTargets(sync: SyncService, selected: String) -> (spaces: [SystemSpace], macs: [SystemMac]) {
+    var receivers: [String: SyncedDevice] = [:]
+    let profiles = SystemSnapshot.shareProfiles(sync.snapshot.profiles, selected: selected) { sync.devicesThatReceiveTabs(in: $0) }
+    let spaces = profiles.map { profile, devices in
+      for device in devices { receivers[device.id] = device }
+      return SystemSpace(
+        id: profile.syncId,
+        name: profile.name,
+        color: profile.color,
+        gradient: profile.theme?.colors,
+        icon: profile.icon,
+        isDefault: profile.isDefault,
+        isSelected: profile.syncId == selected,
+        receivers: devices.map(\.id)
+      )
+    }
+    let selectedReceivers = spaces.first(where: \.isSelected)?.receivers ?? []
+    return (spaces, SystemSnapshot.shareMacs(Array(receivers.values), selectedReceivers: Set(selectedReceivers)))
   }
 
   private func fetchFavicons(for snapshot: SystemSnapshot, into store: SystemStore) {
@@ -113,3 +137,30 @@ nonisolated enum FaviconFetcher {
   }
 }
 #endif
+
+extension SystemSnapshot {
+  static func shareProfiles(
+    _ profiles: [SyncedProfile], selected: String, receiversIn: (String) -> [SyncedDevice]
+  ) -> [(profile: SyncedProfile, receivers: [SyncedDevice])] {
+    let eligible = profiles.compactMap { profile -> (profile: SyncedProfile, receivers: [SyncedDevice])? in
+      let receivers = receiversIn(profile.syncId)
+      return profile.syncId == selected || !receivers.isEmpty ? (profile, receivers) : nil
+    }
+    let first = eligible.prefix(spaceLimit)
+    guard !first.contains(where: { $0.profile.syncId == selected }),
+      let chosen = eligible.dropFirst(spaceLimit).first(where: { $0.profile.syncId == selected })
+    else { return Array(first) }
+    return Array(first.dropLast()) + [chosen]
+  }
+
+  static func shareMacs(_ devices: [SyncedDevice], selectedReceivers: Set<String>) -> [SystemMac] {
+    let preferred = devices.count > macLimit ? selectedReceivers : []
+    return devices
+      .sorted {
+        (preferred.contains($0.id) ? 1 : 0, $0.lastSeen ?? .distantPast, $1.name)
+          > (preferred.contains($1.id) ? 1 : 0, $1.lastSeen ?? .distantPast, $0.name)
+      }
+      .prefix(macLimit)
+      .map { SystemMac(id: $0.id, name: $0.name, kind: $0.kind, lastSeen: $0.lastSeen) }
+  }
+}

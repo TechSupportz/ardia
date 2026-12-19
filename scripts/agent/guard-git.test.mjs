@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { root, shared, worktree, clone, linked, guardOf, verdict, agentDir, quietEnv, rustGit, gitResult, write, commitFile, rustFixture, passingChecks, push, blockMessage, launch, commonOf, meadowScene, meadowCopy, fakeMeadow, brokenFixture, verdictIn, fixtureWithNewerChecksOnMain, stackedFixture, pushBase, startLayer, guardsOff, prePushRun, guardVerdictIn } from "./guard-git-fixtures.mjs";
+import { root, shared, worktree, clone, linked, guardOf, verdict, agentDir, quietEnv, rustGit, gitResult, write, commitFile, rustFixture, passingChecks, push, ownerMain, blockMessage, launch, commonOf, meadowScene, meadowCopy, fakeMeadow, brokenFixture, verdictIn, fixtureWithNewerChecksOnMain, stackedFixture, pushBase, startLayer, guardsOff, prePushRun, guardVerdictIn } from "./guard-git-fixtures.mjs";
 
 test("destructive commands stay blocked in the shared checkout and its subfolders", () => {
   for (const command of [
@@ -283,7 +283,7 @@ test("a push that changes the site's meadow without regenerating its copies is r
   writeFileSync(join(meadowTree, meadowScene), "export const dawn = 2;\n");
   meadowCommit("site: new dawn");
   for (const command of ["git push", "git push -u origin site", "git push origin HEAD:main"]) {
-    assert.equal(meadowVerdict(command).verdict, "blocked", command);
+    assert.equal(meadowVerdict(command, ownerMain.extraEnv).verdict, "blocked", command);
   }
   const { message } = meadowVerdict();
   assert.equal(message.trim().split("\n").length, 1);
@@ -300,7 +300,8 @@ test("a regenerated copy in a working tree the push does not carry still leaves 
 test("a push that regenerates the meadow's copies with the change is allowed", () => {
   meadowCommit("meadow: regenerate");
   assert.equal(meadowVerdict().verdict, "allowed");
-  assert.equal(meadowVerdict("git push origin HEAD:main").verdict, "allowed");
+  assert.equal(meadowVerdict("git push origin HEAD:main").verdict, "blocked");
+  assert.equal(meadowVerdict("git push origin HEAD:main", ownerMain.extraEnv).verdict, "allowed");
 });
 
 test("a hand edit of a generated meadow copy is refused", () => {
@@ -389,7 +390,7 @@ rustGit(conventionsTree, "switch", "-q", "-c", "topic");
 test("a push that adds a stray comment is refused with the convention, the file and how to see it", () => {
   conventionsCommit(helloFile, "export const hello = 1;\n// a note for later\nexport const more = 2;\n");
   for (const command of ["git push", "git push -u origin topic", "git push origin HEAD:main"]) {
-    assert.equal(conventionsVerdict(command).verdict, "blocked", command);
+    assert.equal(conventionsVerdict(command, ownerMain.extraEnv).verdict, "blocked", command);
   }
   const { message } = conventionsVerdict();
   assert.equal(message.trim().split("\n").length, 1);

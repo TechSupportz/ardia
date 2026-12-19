@@ -1,3 +1,4 @@
+import { clampText, fitsUrl, LONGEST_TITLE } from "../../lib/inputLimits.ts";
 import { acceptsPreference, parsePreferences, PREFERENCE_KEYS, type Preferences } from "../settings/preferences.ts";
 import type { VisitTransition } from "../store/browserDatabase.ts";
 import { TAB_ORIGINS, isSyncableUrl, type BrowserTab, type TabOrigin } from "../tabs/tabModels.ts";
@@ -163,10 +164,17 @@ export function planTabs(read: LegacyReadInput, platform: ImportPlatform): TabPl
   return { tabs, selectedId, states, excluded };
 }
 
-export function planVisit(raw: unknown): ImportVisit | "malformed" | "notWeb" {
+export function planVisit(raw: unknown): ImportVisit | "malformed" | "notWeb" | "tooLong" {
   if (!isLegacyVisit(raw)) return "malformed";
   if (!isSyncableUrl(raw.url)) return "notWeb";
-  return { url: raw.url, title: raw.title, visitedAt: raw.visitedAt, profileSyncId: raw.profileSyncId ?? null, transition: importTransition(raw.transition) };
+  if (!fitsUrl(raw.url)) return "tooLong";
+  return {
+    url: raw.url,
+    title: clampText(raw.title, LONGEST_TITLE),
+    visitedAt: raw.visitedAt,
+    profileSyncId: raw.profileSyncId ?? null,
+    transition: importTransition(raw.transition),
+  };
 }
 
 const PREFERENCE_NAMES = new Map<string, keyof Preferences>(Object.entries(PREFERENCE_KEYS).map(([name, key]) => [key, name as keyof Preferences]));

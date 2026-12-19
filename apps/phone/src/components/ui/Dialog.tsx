@@ -1,14 +1,14 @@
 import { useEffect, type ReactNode } from "react";
 import { ActionSheetIOS, BackHandler, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View } from "react-native";
-import Animated, { FadeIn } from "react-native-reanimated";
-import { tabsMotion } from "./motion";
+import Animated, { FadeIn, FadeOut, ReduceMotion } from "react-native-reanimated";
+import { motionTokens, tabsMotion } from "./motion";
 import { Portal } from "./Overlay";
 import { useTheme } from "./theme";
 import { useDesign } from "./design";
 import { MaterialDialog } from "./MaterialSurfaces";
 import { controlSize, dialogLayout, font, smoothCorners, space } from "./tokens";
 import { dismissWords } from "../../lib/sharedWords";
-import { Tappable } from "./pressFeedback";
+import { Press } from "./Press";
 
 export type DialogButton = { title: string; onPress: () => void; destructive?: boolean };
 
@@ -29,7 +29,7 @@ function ClassicDialog({ title, message, buttons, onDismiss, children }: Props) 
   }, [onDismiss]);
   return (
     <Portal>
-      <Animated.View entering={FadeIn.duration(tabsMotion.surfaceFade)} style={StyleSheet.absoluteFill}>
+      <Animated.View entering={FadeIn.duration(tabsMotion.surfaceFade).reduceMotion(ReduceMotion.Never)} exiting={FadeOut.duration(motionTokens.quickFadeMs).reduceMotion(ReduceMotion.Never)} style={StyleSheet.absoluteFill}>
         <Pressable accessibilityLabel="Dismiss" style={[StyleSheet.absoluteFill, { backgroundColor: theme.dialogScrim }]} onPress={onDismiss} />
         <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={styles.center} pointerEvents="box-none">
           <View accessibilityViewIsModal style={[styles.panel, { backgroundColor: theme.panel, shadowColor: theme.trayShadow }]}>
@@ -40,9 +40,9 @@ function ClassicDialog({ title, message, buttons, onDismiss, children }: Props) 
             {children}
             <View style={styles.buttons}>
               {buttons.map((button) => (
-                <Tappable key={button.title} kind="text" label={button.title} onPress={button.onPress} style={styles.button}>
+                <Press key={button.title} kind="text" label={button.title} onPress={button.onPress} style={styles.button}>
                   <Text style={[font.body, styles.buttonText, { color: button.destructive ? theme.destructive : theme.spaceAccentInk }]}>{button.title}</Text>
-                </Tappable>
+                </Press>
               ))}
             </View>
           </View>

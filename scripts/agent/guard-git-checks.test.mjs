@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { quietEnv, rustGit, write, commitFile, rustFixture, checks, passingChecks, markerOf, push, blockMessage, mainMovesOn } from "./guard-git-fixtures.mjs";
+import { quietEnv, rustGit, write, commitFile, rustFixture, checks, passingChecks, markerOf, push, ownerMain, blockMessage, mainMovesOn } from "./guard-git-fixtures.mjs";
 
 test("a push that carries no Rust change needs no checks", () => {
   const { tree } = rustFixture();
@@ -27,7 +27,7 @@ test("a Rust push without a recorded checks run is blocked in every push form", 
     `cd ${tree} && git push`,
     "git status && git push",
   ]) {
-    assert.equal(push(tree, command), "blocked", command);
+    assert.equal(push(tree, command, ownerMain), "blocked", command);
   }
   for (const command of ["git push --dry-run", "git push origin --delete topic", "git push --tags", "git push origin :topic"]) {
     assert.equal(push(tree, command), "allowed", command);
@@ -89,7 +89,7 @@ test("a passing run of fmt, clippy and the touched crates' tests lets the push t
   }
   assert.match(readFileSync(markerOf(tree), "utf8"), /^tested ardia-ui$/m);
   for (const command of ["git push", "git push -u origin topic", "git push origin HEAD:main", `cd ${tree} && git push`]) {
-    assert.equal(push(tree, command), "allowed", command);
+    assert.equal(push(tree, command, ownerMain), "allowed", command);
   }
 });
 
@@ -278,7 +278,8 @@ test("merging origin/main keeps the record: main's Rust changes are CI's, not th
   mainMovesOn(fixture, "merged_main");
   rustGit(tree, "merge", "-q", "--no-edit", "origin/main");
   assert.equal(push(tree, "git push -u origin topic"), "allowed");
-  assert.equal(push(tree, "git push origin HEAD:main"), "allowed");
+  assert.equal(push(tree, "git push origin HEAD:main"), "blocked");
+  assert.equal(push(tree, "git push origin HEAD:main", ownerMain), "allowed");
 });
 
 test("a branch pushed before main moved is judged against main, not its own remote tip", () => {

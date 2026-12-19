@@ -13,6 +13,7 @@ use crate::plugins::official::{
     self as legacy, CANCELLED, Download, Limits, Pinned, discard, snapshot, tree_pinned,
     unpack_pinned,
 };
+pub use crate::plugins::official::{TreeStamp, tree_stamp};
 
 pub const RECEIPTS_FILE: &str = "official.json";
 pub const MAX_RECEIPTS_BYTES: u64 = 64 * 1024;
@@ -113,18 +114,17 @@ pub fn trusted_copy(
     dir: &Path,
 ) -> Option<Arc<Pinned>> {
     let receipt = receipts.get(id)?;
-    if dir.file_name()? != id || !entry(catalog, id)?.trusts(&receipt.sha256) {
+    entry(catalog, id)?;
+    if dir.file_name()? != id {
         return None;
     }
     let pinned = tree_pinned(dir)?;
     (pinned.payload() == receipt.digest).then(|| Arc::new(pinned))
 }
 
-pub fn intact_copy(receipts: &BTreeMap<String, Receipt>, id: &str, dir: &Path) -> bool {
-    receipts.get(id).is_some_and(|receipt| {
-        dir.file_name().is_some_and(|name| name == id)
-            && tree_pinned(dir).is_some_and(|pinned| pinned.payload() == receipt.digest)
-    })
+pub fn intact_receipt(receipt: &Receipt, id: &str, dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| name == id)
+        && tree_pinned(dir).is_some_and(|pinned| pinned.payload() == receipt.digest)
 }
 
 pub fn verified_manifest(
@@ -133,13 +133,22 @@ pub fn verified_manifest(
     id: &str,
     dir: &Path,
 ) -> Option<ManifestV3> {
+    verified_copy(catalog, receipts, id, dir).map(|(manifest, _)| manifest)
+}
+
+pub fn verified_copy(
+    catalog: &[PinEntry],
+    receipts: &BTreeMap<String, Receipt>,
+    id: &str,
+    dir: &Path,
+) -> Option<(ManifestV3, Arc<Pinned>)> {
     let pinned = trusted_copy(catalog, receipts, id, dir)?;
     let text = read_manifest_text(dir)?;
     if !pinned.matches(manifest::MANIFEST_FILE, text.as_bytes()) {
         return None;
     }
     let parsed = manifest::parse(&text).ok()?;
-    (parsed.id == id).then_some(parsed)
+    (parsed.id == id).then_some((parsed, pinned))
 }
 
 pub fn verified(
@@ -271,9 +280,7 @@ fn install_with_scratch(
         .map(|receipt| receipt.version.clone());
     let target = package.root.join(&entry.name);
     let present = std::fs::symlink_metadata(&target).is_ok();
-    if present && previous.is_none() {
-        return Err(FOLDER_TAKEN.into());
-    }
+    let recovering = present && previous.is_none();
     std::fs::create_dir_all(package.root)
         .map_err(|error| format!("the plugins folder couldn't be made ({error})"))?;
     let stage = package
@@ -298,7 +305,14 @@ fn install_with_scratch(
             Ok((parsed, found.pinned))
         });
     let placed = staged.and_then(|(parsed, pinned)| {
-        let parked = if present {
+        let parked = if recovering {
+            if tree_pinned(&target).as_ref() != Some(&pinned) {
+                return Err(FOLDER_TAKEN.into());
+            }
+            package.go_on()?;
+            discard(&stage);
+            None
+        } else if present {
             swap_in(&stage, &target)?
         } else {
             place_first(&stage, &target)?;
@@ -316,7 +330,9 @@ fn install_with_scratch(
         },
     );
     if let Err(problem) = write_receipts(package.data_dir, receipts) {
-        swap_back(&target, parked);
+        if !recovering {
+            swap_back(&target, parked);
+        }
         return Err(problem);
     }
     if let Some(parked) = parked {

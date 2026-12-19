@@ -1,3 +1,5 @@
+import { materialBottomBar } from "../../lib/barPillLayout";
+export { materialBarPill, materialBottomBar } from "../../lib/barPillLayout";
 import type { TextStyle } from "react-native";
 import { Easing as WorkletEasing, withTiming, type AnimationCallback } from "react-native-reanimated";
 import type { MotionCurve } from "@ardia/phone-native";
@@ -26,10 +28,6 @@ export const materialShape = { none: 0, extraSmall: 4, small: 8, medium: 12, lar
 
 export const MATERIAL_SEGMENT_GAP = 2;
 
-export const materialBottomBar = { height: 64, field: 48, inset: 8, pad: 8, edge: 16, gap: 4 } as const;
-
-export const materialBarPill = { height: 36, shadowRoom: 12, maxWidth: 240, sideInset: 14, spacing: 8, siteIcon: 16, collapsedScale: 0.62 } as const;
-
 export const materialSegmentCorners = (index: number, count: number) => {
   const top = index === 0 ? materialShape.largeIncreased : materialShape.extraSmall;
   const bottom = index === count - 1 ? materialShape.largeIncreased : materialShape.extraSmall;
@@ -41,7 +39,6 @@ export const materialSize = {
   iconButton: 40,
   icon: 24,
   dragHandle: { width: 32, height: 4, top: 22 },
-  sheetMaxWidth: 640,
   listItemOneLine: 56,
   listItemTwoLine: 72,
   listInset: 16,

@@ -38,6 +38,7 @@ class SystemSnapshotTest {
         gradient = listOf("#112233", "#445566"),
         darkGradient = listOf("#000000"),
         color = "blue",
+        selectedSpaceId = "personal",
     )
 
     @Test

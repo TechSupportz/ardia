@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { guardPushes } from "./worktree-push.mjs";
 
 export const MARKER = ".ardia-linked-deps.json";
 export const GUARD_FILE = ".pnpmfile.cjs";
@@ -52,6 +53,10 @@ What it does to <worktree>:
     (<cache>/.registry.lock, freed when its holder dies) from its claim until the marker names the new cache, and
     --prune holds it throughout; a build takes the pod lock first and never the other way round.
   - .metadata_never_index goes into the worktree, the cache and ~/ardia-scratch and ~/ardia-wt when they exist.
+  - In a linked git worktree, its own config (extensions.worktreeConfig) gets branch.autoSetupMerge=false and
+    push.default=current, so a branch made from origin/main never tracks it and a bare git push lands on a
+    same-named branch, never main. Its current branch, if not main and tracking main, loses that upstream.
+    The main checkout and its branches are left alone.
 
 --status   says which tree the worktree uses and whether it still matches its install inputs.
 --undo     removes the links, the guard, the marker and the worktree's record; the dependency tree is left alone.
@@ -874,6 +879,7 @@ export function main(argv) {
     for (const problem of status.problems) console.log(`  ${problem}`);
     return status.linked && status.problems.length === 0 ? 0 : 1;
   }
+  guardPushes(worktree);
   setupWorktree(worktree, { ...options, cacheRoot });
   return 0;
 }
