@@ -62,7 +62,7 @@ impl Look {
             self.key
                 .profile
                 .as_ref()
-                .map_or(ProfileColor::Plum.spec().swatch, |profile| {
+                .map_or(ProfileColor::Green.spec().swatch, |profile| {
                     ardia_theme::profile_accent(profile.look())
                 }),
         )
@@ -73,7 +73,7 @@ impl Look {
             .key
             .profile
             .as_ref()
-            .map_or((ProfileColor::Plum, None), |profile| {
+            .map_or((ProfileColor::Green, None), |profile| {
                 (profile.color.preset(), profile.theme.as_ref())
             });
         Theme::for_profile(
@@ -130,6 +130,7 @@ mod tests {
         let host = crate::mock::MockUiHost::fresh();
         let profile = host.store().snapshot().last_active_profile();
         let mut stored = crate::theme_editor::preset_starting_theme(ardia_theme::RgbaColor::WHITE);
+        stored.dark = None;
         stored.mode = ardia_theme::profile_theme::ThemeMode::Dark;
         stored.look.intensity = 0.;
         host.store()

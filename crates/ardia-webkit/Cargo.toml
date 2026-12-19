@@ -14,6 +14,7 @@ ardia-engine.workspace = true
 ardia-telemetry.workspace = true
 ardia-profile.workspace = true
 ardia-content-rules.workspace = true
+ardia-theme.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

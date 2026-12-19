@@ -33,13 +33,14 @@ fn preset(
     id: String,
     color: ardia_theme::ProfileColor,
     selected: bool,
-    edited: Option<gpui::Hsla>,
+    shown: Option<(gpui::Hsla, bool)>,
     p: &Palette,
     click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let edited = edited.filter(|_| selected);
-    let label = preset_label(color, edited.is_some());
-    let fill = edited.unwrap_or_else(|| hsla(color.spec().swatch));
+    let (fill, edited) = shown
+        .filter(|_| selected)
+        .unwrap_or_else(|| (hsla(color.spec().swatch), false));
+    let label = preset_label(color, edited);
     let click = Rc::new(click);
     let mouse = click.clone();
     let ring = p.form_accent;
@@ -82,7 +83,9 @@ impl ThemeEditor {
             Neutral, Pink, Red, Orange, Yellow, Green, Blue, Purple, Plum,
         ];
         let chosen = self.presets.chosen;
-        let edited = (self.start.as_ref() != Some(&self.theme)).then(|| hsla(self.theme.accent()));
+        let edited = self.start.as_ref() != Some(&self.theme);
+        let shown =
+            (edited || chosen != Some(Neutral)).then(|| (hsla(self.theme.accent()), edited));
         let arrow = |key: &'static str, glyph: Icon, title: &'static str, offset: usize| {
             let choose = self.presets.choose.clone();
             let host = self.host.clone();
@@ -130,7 +133,7 @@ impl ThemeEditor {
                             format!("{}{}", self.presets.prefix, color.key()),
                             color,
                             chosen == Some(color),
-                            edited,
+                            shown,
                             &self.p,
                             move |_, window, cx| choose(color, window, cx),
                         )

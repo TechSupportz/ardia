@@ -35,6 +35,21 @@ impl Default for ColorChoice {
     }
 }
 
+pub(crate) fn next_profile_color(profiles: &IndexMap<ProfileId, Arc<Profile>>) -> ProfileColor {
+    let cycle = ProfileColor::NEW_PROFILE_CYCLE;
+    let from = profiles.len() % cycle.len();
+    let taken = |c: &ProfileColor| profiles.values().any(|p| p.color.preset() == *c);
+    cycle
+        .iter()
+        .cycle()
+        .skip(from)
+        .take(cycle.len())
+        .copied()
+        .chain([ProfileColor::Green])
+        .find(|c| !taken(c))
+        .unwrap_or(cycle[from])
+}
+
 impl From<ProfileColor> for ColorChoice {
     fn from(color: ProfileColor) -> Self {
         ColorChoice::Preset(color)

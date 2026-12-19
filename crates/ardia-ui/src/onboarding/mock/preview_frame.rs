@@ -86,7 +86,7 @@ impl PreviewFrame {
                 },
                 inset,
                 Slots {
-                    welcome: Some(nearest_preset(accent)),
+                    welcome: Some(ardia_theme::nearest_preset(accent)),
                     crumb: Some(None),
                     ..slots(BLANK)
                 },

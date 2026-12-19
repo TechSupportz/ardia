@@ -24,20 +24,7 @@ impl Tx<'_> {
                     .any(|left| left == id.as_str())
         });
         let id = reusable.cloned().unwrap_or_else(|| self.ids.profile());
-        let color = color.unwrap_or_else(|| {
-            let cycle = ProfileColor::NEW_PROFILE_CYCLE;
-            let from = self.s.profiles.len() % cycle.len();
-            let taken = |c: &ProfileColor| self.s.profiles.values().any(|p| p.color.preset() == *c);
-            cycle
-                .iter()
-                .cycle()
-                .skip(from)
-                .take(cycle.len())
-                .copied()
-                .chain([ProfileColor::Green])
-                .find(|c| !taken(c))
-                .unwrap_or(cycle[from])
-        });
+        let color = color.unwrap_or_else(|| crate::profiles::next_profile_color(&self.s.profiles));
         let mut profile = Profile::new(id.clone(), name, color, self.now);
         profile.icon = icon;
         Arc::make_mut(&mut self.s.profiles).insert(id.clone(), Arc::new(profile));

@@ -19,6 +19,7 @@ pub use platform::page;
 pub mod page_events;
 pub mod page_file;
 pub mod page_text;
+pub mod page_theme;
 pub mod passkeys;
 pub mod permissions;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
