@@ -250,7 +250,16 @@ impl AppCoordinator {
         }
         if topics.intersects(Topics::SETTINGS) {
             self.post(|coordinator| coordinator.sync_control_server());
-            self.post(|coordinator| coordinator.note_lifecycle_settings());
+            let everywhere = update.state.settings.block_autoplay_everywhere;
+            self.post(move |coordinator| {
+                coordinator
+                    .bridge
+                    .lock()
+                    .media
+                    .autoplay
+                    .set_default(everywhere);
+                coordinator.note_lifecycle_settings();
+            });
             let hides = update.state.settings.hide_toolbar_while_scrolling;
             self.post(move |coordinator| coordinator.sync_page_scroll_direction(hides));
         }
@@ -330,7 +339,9 @@ impl AppCoordinator {
                 .flatten();
             for url in urls {
                 self.require_reconcile();
-                url.run(|(url, batch)| self.open_url_seen(&url, batch, front_incognito.clone()));
+                url.run(|(url, batch)| {
+                    self.open_url_seen(&url, batch, front_incognito.clone(), Default::default())
+                });
             }
             if self.take_dirty() && self.is_started() {
                 self.reconcile_showing_windows_first();

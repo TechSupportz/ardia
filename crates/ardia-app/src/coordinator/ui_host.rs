@@ -359,7 +359,7 @@ impl UiHost for AppCoordinator {
     fn toast_command(&self, command: &str) -> bool {
         if command == ardia_ui::popovers::toast::ENGINE_VIDEO_SETTINGS_ACTION {
             crate::webkit::telemetry::note_engine_mode_video_notice(true);
-            self.effect(ShellEffect::OpenSettings(Some(
+            self.effect(ShellEffect::open_settings(Some(
                 ardia_ui::settings::SettingsDestination::pane(
                     ardia_ui::settings::rows::Pane::General,
                 ),
@@ -1004,18 +1004,12 @@ impl UiHost for AppCoordinator {
         crate::full_screen_menu_bar::shown_over(window)
     }
 
-    #[cfg(target_os = "macos")]
     fn can_exit_page_full_screen(&self, window: &gpui::Window) -> bool {
-        if ardia_ui::window::keeps_key_look() {
-            return true;
-        }
-        crate::full_screen_menu_bar::watch(self);
-        window.is_visible() && crate::full_screen_menu_bar::on_active_space(window)
+        platform::can_exit_page_full_screen(self, window)
     }
 
-    #[cfg(target_os = "macos")]
     fn will_exit_page_full_screen(&self) {
-        self.hold_auto_pip_for_window_exit();
+        platform::will_exit_page_full_screen(self);
     }
 
     fn window_corner(&self, window: &gpui::Window) -> Option<ardia_ui::WindowCorner> {
@@ -1835,10 +1829,7 @@ impl UiHost for AppCoordinator {
 
     fn settings_pane_shown(&self, pane: Option<&'static str>) {
         crate::webui_pages::settings_shown(pane);
-        #[cfg(target_os = "macos")]
-        if pane == Some("general") {
-            crate::updater::prepare_install();
-        }
+        platform::settings_pane_shown(pane);
     }
 
     fn unregister_gpui_window(&self, window_id: WindowId) {

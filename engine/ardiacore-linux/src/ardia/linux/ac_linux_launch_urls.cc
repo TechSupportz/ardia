@@ -8,8 +8,11 @@
 #include "base/command_line.h"
 #include "base/files/file_path.h"
 #include "base/logging.h"
+#include "base/nix/xdg_util.h"
 #include "base/no_destructor.h"
+#include "content/public/browser/child_process_security_policy.h"
 #include "url/gurl.h"
+#include "url/url_constants.h"
 
 namespace ardia {
 
@@ -23,6 +26,13 @@ linux_open_urls::Inbox& Pending() {
 LinuxOpenUrlsSink& Sink() {
   static base::NoDestructor<LinuxOpenUrlsSink> sink;
   return *sink;
+}
+
+bool IsAppUrl(const base::CommandLine& command_line) {
+  const GURL url(command_line.GetSwitchValueASCII("app"));
+  if (url.is_empty() || !url.is_valid()) return false;
+  return url.SchemeIsHTTPOrHTTPS() || url.SchemeIs(url::kFileScheme) ||
+         content::ChildProcessSecurityPolicy::GetInstance()->IsWebSafeScheme(url.GetScheme());
 }
 
 bool& WindowRequested() {
@@ -62,7 +72,12 @@ bool TakeLinuxLaunchUrls(const base::CommandLine& command_line, const std::vecto
     return true;
   }
   if (!linux_open_urls::ShellTakesLaunch(launch)) return false;
-  if (Pending().Add(launch.urls) != launch.urls.size()) {
+  auto activation = linux_open_urls::LinkActivation(
+      command_line.GetSwitchValueNative(base::nix::kXdgActivationTokenSwitch),
+      command_line.GetSwitchValueNative(base::nix::kDesktopStartupIdSwitch),
+      command_line.HasSwitch(ardiacore::kBackgroundSwitch) || command_line.HasSwitch("background") ||
+          command_line.HasSwitch("open-in-background"));
+  if (Pending().Add(launch.urls, std::move(activation)) != launch.urls.size()) {
     LOG(WARNING) << "Ardia dropped links from another app: too many are waiting for a window";
   }
   if (Sink().arrived) Sink().arrived.Run();
@@ -75,11 +90,21 @@ base::CommandLine LinuxLaunchWithoutUrls(const base::CommandLine& command_line) 
   return launch;
 }
 
+base::CommandLine LinuxLaunchForChromium(const base::CommandLine& command_line) {
+  base::CommandLine launch(command_line);
+  launch.RemoveSwitch(linux_open_urls::kAddedNoStartupWindow);
+  const bool background = ardiacore::BackgroundInstance() || launch.HasSwitch(ardiacore::kBackgroundSwitch);
+  if (linux_open_urls::ChromiumOpensWebApp(background, launch.GetSwitchValueASCII("app-id"), IsAppUrl(launch))) {
+    launch.RemoveSwitch("no-startup-window");
+  }
+  return launch;
+}
+
 bool LinuxOpenUrlsPending() {
   return !Pending().empty() || WindowRequested();
 }
 
-std::vector<std::string> TakeLinuxOpenUrls() {
+std::vector<linux_open_urls::LinkBatch> TakeLinuxOpenUrls() {
   return Pending().Take();
 }
 

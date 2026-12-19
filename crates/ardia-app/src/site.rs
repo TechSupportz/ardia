@@ -1,3 +1,5 @@
+mod changes;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -270,27 +272,22 @@ pub fn parse_selection(json: &str) -> Option<PageSelection> {
 }
 
 impl AppCoordinator {
-    fn chooser_for(&self, tab: &TabId) -> Option<DeviceChooser> {
-        self.held_prompts()
-            .into_iter()
-            .rev()
-            .find_map(|event| match event {
-                EngineEvent::DeviceChooser {
-                    tab: Some(engine_tab),
-                    chooser,
-                } if chooser.open && self.state_tab(engine_tab).as_ref() == Some(tab) => {
-                    Some(chooser)
-                }
-                _ => None,
-            })
-    }
-
     pub(crate) fn site_page_for(&self, tab: &TabId) -> Option<SitePage> {
-        let (entries, popups) = {
+        let (entries, popups, device) = {
             let bridge = self.bridge.lock();
+            let device = bridge.tabs.by_left(tab).and_then(|page| {
+                bridge.prompts.held().rev().find_map(|event| match event {
+                    EngineEvent::DeviceChooser {
+                        tab: Some(owner),
+                        chooser,
+                    } if owner == page && chooser.open => Some(device_ask(chooser)),
+                    _ => None,
+                })
+            });
             (
                 bridge.prompts.entries(tab).to_vec(),
                 bridge.prompts.blocked_popups(tab).to_vec(),
+                device,
             )
         };
         let mut page = SitePage::default();
@@ -316,7 +313,7 @@ impl AppCoordinator {
                 PromptEntry::Permission { .. } => {}
             }
         }
-        page.device = self.chooser_for(tab).map(|chooser| device_ask(&chooser));
+        page.device = device;
         page.engine_offer =
             self.engine_offer_of(tab)
                 .map(|offer| ardia_ui::site::model::EngineOfferAsk {
@@ -531,9 +528,11 @@ impl AppCoordinator {
         let (Some(engine), Some((origin, dir))) = (self.engine(), self.origin_and_dir(tab)) else {
             return;
         };
-        let reply = Services::new(engine.as_ref(), &dir)
-            .sites()
-            .set_setting(&origin, kind, value);
+        let reply = self.write_site_setting(
+            Services::new(engine.as_ref(), &dir),
+            &origin,
+            Some((kind, value)),
+        );
         let me = self.weak();
         let tab = tab.clone();
         self.spawn(async move {
@@ -661,52 +660,6 @@ impl AppCoordinator {
         });
     }
 
-    pub(crate) async fn clear_site_of(
-        &self,
-        engine: Arc<dyn ardia_engine::BrowserEngine>,
-        profile: &ardia_state::ProfileId,
-        container: Option<&str>,
-        dir: String,
-        carry_profile: String,
-        origin: &str,
-    ) -> Option<Value> {
-        let cleared = match container {
-            Some(container) => {
-                let engine_profile = self.engine_profile(profile)?;
-                engine
-                    .clear_container(
-                        engine_profile,
-                        container,
-                        &[
-                            ardia_engine::BrowsingDataKind::SiteData,
-                            ardia_engine::BrowsingDataKind::Cache,
-                        ],
-                        None,
-                        Some(origin),
-                    )
-                    .await
-                    .map(|()| serde_json::json!({ "storage": true }))
-            }
-            None => self
-                .clear_one_site(
-                    engine,
-                    dir,
-                    carry_profile,
-                    origin.to_owned(),
-                    crate::webkit::site_data::SiteReach::OwnStorage,
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ardia_engine::EngineError::failed(
-                        "the site data clear didn't finish",
-                    ))
-                }),
-        };
-        cleared
-            .map_err(|problem| log::warn!("site data for {origin} wasn't cleared: {problem}"))
-            .ok()
-    }
-
     pub(crate) fn note_site_cleared(&self, tab: &TabId, note: String) {
         self.store_panel(tab, |panel| panel.cleared = Some(note));
     }
@@ -724,9 +677,11 @@ impl AppCoordinator {
                             .tab(tab.as_str())
                             .and_then(|t| self.service_profile_dir(&t.profile_id)),
                     ) {
-                        let reply = Services::new(engine.as_ref(), &dir)
-                            .sites()
-                            .set_setting(&origin, "popups", "block");
+                        let reply = self.write_site_setting(
+                            Services::new(engine.as_ref(), &dir),
+                            &origin,
+                            Some(("popups", "block")),
+                        );
                         self.spawn(async move {
                             if let Err(problem) = reply.await {
                                 log::warn!("pop-ups weren't blocked: {problem}");
@@ -1761,6 +1716,53 @@ mod tests {
         assert_eq!(selection.rect.height, 4.0);
         assert!(parse_selection("null").is_none());
         assert!(parse_selection(&json!({"text": "", "rect": {}}).to_string()).is_none());
+    }
+
+    #[test]
+    fn site_page_borrows_only_the_latest_open_chooser_for_its_engine_tab() {
+        let world = crate::tab_lifecycle::tests::World::new(2);
+        let tab = &world.hidden[0];
+        let owner = world.engine_tab(tab);
+        let other = world.engine_tab(&world.hidden[1]);
+        let selected = || {
+            world
+                .app
+                .site_page_for(tab)
+                .unwrap()
+                .device
+                .map(|ask| ask.id)
+        };
+        assert_eq!(selected(), None);
+        for (id, page) in [
+            (1, Some(owner)),
+            (2, Some(owner)),
+            (3, Some(other)),
+            (4, None),
+        ] {
+            world
+                .app
+                .bridge
+                .lock()
+                .prompts
+                .hold(EngineEvent::DeviceChooser {
+                    tab: page,
+                    chooser: DeviceChooser {
+                        id,
+                        open: true,
+                        ..Default::default()
+                    },
+                });
+        }
+        assert_eq!(selected(), Some(2));
+        world
+            .app
+            .bridge
+            .lock()
+            .prompts
+            .release(&ardia_engine::PromptKey::DeviceChooser(2));
+        assert_eq!(selected(), Some(1));
+        world.app.drop_tab_held_prompts(owner);
+        assert_eq!(selected(), None);
     }
 
     #[test]

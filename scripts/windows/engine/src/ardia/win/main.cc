@@ -13,8 +13,10 @@
 #include "ardia/core/ac_hooks.h"
 #include "ardia/core/ac_launch_switches.h"
 #include "ardia/desktop/ac_desktop_memory_policy.h"
+#include "chrome/browser/ardia/ac_cli_console_ring.h"
 #include "chrome/browser/ardia/ac_cli_lean_mode.h"
 #include "chrome/browser/ardia/ac_cli_tab_interceptors.h"
+#include "chrome/browser/ardia/ac_cli_visible_tabs.h"
 #include "ardia/win/api.h"
 #include "ardia/win/external_apps.h"
 #include "ardia/win/frame_view.h"
@@ -337,6 +339,9 @@ void AddLaunchSwitches(base::CommandLine* command_line) {
                              ardia_win::launch_features::kFrozenTabMemoryPoll);
   AddFeatures(command_line, switches::kEnableFeatures, "WebContentsDiscard");
   AddDiskCacheSizeSwitch(command_line);
+  if (!command_line->HasSwitch("energy-saver-fps-limit")) {
+    command_line->AppendSwitchASCII("energy-saver-fps-limit", "9001");
+  }
   AddFeatures(command_line, switches::kEnableFeatures,
               ardia_win::launch_features::kV8HighPriorityThreads);
   AddDefaultEnabledFeatures(command_line,
@@ -655,6 +660,7 @@ class MainParts : public ChromeBrowserMainExtraParts {
     NoteLaunchGuard();
     ClaimGuardUntilOwned(kClaimAttempts);
     Host::Get()->Start();
+    ardia::InstallCliConsoleRing();
     ardia::InstallCliNetworkRing();
     WatchEngineEvents();
     if (!StartApp()) {
@@ -705,6 +711,7 @@ class WebUIMainParts : public ChromeBrowserMainExtraParts {
                    "not loaded");
     ClaimGuardUntilOwned(kClaimAttempts);
     StartRendererEfficiency();
+    ardia::InstallCliConsoleRing();
     ardia::InstallCliNetworkRing();
     base::g_ardia_pre_translate_message = &WebUIShellPreTranslate;
     OpenWebUIShell();
@@ -823,6 +830,7 @@ void RelaunchIntoWebUIProfile() {
 
 void InstallWinAgentHooks() {
   ardia::InstallCliTabInterceptors();
+  ardia::InstallCliVisibleTabs();
   g_ardia_will_create_subresource_url_loader_factory =
       &ardia::MaybeProxyLeanURLLoaderFactory;
   static auto* previous_prompt = g_ardia_create_permission_prompt;
@@ -869,6 +877,9 @@ void BeforeWebUIChromeMain(base::CommandLine* command_line) {
   AddDefaultDisabledFeatures(command_line,
                              ardia_win::launch_features::kFrozenTabMemoryPoll);
   AddDiskCacheSizeSwitch(command_line);
+  if (!command_line->HasSwitch("energy-saver-fps-limit")) {
+    command_line->AppendSwitchASCII("energy-saver-fps-limit", "9001");
+  }
   AddFeatures(command_line, switches::kEnableFeatures,
               ardia_win::launch_features::kV8HighPriorityThreads);
   AddDefaultEnabledFeatures(command_line,

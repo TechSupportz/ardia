@@ -3,6 +3,7 @@ assert(is_linux || is_win)
 source_set("policies") {
   sources = [
     "ac_desktop_bang_list_policy.h",
+    "ac_desktop_extension_view_policy.h",
     "ac_desktop_favicon_policy.h",
     "ac_desktop_gesture_router.h",
     "ac_desktop_glass_geometry.h",
@@ -69,6 +70,7 @@ source_set("host") {
     "ac_desktop_extension_view.h",
     "ac_desktop_host_core.cc",
     "ac_desktop_host_core.h",
+    "ac_desktop_pip.h",
     "ac_desktop_profile_ops.cc",
     "ac_desktop_profile_ops.h",
     "ac_desktop_sleep_core.cc",
@@ -109,6 +111,7 @@ source_set("host") {
     "//chrome/browser/ui/exclusive_access",
     "//chrome/browser/ui/extensions:extension_popup_types",
     "//chrome/browser/ui/tabs:tab_strip",
+    "//chrome/browser/ui/views/overlay",
     "//chrome/common",
     "//components/autofill/content/browser",
     "//components/autofill/core/browser",

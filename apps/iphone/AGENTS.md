@@ -1,7 +1,7 @@
 # Native iPhone app
 
 Rules and map for `apps/iphone`, `packages/mobile-core` and the `ardia-mobile*` crates. The root `AGENTS.md` still
-applies (no comments in code, no attribution, issues first). `apps/phone/AGENTS.md` covers the Expo app.
+applies (no comments in code, no attribution, issues first).
 
 ## What this is
 
@@ -129,7 +129,7 @@ App identity
 - Isolated is the default for Xcode, CI and every command in this file. It installs beside Expo and cannot see the
   Expo container.
 - Replacement is opt-in only: pass `ARDIA_IDENTITY=replacement` to `xcodebuild`. It matches the shipping Expo app
-  (`apps/phone/ios`): bundle ids `com.ardia.browser.ios` plus `.share`, `.open` and `.widgets`, products `Ardia.app`,
+  the shipping identity: bundle ids `com.ardia.browser.ios` plus `.share`, `.open` and `.widgets`, products `Ardia.app`,
   `ArdiaShare.appex`, `ArdiaOpen.appex` and `ArdiaWidgets.appex`, team `U5L5T3NGVV`, app group
   `group.com.ardia.browser.ios`, `ardia://` links, the `com.ardia.browser.ios.sync` task and the
   `com.ardia.browser.ios.{in-app-logins,chatgpt,control.*}` names. Installing it over Expo keeps Expo's data
@@ -177,11 +177,33 @@ UI
 - The search morph is the system Liquid Glass morph (`glassEffectID` in a `GlassEffectContainer`). The UIKit
   SearchStage animation was not ported.
 - Glass Clarity is a slider from Frosted (0) to Clear (1) in hundredths, like Expo, and the stored value is kept as is.
-  Standard (0.5) is the system's `Glass.regular` with nothing over it. Below it `Glass.regular` gets a frost veil, and
-  above it `Glass.clear` gets a veil that thins to nothing at Clear (`GlassClarity` in `ArdiaDesign`). Reduce
-  Transparency disables the slider and drops the veil.
+  Standard (0.5) uses `Glass.regular` with a black shade behind the controls (28% in dark mode, 8% in light).
+  The shade fades to zero at both ends. Below Standard, `Glass.regular` gets a frost veil. Above Standard,
+  `Glass.clear` gets a veil that thins to nothing at Clear. Use `clarityGlass` or `materializedGlass` in
+  `ArdiaDesign` for app glass. Reduce Transparency disables the slider and drops both shade and veil.
 - The paste row detects clipboard patterns without reading them and reads only on tap, so no paste banner appears.
+- Settings search finds single settings as well as pages. `SettingsItem` (`ArdiaSettings/Model`) declares each one
+  once: its page, title, tile, search keywords and when it is shown. Pages draw them with `SettingToggle`,
+  `SettingPicker`, `SettingsActionRow(_:)` or `.setting(_:)`, and `SettingsSearchIndex` reads the same list, so the
+  Settings search field and the main search bar agree. A result's route is `setting:<name>`; opening it pushes the
+  item's page, scrolls to the row and flashes it once. `SettingsItemTests` fails when a page gains a raw `Toggle` or
+  `Picker`; rows that are not app settings (per-site, rule editors, lists) stay in its `unindexedControls` baseline.
 - Archive Inactive Tabs defaults to Never.
+- Keep Playing in the Background defaults on. WebKit owns audio playback under the app's `audio` background mode.
+  Leave the native audio session to voice search and Talk to Me. Setting its category to playback did not prevent
+  WebKit from pausing inline video before the page went hidden (#4751). When Ardia resigns active, the isolated
+  media script watches the playing inline video for 1.5 seconds. If it pauses in the 250 ms before the document
+  goes hidden, the script requests playback once. Input, a pause command, an interruption, a lost audio route,
+  turning Keep Playing off or returning to Ardia cancels the request. The page still receives visibility events.
+  A site can pause playback and WebKit can refuse the request.
+- Pop Out Video When Switching Tabs uses `media.autoPictureInPicture` and defaults on under Mini Player. It applies
+  only to automatic pop-out inside Ardia. The bottom Mini Player controls audio only.
+- On a tab switch, `MiniPlayerLayer` checks the browsing mode and space, then `WebPictureInPicture` takes the
+  tab's WKWebView. The pager shows a snapshot until the page takes the view back and WebKit paints. Keep the
+  floating tab loaded even while paused. The floating view crops the video and calls `requestPictureInPicture()`
+  once. If the API is missing or WebKit declines, the in-app player stays visible. Returning to the tab or leaving
+  the allowed scope cancels only that request in its original frame. Only manual pop-out can use the older
+  `webkitSetPresentationMode` API because it gives no way to identify a late response.
 - Leaving Ardia floats only a video playing full screen (video or element full screen). WebKit does that itself: its
   AVKit player exists only in full screen or full-screen standby, and it always lets AVKit start Picture in Picture on
   entering the background. An inline video has no such player, and asking it to float from the resign-active or
@@ -232,7 +254,7 @@ always the replacement identity.
   kinds, purpose strings and the keys Apple refuses in a default browser. `retiredFromExpo` lists what the native app
   drops on purpose.
 - `scripts/release-parity.test.mjs` (Conventions CI, Linux, no Xcode) resolves the generated project's Release
-  settings and plists under `ARDIA_IDENTITY=replacement` and holds them to the contract. While `apps/phone/ios`
+  settings and plists under `ARDIA_IDENTITY=replacement` and holds them to the contract. While the legacy iOS project
   exists it holds the Expo project to the same contract, and checks that purpose strings, extension `NSExtension`
   dictionaries, export options and `release-ios` arguments match Expo's. Change the contract only with the owner's
   agreement: a changed bundle id, app group, scheme, icon name or widget kind strands existing users' data, links,
@@ -290,6 +312,13 @@ These are read only when `ArdiaTestBuild` is YES (the Debug configuration). Rele
   full list.
 - `-ArdiaPageURL <url>`, `-ArdiaFind <query>`, `-ArdiaPageOverlay <name>`, `-ArdiaBrowseDelay <0-60 s>` stage the
   browsing screen (`BrowsingLaunch.swift`).
+- `-ArdiaTracePageFrames` logs timing only for ordinary foreground pages. For chart stalls, launch with
+  `-ArdiaSurface browsing -ArdiaPageURL https://artificialanalysis.ai/ -ArdiaTracePageFrames`, scroll through the
+  charts during the first 15 seconds and record the screen. Repeat on the same device with
+  `-ArdiaSkipDataDetection` to isolate WebKit's automatic text linking. Alternate the two configurations.
+  Compare response start, DOMContentLoaded, load completion, first sampled frame and longest callback gap in `ArdiaFrameTrace`
+  with the recording. A zero load end means the event had not finished when sampled. Missing timing data is -1.
+  Animation callbacks alone cannot verify tile painting. Hiding the document drops the sample.
 - `-ArdiaDuoCanvas wide|split` forces the iPhone Duo's wide or half-folded layout. It draws in a 669 by 951 canvas
   when that fits the screen, and in the whole screen otherwise (the open Duo's 951 by 669 window).
 - `-ArdiaSystemScreen share|share-many|share-mac|share-not-paired|share-offline|share-links|share-refused|action|widgets|lock-screen|design-system`

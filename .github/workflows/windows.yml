@@ -68,6 +68,13 @@ on:
 permissions:
   contents: read
 
+env:
+  GIT_CONFIG_COUNT: "2"
+  GIT_CONFIG_KEY_0: http.lowSpeedLimit
+  GIT_CONFIG_VALUE_0: "1000"
+  GIT_CONFIG_KEY_1: http.lowSpeedTime
+  GIT_CONFIG_VALUE_1: "30"
+
 concurrency:
   group: windows-${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
@@ -76,7 +83,7 @@ jobs:
   gate:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -84,6 +91,7 @@ jobs:
       run: ${{ steps.vouch.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -101,7 +109,7 @@ jobs:
     needs: gate
     if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -113,6 +121,7 @@ jobs:
       arm64_build: ${{ steps.depth.outputs.arm64_build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -207,6 +216,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         with:
           persist-credentials: false
           filter: blob:none
@@ -254,30 +264,24 @@ jobs:
         shell: bash
         run: |
           echo "::notice::Windows GPUI skips the build, smoke test and installer: this change touches no Windows packaging, platform, engine or dependency file."
-      - name: Line endings as committed
+      - &windows-git
+        name: Line endings as committed
         if: env.PACKAGE_BUILD == 'true'
         shell: bash
         run: |
-          git config --global core.autocrlf false
-          git config --global core.fscache true
-          git config --global core.preloadindex true
-          git config --global checkout.workers 0
-          git config --system core.autocrlf false 2>/dev/null || true
-          git config --system core.fscache true 2>/dev/null || true
-          git config --system core.preloadindex true 2>/dev/null || true
-          git config --system checkout.workers 0 2>/dev/null || true
           {
-            echo "GIT_CONFIG_COUNT=4"
-            echo "GIT_CONFIG_KEY_0=core.autocrlf"
-            echo "GIT_CONFIG_VALUE_0=false"
-            echo "GIT_CONFIG_KEY_1=core.fscache"
-            echo "GIT_CONFIG_VALUE_1=true"
-            echo "GIT_CONFIG_KEY_2=core.preloadindex"
-            echo "GIT_CONFIG_VALUE_2=true"
-            echo "GIT_CONFIG_KEY_3=checkout.workers"
-            echo "GIT_CONFIG_VALUE_3=0"
+            echo "GIT_CONFIG_COUNT=6"
+            echo "GIT_CONFIG_KEY_2=core.autocrlf"
+            echo "GIT_CONFIG_VALUE_2=false"
+            echo "GIT_CONFIG_KEY_3=core.fscache"
+            echo "GIT_CONFIG_VALUE_3=true"
+            echo "GIT_CONFIG_KEY_4=core.preloadindex"
+            echo "GIT_CONFIG_VALUE_4=true"
+            echo "GIT_CONFIG_KEY_5=checkout.workers"
+            echo "GIT_CONFIG_VALUE_5=0"
           } >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         if: env.PACKAGE_BUILD == 'true'
         with: &windows-build-checkout
           persist-credentials: false
@@ -291,6 +295,16 @@ jobs:
             /.github/actions/rust-env/
             /.github/actions/rust-cache-save/
             /.github/actions/tune-runner/
+            /scripts/ci/gpui-cache-times.py
+            /scripts/ci/gpui-tests.py
+            /scripts/ci/rustup.sh
+            /scripts/ci/tune-runner.sh
+      - &start-windows-sources
+        name: Check out Windows sources during Rust cache restore
+        if: env.PACKAGE_BUILD == 'true'
+        shell: bash
+        env:
+          WINDOWS_SOURCES: |
             /crates/
             !/crates/*/tests/*/
             !/crates/*/src/**/tests/
@@ -299,9 +313,13 @@ jobs:
             !/crates/ardia-mobile*/src/*
             /crates/ardia-mobile*/src/lib.rs
             !/crates/ardia-app/resources/*
-            /crates/ardia-app/resources/AppIcon.appiconset/
+            /crates/ardia-app/resources/AppIcon.appiconset/icon_128x128_2x.png
+            /crates/ardia-app/resources/AppIcon.appiconset/icon_512x512_2x.png
             /crates/ardia-app/resources/app-icons/
             /third_party/gpui/
+            !/third_party/gpui/gpui_apple/test-fonts/
+            !/third_party/gpui/gpui_linux/tests/fonts/
+            !/third_party/gpui/*/src/**/tests/
             !/third_party/gpui/gpui_apple/src/*
             !/third_party/gpui/gpui_linux/src/*
             !/third_party/gpui/gpui_macos/src/*
@@ -309,6 +327,7 @@ jobs:
             /third_party/gpui/*/src/gpui_*.rs
             /packages/core-rs/
             !/packages/core-rs/tests/
+            !/packages/core-rs/crates/*/tests/
             /packages/core/src/tlds.ts
             /packages/core/src/bangList.json
             /apps/browser/official-plugins.json
@@ -317,13 +336,19 @@ jobs:
             /engine/ardiacore/src/ardia/core/**/*.cc
             /engine/ardiacore/src/ardia/core/**/*.mm
             /engine/ardiacore-desktop/src/ardia/desktop/renderer/favicon_links.js
-            /scripts/ci/gpui-cache-times.py
-            /scripts/ci/gpui-tests.py
-            /scripts/ci/rustup.sh
-            /scripts/ci/tune-runner.sh
             /scripts/windows/update-verify.ps1
             /scripts/windows/vc-runtime.ps1
             /scripts/windows/pe-imports.ps1
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/sources.status"
+          cat > "$RUNNER_TEMP/sources.sh" <<'BASH'
+          rc=0
+          GIT_TERMINAL_PROMPT=0 git -c core.sparseCheckoutCone=false sparse-checkout add --stdin <<< "$WINDOWS_SOURCES" || rc=$?
+          echo "$rc" > "$RUNNER_TEMP/sources.part"
+          mv "$RUNNER_TEMP/sources.part" "$RUNNER_TEMP/sources.status"
+          BASH
+          nohup bash "$RUNNER_TEMP/sources.sh" > "$RUNNER_TEMP/sources.log" 2>&1 </dev/null &
       - uses: ./.github/actions/tune-runner
         if: env.PACKAGE_BUILD == 'true'
       - id: env
@@ -331,6 +356,7 @@ jobs:
         uses: ./.github/actions/rust-env
         with:
           cache_prefix: gpui-win-app-v4-${{ env.SLUG }}-${{ env.APP_PROFILE }}
+          cache_toolchain: "false"
           lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           cache_path: |
             ~/.cargo/registry/index
@@ -339,8 +365,45 @@ jobs:
             target
           target: ${{ env.TARGET }}
           use_lld: "true"
-      - id: verify-cache
+          restore_times: "false"
+      - &windows-python
         if: env.PACKAGE_BUILD == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - &join-windows-sources
+        name: Finish Windows checkout and restore source timestamps
+        if: env.PACKAGE_BUILD == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          status="$RUNNER_TEMP/sources.status"
+          until [[ -f "$status" || $SECONDS -ge 300 ]]; do sleep 0.25; done
+          cat "$RUNNER_TEMP/sources.log"
+          [[ -f "$status" ]] || { echo "::error::Windows source checkout timed out"; exit 1; }
+          [[ $(<"$status") == 0 ]] || { echo "::error::Windows source checkout failed"; exit 1; }
+          python -I scripts/ci/gpui-cache-times.py restore "$GITHUB_SHA" target/gpui-source-times.json
+      - &restore-verifier
+        id: verifier
+        if: env.PACKAGE_BUILD == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/win-verify/ardia-update-verify.exe
+          key: gpui-win-verifier-v1-${{ env.SLUG }}-${{ env.TARGET }}-${{ hashFiles('packages/core-rs/rust-toolchain.toml', 'packages/core-rs/Cargo.lock', 'packages/core-rs/Cargo.toml', 'packages/core-rs/crates/ardia-update-verify/**', 'packages/core-rs/crates/ardia-update-core/**', 'packages/core-rs/crates/ardia-crypto/**', 'scripts/windows/update-verify.ps1') }}
+      - &check-verifier
+        id: check-verifier
+        if: env.PACKAGE_BUILD == 'true' && steps.verifier.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          verifier="$RUNNER_TEMP/win-verify/ardia-update-verify.exe"
+          if [[ -f "$verifier" && -s "$verifier" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Cached update verifier missing or empty, rebuilding"
+          fi
+      - &restore-verifier-target
+        id: verify-cache
+        if: env.PACKAGE_BUILD == 'true' && steps.check-verifier.outputs.ready != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: packages/core-rs/target
@@ -352,6 +415,7 @@ jobs:
         shell: bash
         env:
           ARDIA_RELEASE_VERSION: ${{ env.VERSION }}
+          VERIFIER_READY: ${{ steps.check-verifier.outputs.ready }}
         run: &windows-build |
           set -euo pipefail
           work="$RUNNER_TEMP/win-build"
@@ -359,11 +423,14 @@ jobs:
           mkdir -p "$work" "$bins"
           echo "Building ardia-app-host ($SLUG) with --profile $APP_PROFILE" >> "$GITHUB_STEP_SUMMARY"
           cargo build --locked --profile "$APP_PROFILE" -p ardia-app-host --target "$TARGET" --message-format=json-render-diagnostics >"$work/app.jsonl" 2>"$work/app.log" &
-          app_pid=$!
-          pwsh -NoProfile -File scripts/windows/update-verify.ps1 -Cpu "$SLUG" -Out "$bins" >"$work/verify.log" 2>&1 &
-          verify_pid=$!
+          builds=("app:$!")
+          verifier="$RUNNER_TEMP/win-verify/ardia-update-verify.exe"
+          if [[ "$VERIFIER_READY" != true ]]; then
+            pwsh -NoProfile -File scripts/windows/update-verify.ps1 -Cpu "$SLUG" -Out "$RUNNER_TEMP/win-verify" >"$work/verify.log" 2>&1 &
+            builds+=("verify:$!")
+          fi
           failed=0
-          for entry in "app:$app_pid" "verify:$verify_pid"; do
+          for entry in "${builds[@]}"; do
             name=${entry%%:*}
             pid=${entry#*:}
             rc=0
@@ -374,12 +441,17 @@ jobs:
             [ "$rc" = 0 ] || failed=1
           done
           [ "$failed" = 0 ] || exit 1
+          [[ -f "$verifier" && -s "$verifier" ]] || { echo "::error::Missing or empty update verifier"; exit 1; }
+          cp "$verifier" "$bins/ardia-update-verify.exe"
           cp "target/$TARGET/$APP_PROFILE/ardia_app_host.dll" "$bins/ardia_app_host.dll"
       - &prune-windows-cache
         name: Prune superseded Cargo units
         if: env.PACKAGE_BUILD == 'true' && steps.env.outputs.save == 'true'
         shell: bash
-        run: python -I scripts/ci/gpui-tests.py prune-package "$RUNNER_TEMP/win-build/app.jsonl" "$TARGET" "$APP_PROFILE"
+        run: |
+          set -euo pipefail
+          python -I scripts/ci/gpui-tests.py prune-package "$RUNNER_TEMP/win-build/app.jsonl" "$TARGET" "$APP_PROFILE"
+          du -sh "target/$APP_PROFILE" "target/$TARGET/$APP_PROFILE" || true
       - uses: ./.github/actions/rust-cache-save
         if: env.PACKAGE_BUILD == 'true'
         with:
@@ -392,7 +464,14 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-      - if: ${{ success() && env.PACKAGE_BUILD == 'true' && steps.verify-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') }}
+      - &save-verifier
+        if: ${{ success() && env.PACKAGE_BUILD == 'true' && steps.verifier.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/win-verify/ardia-update-verify.exe
+          key: ${{ steps.verifier.outputs.cache-primary-key }}
+      - &save-verifier-target
+        if: ${{ success() && env.PACKAGE_BUILD == 'true' && steps.check-verifier.outputs.ready != 'true' && steps.verify-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: packages/core-rs/target
@@ -441,9 +520,10 @@ jobs:
           try {
             $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:USERPROFILE ".cache"))
             $processes = @("git.exe", "tar.exe", "zstd.exe", "node.exe", "pwsh.exe", "gh.exe", "Ardia.exe")
-            if ($env:GITHUB_JOB -ne "gpui-x64-smoke") {
+            if ($env:FULL -eq "true") {
+              $paths += [System.IO.Path]::GetTempPath()
               $paths += Join-Path $env:LOCALAPPDATA "Programs\Ardia"
-              $processes += @("ISCC.exe", "Ardia-Setup-$env:SLUG.exe", "unins000.exe")
+              $processes += @("ISCC.exe", "Ardia-Setup-$env:SLUG.exe", "Ardia-Setup-$env:SLUG.tmp", "unins000.exe")
             }
             $paths = $paths | Where-Object { $_ -and [System.IO.Path]::IsPathRooted($_) } | Select-Object -Unique
             Add-MpPreference -ExclusionPath $paths -ExclusionProcess $processes -ErrorAction Stop
@@ -462,30 +542,49 @@ jobs:
           powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File defender-exclusions.ps1
           BASH
           nohup bash defender-worker.sh >/dev/null 2>&1 </dev/null &
-      - name: Line endings as committed
+      - name: Configure Git and start the Node 24 probe
         if: env.PACKAGE_BUILD == 'true'
         shell: bash
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.fscache true
-          git config --global core.preloadindex true
-          git config --global checkout.workers 0
-          git config --system core.autocrlf false 2>/dev/null || true
-          git config --system core.fscache true 2>/dev/null || true
-          git config --system core.preloadindex true 2>/dev/null || true
-          git config --system checkout.workers 0 2>/dev/null || true
+        run: &windows-tools |
+          cd "$RUNNER_TEMP"
+          rm -f node24.path node24.part
+          cat > node24.sh <<'BASH'
+          set -eo pipefail
+          is_node24() {
+            "$1" -e "process.exit(process.versions.node.split('.')[0] === '24' ? 0 : 1)"
+          }
+          if is_node24 node; then
+            echo > node24.part
+          elif [[ -n ${RUNNER_TOOL_CACHE:-} ]]; then
+            root=$(cygpath -u "$RUNNER_TOOL_CACHE")
+            case "$RUNNER_ARCH" in
+              X64) arch=x64 ;;
+              ARM64) arch=arm64 ;;
+              *) arch=unsupported ;;
+            esac
+            while IFS= read -r exe; do
+              if [[ -f "$exe" ]] && is_node24 "$exe"; then
+                cygpath -w "${exe%/*}" > node24.part
+                break
+              fi
+            done < <(printf '%s\n' "$root"/node/24.*/"$arch"/node.exe | sort -Vr)
+          fi
+          if [[ -f node24.part ]]; then mv node24.part node24.path; fi
+          BASH
+          nohup bash node24.sh >node24.log 2>&1 </dev/null &
           {
-            echo "GIT_CONFIG_COUNT=4"
-            echo "GIT_CONFIG_KEY_0=core.autocrlf"
-            echo "GIT_CONFIG_VALUE_0=false"
-            echo "GIT_CONFIG_KEY_1=core.fscache"
-            echo "GIT_CONFIG_VALUE_1=true"
-            echo "GIT_CONFIG_KEY_2=core.preloadindex"
-            echo "GIT_CONFIG_VALUE_2=true"
-            echo "GIT_CONFIG_KEY_3=checkout.workers"
-            echo "GIT_CONFIG_VALUE_3=0"
+            echo "GIT_CONFIG_COUNT=6"
+            echo "GIT_CONFIG_KEY_2=core.autocrlf"
+            echo "GIT_CONFIG_VALUE_2=false"
+            echo "GIT_CONFIG_KEY_3=core.fscache"
+            echo "GIT_CONFIG_VALUE_3=true"
+            echo "GIT_CONFIG_KEY_4=core.preloadindex"
+            echo "GIT_CONFIG_VALUE_4=true"
+            echo "GIT_CONFIG_KEY_5=checkout.workers"
+            echo "GIT_CONFIG_VALUE_5=0"
           } >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         if: env.PACKAGE_BUILD == 'true'
         with: &windows-package-checkout
           persist-credentials: false
@@ -510,11 +609,6 @@ jobs:
             /crates/ardia-app/resources/extensions/ublock-lite-settings/
       - uses: ./.github/actions/tune-runner
         if: env.PACKAGE_BUILD == 'true'
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        if: env.PACKAGE_BUILD == 'true'
-        with:
-          node-version: 24
-          package-manager-cache: false
       - if: env.PACKAGE_BUILD == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -537,6 +631,21 @@ jobs:
         with:
           path: ~/.cache/ardia-inno-6.7.4
           key: inno-setup-6.7.4-v1
+      - name: Select Node 24
+        id: tools
+        if: env.PACKAGE_BUILD == 'true'
+        shell: bash
+        run: &select-node |
+          if [[ -f "$RUNNER_TEMP/node24.path" ]]; then
+            dir=$(<"$RUNNER_TEMP/node24.path")
+            if [[ -n "$dir" ]]; then echo "$dir" >> "$GITHUB_PATH"; fi
+            echo "node24=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: env.PACKAGE_BUILD == 'true' && steps.tools.outputs.node24 != 'true'
+        with:
+          node-version: 24
+          package-manager-cache: false
       - &join-defender
         name: Wait for Windows Defender exclusions
         if: runner.os == 'Windows' && runner.environment == 'github-hosted'
@@ -665,26 +774,39 @@ jobs:
       - name: Smoke test and Peek clicks
         if: ${{ !cancelled() && steps.assemble.outcome == 'success' && env.SMOKE == 'true' }}
         timeout-minutes: 30
-        shell: pwsh
-        run: |
-          $smokeCode = 0
-          $peekCode = 0
-          try {
-            scripts/windows/smoke-gpui.ps1 -App "${{ runner.temp }}/ArdiaGPUI" -Out "${{ runner.temp }}/smoke-gpui" -ExpectedVersion $env:VERSION
-            $smokeCode = $LASTEXITCODE
-          } finally {
-            if (Test-Path "${{ runner.temp }}/smoke-gpui/smoke-gpui.md") { Get-Content "${{ runner.temp }}/smoke-gpui/smoke-gpui.md" >> $env:GITHUB_STEP_SUMMARY }
+        shell: bash
+        run: &windows-smoke |
+          set -euo pipefail
+          app="$RUNNER_TEMP/ArdiaGPUI"
+          ready="$RUNNER_TEMP/smoke.ready"
+          rm -f "$ready"
+          pwsh -NoProfile -File scripts/windows/smoke-gpui.ps1 -App "$app" -Out "$RUNNER_TEMP/smoke-gpui" -ExpectedVersion "$VERSION" -ReadyFile "$ready" > "$RUNNER_TEMP/smoke-gpui.log" 2>&1 &
+          smoke=$!
+          run_peek_clicks() {
+            while [[ ! -f "$ready" ]] && kill -0 "$smoke" 2>/dev/null; do
+              if (( SECONDS >= 300 )); then echo "Smoke navigation timed out before Peek could start"; return 1; fi
+              sleep 0.1
+            done
+            pwsh -NoProfile -File scripts/windows/peek-clicks-gpui.ps1 -App "$app" -Out "$RUNNER_TEMP/peek-clicks"
           }
-          if ($smokeCode -eq 0) {
-            try {
-              scripts/windows/peek-clicks-gpui.ps1 -App "${{ runner.temp }}/ArdiaGPUI" -Out "${{ runner.temp }}/peek-clicks"
-              $peekCode = $LASTEXITCODE
-            } finally {
-              if (Test-Path "${{ runner.temp }}/peek-clicks/peek-clicks.md") { Get-Content "${{ runner.temp }}/peek-clicks/peek-clicks.md" >> $env:GITHUB_STEP_SUMMARY }
-            }
-          }
-          if ($smokeCode -ne 0) { exit $smokeCode }
-          if ($peekCode -ne 0) { exit $peekCode }
+          run_peek_clicks > "$RUNNER_TEMP/peek-clicks.log" 2>&1 &
+          peek=$!
+          failed=0
+          for entry in "smoke-gpui:$smoke" "peek-clicks:$peek"; do
+            name=${entry%%:*}
+            rc=0
+            wait "${entry#*:}" || rc=$?
+            echo "::group::$name (exit $rc)"
+            cat "$RUNNER_TEMP/$name.log"
+            echo "::endgroup::"
+            summary="$RUNNER_TEMP/$name/$name.md"
+            if [[ -f "$summary" ]]; then cat "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
+            if (( rc != 0 )); then
+              echo "::error::$name exited with status $rc"
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Make the GPUI installer
         id: installer
         if: ${{ !cancelled() && steps.assemble.outcome == 'success' && env.FULL == 'true' }}
@@ -770,35 +892,13 @@ jobs:
       BUILD: ${{ needs.identity.outputs.build }}
     steps:
       - *start-defender
-      - name: Line endings as committed
+      - name: Configure Git and start the Node 24 probe
         shell: bash
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.fscache true
-          git config --global core.preloadindex true
-          git config --global checkout.workers 0
-          git config --system core.autocrlf false 2>/dev/null || true
-          git config --system core.fscache true 2>/dev/null || true
-          git config --system core.preloadindex true 2>/dev/null || true
-          git config --system checkout.workers 0 2>/dev/null || true
-          {
-            echo "GIT_CONFIG_COUNT=4"
-            echo "GIT_CONFIG_KEY_0=core.autocrlf"
-            echo "GIT_CONFIG_VALUE_0=false"
-            echo "GIT_CONFIG_KEY_1=core.fscache"
-            echo "GIT_CONFIG_VALUE_1=true"
-            echo "GIT_CONFIG_KEY_2=core.preloadindex"
-            echo "GIT_CONFIG_VALUE_2=true"
-            echo "GIT_CONFIG_KEY_3=checkout.workers"
-            echo "GIT_CONFIG_VALUE_3=0"
-          } >> "$GITHUB_ENV"
+        run: *windows-tools
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         with: *windows-package-checkout
       - uses: ./.github/actions/tune-runner
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        with:
-          node-version: 24
-          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: windows-x64-bins
@@ -812,6 +912,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/engine
           key: engine-win-${{ env.SLUG }}-v1-${{ hashFiles('scripts/windows/engine/prebuilt.json') }}
+      - name: Select Node 24
+        id: tools
+        shell: bash
+        run: *select-node
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: steps.tools.outputs.node24 != 'true'
+        with:
+          node-version: 24
+          package-manager-cache: false
       - *join-defender
       - name: Fetch Windows engine
         id: prep
@@ -842,26 +951,8 @@ jobs:
       - name: Smoke test and Peek clicks
         if: ${{ !cancelled() && steps.assemble.outcome == 'success' }}
         timeout-minutes: 30
-        shell: pwsh
-        run: |
-          $smokeCode = 0
-          $peekCode = 0
-          try {
-            scripts/windows/smoke-gpui.ps1 -App "${{ runner.temp }}/ArdiaGPUI" -Out "${{ runner.temp }}/smoke-gpui" -ExpectedVersion $env:VERSION
-            $smokeCode = $LASTEXITCODE
-          } finally {
-            if (Test-Path "${{ runner.temp }}/smoke-gpui/smoke-gpui.md") { Get-Content "${{ runner.temp }}/smoke-gpui/smoke-gpui.md" >> $env:GITHUB_STEP_SUMMARY }
-          }
-          if ($smokeCode -eq 0) {
-            try {
-              scripts/windows/peek-clicks-gpui.ps1 -App "${{ runner.temp }}/ArdiaGPUI" -Out "${{ runner.temp }}/peek-clicks"
-              $peekCode = $LASTEXITCODE
-            } finally {
-              if (Test-Path "${{ runner.temp }}/peek-clicks/peek-clicks.md") { Get-Content "${{ runner.temp }}/peek-clicks/peek-clicks.md" >> $env:GITHUB_STEP_SUMMARY }
-            }
-          }
-          if ($smokeCode -ne 0) { exit $smokeCode }
-          if ($peekCode -ne 0) { exit $peekCode }
+        shell: bash
+        run: *windows-smoke
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -911,32 +1002,12 @@ jobs:
         shell: bash
         run: |
           echo "::notice::Windows GPUI (arm64) skips runs without full Windows scope. Releases, full Windows changes and the full-ci label build Windows Arm64."
-      - name: Line endings as committed
-        if: env.PACKAGE_BUILD == 'true'
-        shell: bash
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.fscache true
-          git config --global core.preloadindex true
-          git config --global checkout.workers 0
-          git config --system core.autocrlf false 2>/dev/null || true
-          git config --system core.fscache true 2>/dev/null || true
-          git config --system core.preloadindex true 2>/dev/null || true
-          git config --system checkout.workers 0 2>/dev/null || true
-          {
-            echo "GIT_CONFIG_COUNT=4"
-            echo "GIT_CONFIG_KEY_0=core.autocrlf"
-            echo "GIT_CONFIG_VALUE_0=false"
-            echo "GIT_CONFIG_KEY_1=core.fscache"
-            echo "GIT_CONFIG_VALUE_1=true"
-            echo "GIT_CONFIG_KEY_2=core.preloadindex"
-            echo "GIT_CONFIG_VALUE_2=true"
-            echo "GIT_CONFIG_KEY_3=checkout.workers"
-            echo "GIT_CONFIG_VALUE_3=0"
-          } >> "$GITHUB_ENV"
+      - *windows-git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         if: env.PACKAGE_BUILD == 'true'
         with: *windows-build-checkout
+      - *start-windows-sources
       - uses: ./.github/actions/tune-runner
         if: env.PACKAGE_BUILD == 'true'
       - id: env
@@ -944,6 +1015,7 @@ jobs:
         uses: ./.github/actions/rust-env
         with:
           cache_prefix: gpui-win-app-v4-${{ env.SLUG }}-${{ env.APP_PROFILE }}
+          cache_toolchain: "false"
           lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           cache_path: |
             ~/.cargo/registry/index
@@ -952,13 +1024,12 @@ jobs:
             target
           target: aarch64-pc-windows-msvc
           use_lld: "true"
-      - id: verify-cache
-        if: env.PACKAGE_BUILD == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: packages/core-rs/target
-          key: gpui-win-verify-v1-arm64-${{ hashFiles('packages/core-rs/rust-toolchain.toml', 'packages/core-rs/Cargo.lock') }}
-          restore-keys: gpui-win-verify-v1-arm64-
+          restore_times: "false"
+      - *windows-python
+      - *join-windows-sources
+      - *restore-verifier
+      - *check-verifier
+      - *restore-verifier-target
       - name: Ensure MSVC ARM64 toolchain and redist
         if: env.PACKAGE_BUILD == 'true'
         shell: pwsh
@@ -981,6 +1052,7 @@ jobs:
         shell: bash
         env:
           ARDIA_RELEASE_VERSION: ${{ env.VERSION }}
+          VERIFIER_READY: ${{ steps.check-verifier.outputs.ready }}
         run: *windows-build
       - name: Stage ARM64 Visual C++ runtime DLLs
         if: ${{ success() && env.PACKAGE_BUILD == 'true' }}
@@ -1006,11 +1078,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-      - if: ${{ success() && env.PACKAGE_BUILD == 'true' && steps.verify-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: packages/core-rs/target
-          key: gpui-win-verify-v1-arm64-${{ hashFiles('packages/core-rs/rust-toolchain.toml', 'packages/core-rs/Cargo.lock') }}
+      - *save-verifier
+      - *save-verifier-target
       - if: ${{ success() && env.PACKAGE_BUILD == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -1042,30 +1111,9 @@ jobs:
         run: |
           echo "::notice::Windows GPUI (arm64) skips runs without full Windows scope. Releases, full Windows changes and the full-ci label build Windows Arm64."
       - *start-defender
-      - name: Line endings as committed
-        if: env.PACKAGE_BUILD == 'true'
-        shell: bash
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.fscache true
-          git config --global core.preloadindex true
-          git config --global checkout.workers 0
-          git config --system core.autocrlf false 2>/dev/null || true
-          git config --system core.fscache true 2>/dev/null || true
-          git config --system core.preloadindex true 2>/dev/null || true
-          git config --system checkout.workers 0 2>/dev/null || true
-          {
-            echo "GIT_CONFIG_COUNT=4"
-            echo "GIT_CONFIG_KEY_0=core.autocrlf"
-            echo "GIT_CONFIG_VALUE_0=false"
-            echo "GIT_CONFIG_KEY_1=core.fscache"
-            echo "GIT_CONFIG_VALUE_1=true"
-            echo "GIT_CONFIG_KEY_2=core.preloadindex"
-            echo "GIT_CONFIG_VALUE_2=true"
-            echo "GIT_CONFIG_KEY_3=checkout.workers"
-            echo "GIT_CONFIG_VALUE_3=0"
-          } >> "$GITHUB_ENV"
+      - *windows-git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         if: env.PACKAGE_BUILD == 'true'
         with: *windows-package-checkout
       - uses: ./.github/actions/tune-runner

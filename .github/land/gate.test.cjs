@@ -320,7 +320,7 @@ function fakeGithub({ pulls = {}, search = {}, sweepPages = [], listPages = [[]]
       update: async (params) => calls.push({ kind: "update", params }),
     },
     issues: {
-      getLabel: async () => ({}),
+      getLabel: async ({ name }) => ({ data: gate.LABEL_SPECS.find((spec) => spec.name === name) }),
       createLabel: async (params) => calls.push({ kind: "label", params }),
     },
     pulls: {
@@ -478,6 +478,25 @@ test("the sweep writes nothing itself: it hands each changed head to a run seria
   await gate.sweep(github, REPO, null, { dispatch: async (head) => dispatched.push(head) });
   assert.deepEqual(dispatched, [sha(2), sha(3)]);
   assert.deepEqual(writes(github), []);
+});
+
+test("the sweep only updates a stale ui-approved description and creates the label if missing", async () => {
+  const spec = gate.LABEL_SPECS.find((label) => label.name === gate.UI_APPROVED);
+  assert.match(spec.description, /human contributor or maintainer.*explicit request in chat/);
+  const context = { repo: REPO, eventName: "schedule", payload: {} };
+  for (const description of ["Outdated", spec.description, undefined]) {
+    const github = fakeGithub({ sweepPages: [{ nodes: [] }] });
+    const updates = [];
+    github.rest.issues.getLabel = async ({ name }) => {
+      if (name !== spec.name) return { data: { description: "Custom" } };
+      if (description === undefined) throw Object.assign(new Error("Missing"), { status: 404 });
+      return { data: { description } };
+    };
+    github.rest.issues.updateLabel = async (params) => updates.push(params);
+    await gate.run({ github, context });
+    assert.deepEqual(updates, description === "Outdated" ? [{ ...REPO, name: spec.name, description: spec.description }] : []);
+    assert.deepEqual(github.calls.filter((call) => call.kind === "label"), description === undefined ? [{ kind: "label", params: { ...REPO, ...spec } }] : []);
+  }
 });
 
 test("a scheduled run dispatches land.yml on the default branch with the head, and a dispatched run gates only that head", async () => {
@@ -1090,7 +1109,6 @@ test("test-only, doc-only, CI-only and engine changes need no visual proof", () 
     ["crates/ardia-ui/src/tests/a11y_labels.rs", "crates/ardia-ui/src/onboarding/tests.rs", "crates/ardia-ui/src/sidebar/row_test.rs"],
     ["crates/ardia-state/src/tabs.rs", "scripts/agent/land", "engine/chromium/ardia/core.cc", ".github/land/gate.cjs", "README.md"],
     ["apps/site/src/content/release-notes/1.2.0.md", "apps/site/src/data/release.json", "apps/site/src/data/bench.json", "apps/site/src/pages/llms.txt.ts", "apps/site/src/data/paint.test.ts"],
-    ["apps/phone/src/state/tabs/tabs.test.ts", "apps/phone/src/components/__tests__/Bar.tsx", "apps/phone/scripts/build.sh", "apps/phone/ios/ArdiaTests/TabTests.swift", "apps/phone/android/app/src/test/java/com/ardia/TabTest.kt", "apps/phone/app.json", "apps/phone/AGENTS.md"],
     ["apps/browser/src/components/Sidebar.test.tsx", "crates/ardia-ui/src/settings/whats_sent.json", "crates/ardia-theme/src/tests/tokens.rs"],
     ["packages/shaders/scripts/meadow.mjs", "packages/shaders/package.json", "packages/shaders/src/generated/native.ts", "packages/shaders/assets/meadow/posters.json", "packages/shaders/src/meadow.test.tsx"],
   ];
@@ -1105,11 +1123,6 @@ test("UI source in every visible surface needs visual proof", () => {
     "crates/ardia-ui/src/sidebar/row.rs",
     "crates/ardia-theme/src/tokens.rs",
     "apps/browser/src/components/Omnibox.tsx",
-    "apps/phone/src/components/ui/Button.tsx",
-    "apps/phone/ios/Ardia/TabBar.swift",
-    "apps/phone/android/app/src/main/java/com/ardia/TabBar.kt",
-    "apps/phone/android/app/src/main/res/layout/bar.xml",
-    "apps/phone/assets/icon.png",
     "apps/site/src/components/Hero.astro",
     "apps/site/src/styles/global.css",
     "packages/shaders/src/meadow.tsx",
@@ -1263,10 +1276,10 @@ test("a Dependabot PR never pages its changed files, while a PR labelled visual-
 });
 
 test("snapshot images and Android config XML aren't UI changes, while Android resources are", () => {
-  for (const file of ["apps/browser/src/components/__snapshots__/Omnibox.png", "apps/browser/src/components/__snapshots__/Omnibox.tsx.snap", "apps/phone/android/app/src/main/res/xml/backup_rules.xml", "apps/phone/android/app/src/main/res/xml/data_extraction_rules.xml", "packages/phone/android/res-system/xml/backup_rules.xml", "packages/phone/android/src/main/java/com/ardia/sync/SyncJoin.kt", "apps/phone/android/app/src/main/AndroidManifest.xml", "apps/phone/android/app/build.xml"]) {
+  for (const file of ["apps/browser/src/components/__snapshots__/Omnibox.png", "apps/browser/src/components/__snapshots__/Omnibox.tsx.snap", "packages/phone/android/res-system/xml/backup_rules.xml", "packages/phone/android/src/main/java/com/ardia/sync/SyncJoin.kt"]) {
     assert.equal(gate.isUiFile(file), false, file);
   }
-  for (const file of ["apps/phone/android/app/src/main/res/layout-land/bar.xml", "packages/phone/android/res-system/layout/widget_mac_tabs_initial.xml", "packages/phone/android/res-launcher/mipmap-anydpi-v26/ic_launcher.xml", "packages/phone/android/ardia-design/src/main/java/com/ardia/design/Colors.kt", "packages/phone/android/ardia-design/src/main/res/values/strings.xml", "packages/phone/src/materialSchemes.ts", "apps/phone/android/app/src/main/res/drawable-v24/splash.xml", "apps/phone/android/app/src/main/res/values-night/colors.xml", "apps/phone/android/app/src/main/res/color/tint.xml", "apps/phone/android/app/src/main/res/anim/slide.xml", "apps/phone/android/app/src/main/res/menu/tabs.xml", "apps/phone/android/app/src/main/res/navigation/graph.xml", "apps/phone/android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"]) {
+  for (const file of ["packages/phone/android/res-system/layout/widget_mac_tabs_initial.xml", "packages/phone/android/res-launcher/mipmap-anydpi-v26/ic_launcher.xml", "packages/phone/android/ardia-design/src/main/java/com/ardia/design/Colors.kt", "packages/phone/android/ardia-design/src/main/res/values/strings.xml", "packages/phone/src/materialSchemes.ts"]) {
     assert.equal(gate.isUiFile(file), true, file);
   }
 });
@@ -1511,7 +1524,7 @@ const PILL_PATCH = [
   "+        .when(selected, |this| this.child(div().rounded_full()))",
 ].join("\n");
 
-test("a desktop UI PR adding visible chrome fails the gate until owner adds ui-approved, even with a bug label and video", async () => {
+test("a desktop UI PR adding visible chrome fails the gate until it has ui-approved, even with a bug label and video", async () => {
   const videoBody = `<p>Closes #9161</p><video src="${PRIVATE_VIDEO}"></video>`;
   const files = ["crates/ardia-ui/src/omnibox/view.rs"];
   const prFiles = { 5: [{ filename: files[0], patch: PILL_PATCH, changes: 2, additions: 1, deletions: 1 }] };
@@ -1519,7 +1532,10 @@ test("a desktop UI PR adding visible chrome fails the gate until owner adds ui-a
   await gate.gateHead(blocked, REPO, sha(5), [5], null);
   const [create] = writes(blocked);
   assert.equal(create.params.conclusion, "failure");
-  assert.match(create.params.output.summary, /Needs owner UI sign-off \(`ui-approved` label\): adds or moves visible UI chrome or Settings controls in `crates\/ardia-ui\/src\/omnibox\/view\.rs` \(new_element, new_chrome_shape\) — a bug-fix issue or label never waives UI design review/);
+  assert.match(create.params.output.summary, /Needs human UI sign-off \(`ui-approved` label\): adds or moves visible UI chrome or Settings controls in `crates\/ardia-ui\/src\/omnibox\/view\.rs` \(new_element, new_chrome_shape\) — a bug-fix issue or label never waives UI design review/);
+  assert.match(create.params.output.summary, /After reviewing before\/after visual proof, any human contributor or maintainer driving this session can approve the change/);
+  assert.match(create.params.output.summary, /add ui-approved or explicitly ask their agent in chat to add it/);
+  assert.match(create.params.output.summary, /If neither has label access, ask a maintainer who does/);
   assert.equal(blocked.calls.filter((call) => call.kind === "listFiles").length, 1);
 
   const approved = fakeGithub({ pulls: { 5: graphNode({ number: 5, files, bodyHTML: videoBody, labels: ["bug", gate.UI_APPROVED] }) }, prFiles });

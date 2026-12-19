@@ -93,6 +93,7 @@
 #include "ardia/linux/ac_linux_private_services.h"
 #include "ardia/linux/ac_linux_profile_service.h"
 #include "ardia/linux/ac_linux_profiles.h"
+#include "chrome/browser/ardia/ac_page_commands.h"
 #include "ardia/core/ac_host_visibility.h"
 #include "chrome/browser/ardia/ac_load_signals.h"
 #include "ardia/core/ac_launch_switches.h"
@@ -4919,7 +4920,9 @@ void DeliverOpenUrls() {
   }
   if (!chosen) return;
   base::ListValue urls;
-  for (std::string& url : ardia::TakeLinuxOpenUrls()) urls.Append(std::move(url));
+  for (auto& batch : ardia::TakeLinuxOpenUrls()) {
+    for (auto& url : batch.urls) urls.Append(std::move(url));
+  }
   if (urls.empty()) return;
   chosen->Event("ArdiaShell", "onOpenURLs", base::Value(base::DictValue().Set("urls", std::move(urls))));
 }
@@ -5775,7 +5778,10 @@ void ShellHostView::LayoutPane(TabBinding* binding) {
     page->SetVisible(true);
     owner_view->GetActiveContentsWebView()->SetWebContents(nullptr);
     page->SetWebContents(contents);
-    if (!attached) page->SyncClipLayout();
+    if (!attached) {
+      page->SyncClipLayout();
+      ardia::RefreshWebModalDialogs(contents);
+    }
     ClipPaneView(binding, page);
     ardiacore::NoteTabInShownSlot(contents);
   } else {
@@ -5963,6 +5969,7 @@ void ShellHostView::ReattachViewports() {
       if (focused) focus->ClearFocus();
       page->SetWebContents(nullptr);
       page->SetWebContents(contents);
+      ardia::RefreshWebModalDialogs(contents);
       if (focused) binding->FocusFromHost();
     }
     if (binding->devtools_viewport()) LayoutPane(binding.get());
