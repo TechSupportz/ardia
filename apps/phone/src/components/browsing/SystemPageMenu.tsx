@@ -1,19 +1,18 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { Platform, Pressable, ScrollView, StyleSheet, View, type ScrollViewInstance } from "react-native";
-import Animated, { useAnimatedStyle, useSharedValue } from "react-native-reanimated";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Animated, Easing, Platform, PlatformColor, StyleSheet, useWindowDimensions, View, type ScrollViewInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { BottomSheet, Button, ConfirmationDialog, Group, Host, RNHostView, Text, VStack } from "@expo/ui/swift-ui";
-import { ignoreSafeArea, presentationDetents, presentationDragIndicator, type PresentationDetent } from "@expo/ui/swift-ui/modifiers";
-import { askTranslation, closeMenuSubpage, confirmTranslation, isCurrentShowing, pageMenuHostGone, pageMenuPresentation, releaseTranslationAsk, type MenuPresentation } from "../../state/page/actions";
+import { BottomSheet, Button, ConfirmationDialog, Group, Host, NavigationStack, RNHostView, Text, Toolbar, ToolbarItem, VStack, ZStack } from "@expo/ui/swift-ui";
+import { accessibilityHidden, animation, Animation, background, disabled, ignoreSafeArea, offset, opacity, presentationBackground, presentationDetents, presentationDragIndicator, type PresentationDetent } from "@expo/ui/swift-ui/modifiers";
+import { askTranslation, closeMenuSubpageFromNative, confirmTranslation, isCurrentShowing, pageMenuHostGone, pageMenuPresentation, releaseTranslationAsk, type MenuPresentation } from "../../state/page/actions";
 import { usePageUi } from "../../state/page/store";
 import { useMenuModel, useMenuOpen, useMenuOpening, useMenuPage, usePageQuiet, useTranslationAsk } from "../../state/page/hooks";
 import { markMenuPhase } from "../../state/page/menuTiming";
-import { concentricRadius, menuLayout, moveTo, smoothCorners, spring, settingsUIAvailable, tabsLayout, useTheme } from "../ui";
+import { concentricRadius, menuLayout, modifierList, navigationBarHidden, pageMenuMotion, settingsUIAvailable, useReduceMotion, tabsLayout } from "../ui";
 import { screenCornerRadius } from "../../state/app/displayCorner";
-import { menuInk } from "../ui/tokens";
 import { pageMenuCards } from "./pageMenuTokens";
 import type { Design } from "../../lib/design";
-import { MenuSiteHeader, MenuSiteWords, PageMenuWords, usePageMenuInk } from "./PageMenuWords";
+import { PageMenuWords, usePageMenuInk } from "./PageMenuWords";
+import { SystemSitePage } from "./SystemSitePage";
 
 const contentLaidOut = () => markMenuPhase("laidOut");
 const presentationIgnored = () => undefined;
@@ -52,93 +51,112 @@ export function SystemPageMenu({ tabId, open, shownToken, onPresentation }: Syst
   return (
     <Host testID="systemPageMenuSheet" style={styles.anchor} pointerEvents="none">
       <BottomSheet isPresented={open} keepsContentMounted presentationToken={token} onIsPresentedChange={presentationIgnored} onPresentation={presentation}>
-        <SystemPageMenuContent tabId={tabId} scroll={scroll} />
+        <SystemPageMenuContent tabId={tabId} scroll={scroll} token={token} />
       </BottomSheet>
     </Host>
   );
 }
 
-function SystemPageMenuContent({ tabId, scroll }: { tabId: string; scroll: RefObject<ScrollViewInstance | null> }) {
+function MenuDetents({ siteOpen, menuHeight, children, site }: { siteOpen: boolean; menuHeight: number | null; children: ReactNode; site: ReactNode }) {
+  const reduceMotion = useReduceMotion();
+  const [amount, setAmount] = useState(0);
+  const [progress] = useState(() => new Animated.Value(0));
+  const lastTarget = useRef(0);
+  useLayoutEffect(() => {
+    const target = siteOpen ? 1 : 0;
+    if (lastTarget.current === target && !reduceMotion) return;
+    lastTarget.current = target;
+    if (reduceMotion) {
+      progress.setValue(target);
+      setAmount(target);
+      return;
+    }
+    const listener = progress.addListener(({ value }) => setAmount(value));
+    const resize = Animated.timing(progress, { toValue: target, duration: pageMenuMotion.siteSeconds * 1000, easing: Easing.inOut(Easing.quad), useNativeDriver: false });
+    resize.start();
+    return () => {
+      resize.stop();
+      progress.removeListener(listener);
+    };
+  }, [siteOpen, progress, reduceMotion]);
+  const { top, bottom } = useSafeAreaInsets();
+  const { width, height: windowHeight } = useWindowDimensions();
+  const [expanded, setExpanded] = useState(false);
+  const large = expanded || width > windowHeight;
+  const siteHeight = large ? windowHeight - top : windowHeight * MEDIUM_DETENT_SHARE + bottom;
+  const ink = usePageMenuInk();
+  const height = menuHeight === null ? null : menuHeight + (siteHeight - menuHeight) * amount;
+  const detents = amount === 1 ? SITE_PAGE_DETENTS : menuDetents(height, bottom);
+  const selection = amount === 1 && large ? "large" : detents[0];
+  const onSelectionChange = (value: PresentationDetent) => {
+    if (siteOpen && amount === 1 && (value === "medium" || value === "large")) setExpanded(value === "large");
+  };
+  const layer = (visible: boolean, shift: number) => [
+    opacity(visible ? 1 : 0),
+    offset({ y: visible || reduceMotion ? 0 : shift }),
+    animation(Animation.easeOut({ duration: visible ? pageMenuMotion.siteSeconds : pageMenuMotion.siteFadeOut }), visible),
+    disabled(!visible),
+    accessibilityHidden(!visible),
+  ];
+  return (
+    <Group modifiers={[presentationDetents(detents, { selection, onSelectionChange }), presentationDragIndicator("hidden"), presentationBackground(ink.solid)]}>
+      <ZStack modifiers={[background(PlatformColor("systemGroupedBackground"))]}>
+        <NavigationStack modifiers={layer(!siteOpen, -pageMenuMotion.siteShift)}>{children}</NavigationStack>
+        <NavigationStack modifiers={layer(siteOpen, pageMenuMotion.siteShift)}>{site}</NavigationStack>
+      </ZStack>
+    </Group>
+  );
+}
+
+function SystemPageMenuContent({ tabId, scroll, token }: { tabId: string; token: number; scroll: RefObject<ScrollViewInstance | null> }) {
   const siteOpen = useMenuPage() === "siteSettings";
   const [menuHeight, setMenuHeight] = useState(lastMenuHeight);
-  const bottomInset = useSafeAreaInsets().bottom;
+  const insets = useSafeAreaInsets();
+  const windowHeight = useWindowDimensions().height;
+  const outgrowsWindow = menuHeight !== null && menuHeight > windowHeight - insets.top - insets.bottom;
   const measured = (height: number) => {
     if (height <= 0) return;
     const fitted = Math.ceil(height);
     lastMenuHeight = fitted;
     setMenuHeight((now) => (now === fitted ? now : fitted));
   };
+  const site = (
+    <Toolbar>
+      <SystemSitePage />
+      <Toolbar.Content>
+        <ToolbarItem placement="topBarLeading">
+          <Button label={SITE_BACK.label} systemImage={SITE_BACK.systemImage} onPress={() => closeMenuSubpageFromNative(token)} />
+        </ToolbarItem>
+      </Toolbar.Content>
+    </Toolbar>
+  );
   return (
-    <Group modifiers={[siteOpen ? presentationDetents([...menuDetents(menuHeight, bottomInset).filter((detent) => detent !== "large"), "large"], SITE_SHEET) : presentationDetents(menuDetents(menuHeight, bottomInset)), presentationDragIndicator("hidden")]}>
-      <PageMenuSheetWords tabId={tabId} scroll={scroll} onContentHeight={measured} />
-    </Group>
+    <MenuDetents key={token} siteOpen={siteOpen} menuHeight={menuHeight} site={site}>
+      <PageMenuSheetWords tabId={tabId} scroll={scroll} sideInset={Math.max(insets.left, insets.right)} clearsBottomInset={outgrowsWindow} onContentHeight={measured} />
+    </MenuDetents>
   );
 }
 
-const SiteCardOverMenu = memo(function SiteCardOverMenu() {
-  const shown = useMenuPage() === "siteSettings";
-  const menuOpen = useMenuOpen();
-  const [warm, setWarm] = useState(false);
-  useEffect(() => {
-    if (!menuOpen || warm) return;
-    const later = setTimeout(() => setWarm(true), SITE_CARD_WARM_MS);
-    return () => clearTimeout(later);
-  }, [menuOpen, warm]);
-  const built = warm || shown;
-  const live = shown && menuOpen;
-  const ink = usePageMenuInk();
-  const dim = (useTheme().dark ? menuInk.dark : menuInk.light).dim;
-  const progress = useSharedValue(0);
-  const cardHeight = useSharedValue(0);
-  const layerHeight = useSharedValue(0);
-  const [room, setRoom] = useState<number | null>(null);
-  const cardScroll = useRef<ScrollViewInstance | null>(null);
-  useEffect(() => {
-    if (shown) cardScroll.current?.scrollTo({ y: 0, animated: false });
-    progress.value = moveTo(shown ? 1 : 0, SITE_CARD_MOTION);
-  }, [shown, progress]);
-  const dimStyle = useAnimatedStyle(() => ({ opacity: progress.value }));
-  const cardStyle = useAnimatedStyle(() => ({ transform: [{ translateY: (1 - progress.value) * ((cardHeight.value || layerHeight.value) + pageMenuCards.padding) }] }));
-  return (
-    <View testID="menuSiteLayer" style={StyleSheet.absoluteFill} onLayout={(event) => {
-        layerHeight.value = event.nativeEvent.layout.height;
-        setRoom(Math.max(0, event.nativeEvent.layout.height - SITE_CARD_TOP - pageMenuCards.padding));
-      }} pointerEvents={live ? "auto" : "none"} collapsable={false} accessibilityViewIsModal={live} accessibilityElementsHidden={!live} importantForAccessibility={live ? "auto" : "no-hide-descendants"}>
-      <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: dim }, dimStyle]}>
-        <Pressable testID="menuSiteDim" accessibilityRole="button" accessibilityLabel="Back" style={styles.fill} onPress={closeMenuSubpage} />
-      </Animated.View>
-      <Animated.View testID="menuSiteCard" style={[styles.card, { backgroundColor: ink.solid }, cardStyle]} onLayout={(event) => (cardHeight.value = event.nativeEvent.layout.height)}>
-        {built ? <MenuSiteHeader preMounted onBack={closeMenuSubpage} /> : null}
-        <ScrollView ref={cardScroll} testID="menuSiteScroll" style={room === null ? null : { maxHeight: room - pageMenuCards.padding - pageMenuCards.barHeight }} bounces={false} overScrollMode="never" showsVerticalScrollIndicator={false}>
-          {built ? <MenuSiteWords preMounted headed={false} lastBottomRadius={concentricRadius(SITE_CARD_BOTTOM_RADIUS, pageMenuCards.padding)} /> : null}
-        </ScrollView>
-      </Animated.View>
-    </View>
-  );
-});
-
-const SITE_CARD_MOTION = { spring: spring(0.32, 1) };
-const SITE_CARD_WARM_MS = 450;
-const SITE_SHEET = { selection: "large" as const, onSelectionChange: (detent: PresentationDetent) => (detent === "large" ? undefined : closeMenuSubpage()) };
-const SITE_CARD_TOP = pageMenuCards.padding;
 const SCREEN_BOTTOM_RADIUS = Math.max(menuLayout.sheetRadius, screenCornerRadius(tabsLayout.displayCornerRadius));
-const SITE_CARD_TOP_RADIUS = concentricRadius(menuLayout.sheetRadius, pageMenuCards.padding);
-const SITE_CARD_BOTTOM_RADIUS = concentricRadius(SCREEN_BOTTOM_RADIUS, pageMenuCards.padding);
 const FLOATING_SHEET_INSET = 8;
-export const SYSTEM_MENU_EDGES = { top: SITE_CARD_TOP_RADIUS, bottom: concentricRadius(concentricRadius(SCREEN_BOTTOM_RADIUS, FLOATING_SHEET_INSET), pageMenuCards.padding) } as const;
+const SITE_PAGE_DETENTS: PresentationDetent[] = ["medium", "large"];
+const MEDIUM_DETENT_SHARE = 0.5;
+const SITE_BACK = { label: "Back", systemImage: "chevron.left" } as const;
+export const SYSTEM_MENU_EDGES = { top: concentricRadius(menuLayout.sheetRadius, pageMenuCards.padding), bottom: concentricRadius(concentricRadius(SCREEN_BOTTOM_RADIUS, FLOATING_SHEET_INSET), pageMenuCards.padding) } as const;
 
-function PageMenuSheetWords({ tabId, scroll, onContentHeight }: { tabId: string; scroll: RefObject<ScrollViewInstance | null>; onContentHeight: (height: number) => void }) {
+type PageMenuSheetWordsProps = { tabId: string; scroll: RefObject<ScrollViewInstance | null>; sideInset: number; clearsBottomInset: boolean; onContentHeight: (height: number) => void };
+
+function PageMenuSheetWords({ tabId, scroll, sideInset, clearsBottomInset, onContentHeight }: PageMenuSheetWordsProps) {
   const ink = usePageMenuInk();
   const model = useMenuModel(tabId);
   const ask = useTranslationAsk();
   return (
     <ConfirmationDialog title="Translate with Google?" isPresented={ask !== null} onIsPresentedChange={(presented) => (presented ? undefined : releaseTranslationAsk(ask))} titleVisibility="visible">
       <ConfirmationDialog.Trigger>
-        <VStack spacing={0} modifiers={[ignoreSafeArea({ edges: "bottom" })]}>
+        <VStack spacing={0} modifiers={modifierList(ignoreSafeArea({ edges: "horizontal" }), clearsBottomInset ? null : ignoreSafeArea({ edges: "bottom" }), navigationBarHidden(true))}>
           <RNHostView>
-            <View testID="systemPageMenuFill" style={[styles.fill, { backgroundColor: ink.solid }]} onLayout={contentLaidOut}>
-              <PageMenuWords tabId={tabId} model={model} onTranslate={askTranslation} systemSheet scrollRef={scroll} onContentHeight={onContentHeight} edges={SYSTEM_MENU_EDGES} />
-              <SiteCardOverMenu />
+            <View testID="systemPageMenuFill" style={[styles.fill, { backgroundColor: ink.solid, paddingHorizontal: sideInset }]} onLayout={contentLaidOut}>
+              <PageMenuWords tabId={tabId} model={model} onTranslate={askTranslation} nativeControls scrollRef={scroll} onContentHeight={onContentHeight} edges={SYSTEM_MENU_EDGES} />
             </View>
           </RNHostView>
         </VStack>
@@ -156,16 +174,4 @@ function PageMenuSheetWords({ tabId, scroll, onContentHeight }: { tabId: string;
 const styles = StyleSheet.create({
   anchor: { position: "absolute", width: 0, height: 0 },
   fill: { flex: 1 },
-  card: {
-    position: "absolute",
-    left: pageMenuCards.padding,
-    right: pageMenuCards.padding,
-    bottom: pageMenuCards.padding,
-    borderTopLeftRadius: SITE_CARD_TOP_RADIUS,
-    borderTopRightRadius: SITE_CARD_TOP_RADIUS,
-    borderBottomLeftRadius: SITE_CARD_BOTTOM_RADIUS,
-    borderBottomRightRadius: SITE_CARD_BOTTOM_RADIUS,
-    ...smoothCorners,
-    overflow: "hidden",
-  },
 });

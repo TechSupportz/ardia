@@ -2,6 +2,7 @@
 
 #include "chrome/browser/ardia/ac_cli_visible_tabs.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -106,9 +107,14 @@ bool IsTabTarget(content::DevToolsAgentHost* host) {
          type == content::DevToolsAgentHost::kTypeTab;
 }
 
-void StartHold(const void* session, uint64_t id) {
-  auto it = Holds().find(session);
-  if (it == Holds().end() || it->second.id != id) {
+auto FindHoldById(uint64_t id) {
+  return std::ranges::find_if(
+      Holds(), [id](const auto& entry) { return entry.second.id == id; });
+}
+
+void StartHold(uint64_t id) {
+  auto it = FindHoldById(id);
+  if (it == Holds().end()) {
     return;
   }
   content::WebContents* contents = it->second.contents.get();
@@ -117,8 +123,8 @@ void StartHold(const void* session, uint64_t id) {
     return;
   }
   base::ScopedClosureRunner capture = KeepTabVisible(contents);
-  it = Holds().find(session);
-  if (it != Holds().end() && it->second.id == id) {
+  it = FindHoldById(id);
+  if (it != Holds().end()) {
     it->second.capture = std::move(capture);
   }
 }
@@ -138,7 +144,7 @@ void SessionAttached(content::DevToolsAgentHostClient* root_client,
   Holds().insert_or_assign(
       session, VisibleHold{id, contents->GetWeakPtr(), {}});
   content::GetUIThreadTaskRunner({})->PostTask(
-      FROM_HERE, base::BindOnce(&StartHold, session, id));
+      FROM_HERE, base::BindOnce(&StartHold, id));
 }
 
 void SessionDetached(const void* session) {

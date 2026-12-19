@@ -8,6 +8,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 public final class SyncModule: Module {
+  @MainActor private var selectionSequence = 0
   private let alive = OSAllocatedUnfairLock(initialState: true)
 
   public func definition() -> ModuleDefinition {
@@ -39,7 +40,10 @@ public final class SyncModule: Module {
     }
 
     AsyncFunction("view") { (promise: Promise) in
-      PageViewModule.main(promise) { SyncPayloads.object(SyncPayloads.view(await PhoneSyncHost.shared.ready())) }
+      PageViewModule.main(promise) {
+        let sync = await PhoneSyncHost.shared.ready()
+        return SyncPayloads.object(SyncPayloads.view(sync, selectionSequence: self.selectionSequence))
+      }
     }
 
     AsyncFunction("isCycleRunning") { (promise: Promise) in
@@ -111,10 +115,18 @@ public final class SyncModule: Module {
       }
     }
 
-    AsyncFunction("selectProfile") { (profileSyncId: String?, promise: Promise) in
+    AsyncFunction("selectProfile") { (profileSyncId: String?, sequence: Int?, promise: Promise) in
       PageViewModule.main(promise) {
         let sync = await PhoneSyncHost.shared.ready()
-        sync.selectedProfileId = profileSyncId
+        if let sequence {
+          guard sequence >= self.selectionSequence else { return }
+          self.selectionSequence = sequence
+        }
+        if sync.selectedProfileId == profileSyncId {
+          self.emit(.view)
+        } else {
+          sync.selectedProfileId = profileSyncId
+        }
       }
     }
 
@@ -130,6 +142,24 @@ public final class SyncModule: Module {
         let sendKey = key.flatMap(UUID.init(uuidString:)) ?? UUID()
         return await sync.send(url: page, title: title, to: target, profileSyncId: profileSyncId, key: sendKey)
       }
+    }
+
+    AsyncFunction("nextShareFailure") { (promise: Promise) in
+      PageViewModule.main(promise) { () -> [String: String]? in
+        guard let item = await PhoneSyncHost.shared.outbox.nextFailure(), let device = item.device, let failure = item.failure else { return nil }
+        return ["id": item.id.uuidString, "device": device.name, "reason": failure.rawValue]
+      }
+    }
+
+    AsyncFunction("acknowledgeShareFailure") { (id: String, reason: String, promise: Promise) in
+      PageViewModule.main(promise) {
+        guard let key = UUID(uuidString: id), let failure = ShareSendFailure(rawValue: reason) else { return }
+        await SystemStore.shared?.acknowledgeFailure(key, failure: failure)
+      }
+    }
+
+    Function("setShareTelemetryPrivate") { (isPrivate: Bool) in
+      ShareTelemetryPrivacy.shared.setPrivate(isPrivate)
     }
 
     AsyncFunction("sendState") { (key: String, promise: Promise) in
@@ -158,12 +188,12 @@ public final class SyncModule: Module {
     }
 
     AsyncFunction("inbox") { () -> [[String: Any]] in
-      MainActor.assumeIsolated { SyncPayloads.inbox(PhoneSyncHost.shared.inbox.entries()) }
-    }.runOnQueue(.main)
+      SyncPayloads.inbox(PhoneSyncHost.inboxStore.entries())
+    }
 
     AsyncFunction("inboxApplied") { (ids: [Double]) in
-      try MainActor.assumeIsolated { try PhoneSyncHost.shared.inbox.applied(Set(ids.map { Int64($0) })) }
-    }.runOnQueue(.main)
+      try PhoneSyncHost.inboxStore.applied(Set(ids.compactMap { Int64(exactly: $0) }))
+    }
   }
 
   @MainActor
@@ -181,11 +211,13 @@ public final class SyncModule: Module {
     case .status:
       sendEvent("onSyncEvent", ["name": "sync.status", "status": SyncPayloads.object(SyncPayloads.status(host.service, isDemo: host.isDemo, inboxProblem: host.inbox.problem))])
     case .view:
-      sendEvent("onSyncEvent", ["name": "sync.view", "view": SyncPayloads.object(SyncPayloads.view(host.service))])
+      sendEvent("onSyncEvent", ["name": "sync.view", "view": SyncPayloads.object(SyncPayloads.view(host.service, selectionSequence: selectionSequence))])
     case .incoming:
       sendEvent("onSyncEvent", ["name": "sync.incoming", "tabs": host.incoming.map(SyncPayloads.received)])
     case .inbox(let count):
       sendEvent("onSyncEvent", ["name": "sync.inbox", "count": count])
+    case .shareFailed:
+      sendEvent("onSyncEvent", ["name": "sync.shareFailed"])
     }
   }
 }

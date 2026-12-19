@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use ardia_state::docks::{DockEdge, valid_panel_id};
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Element, ElementId, Global, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, SharedString, Styled, Window,
+    AnyElement, AnyView, App, Bounds, Element, Global, GlobalElementId, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels, SharedString, Styled, Window,
     div,
 };
 
@@ -64,7 +64,31 @@ slots! {
     MenusGroup = "menus.group",
     MenusPage = "menus.page",
     MenusToolbar = "menus.toolbar",
+    PageRoot = "page.root",
+    BookmarksRoot = "bookmarks.root",
+    DownloadsRoot = "downloads.root",
+    HistoryRoot = "history.root",
+    SettingsRoot = "settings.root",
+    SettingsSection = "settings.section",
+    OnboardingRoot = "onboarding.root",
+    TabSwitcherRoot = "tabSwitcher.root",
+    TabHoverCard = "tab.hoverCard",
+    BookmarksBar = "bookmarks.bar",
+    DownloadsPopover = "downloads.popover",
+    ProfileSwitcher = "profile.switcher",
+    ToastRoot = "toast.root",
+    FindBar = "find.bar",
+    PeekRoot = "peek.root",
+    MenusApp = "menus.app",
+    SidebarLayout = "sidebar.layout",
+    ComponentButton = "component.button",
 }
+
+#[path = "chrome_slot_inspection.rs"]
+pub mod inspection;
+
+#[path = "chrome_slot_layout.rs"]
+mod layout;
 
 const SLOT_COUNT: usize = SlotId::ALL.len();
 
@@ -78,26 +102,6 @@ impl SlotId {
 
     pub const fn index(self) -> usize {
         self as usize
-    }
-
-    pub const fn horizontal(self) -> bool {
-        matches!(
-            self,
-            SlotId::TabStripRoot
-                | SlotId::TabStripLeading
-                | SlotId::TabStripTrailing
-                | SlotId::ToolbarRoot
-                | SlotId::ToolbarLeading
-                | SlotId::ToolbarOmnibox
-                | SlotId::ToolbarTrailing
-                | SlotId::ToolbarExtensions
-                | SlotId::DockTop
-                | SlotId::DockBottom
-        )
-    }
-
-    pub const fn layered(self) -> bool {
-        matches!(self, SlotId::WindowRoot | SlotId::ContentOverlay)
     }
 
     pub const fn dock(edge: DockEdge) -> SlotId {
@@ -156,6 +160,7 @@ pub struct Contribution {
     pub mode: Composition,
     pub priority: i32,
     pub render: SlotRender,
+    key: Option<SharedString>,
 }
 
 impl Contribution {
@@ -171,7 +176,17 @@ impl Contribution {
             mode,
             priority: 0,
             render: Rc::new(render),
+            key: None,
         }
+    }
+
+    pub fn for_key(mut self, key: impl Into<SharedString>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    fn matches(&self, key: Option<&str>) -> bool {
+        self.key.as_deref().is_none_or(|target| Some(target) == key)
     }
 
     pub fn priority(mut self, priority: i32) -> Self {
@@ -207,6 +222,9 @@ pub struct SlotTable {
     muted: [bool; SLOT_COUNT],
     panels: [Vec<PanelEntry>; 4],
     private_owners: Vec<SharedString>,
+    latched: bool,
+    silenced: Vec<u64>,
+    highlight: Option<u64>,
 }
 
 impl Default for SlotTable {
@@ -217,6 +235,9 @@ impl Default for SlotTable {
             muted: [false; SLOT_COUNT],
             panels: std::array::from_fn(|_| Vec::new()),
             private_owners: Vec::new(),
+            latched: false,
+            silenced: Vec::new(),
+            highlight: None,
         }
     }
 }
@@ -240,16 +261,28 @@ fn ranks_before(a: &Entry, b: &Entry) -> std::cmp::Ordering {
 impl SlotTable {
     fn active(&self, slot: SlotId) -> bool {
         !self.muted[slot.index()]
-            && (!self.entries[slot.index()].is_empty()
-                || (slot.dock_edge().is_some() && self.any_panel()))
+            && (self.has_live_entry(slot) || (slot.dock_edge().is_some() && self.any_panel()))
+    }
+
+    fn heard(&self, id: u64) -> bool {
+        !self.silenced.contains(&id)
+    }
+
+    fn has_live_entry(&self, slot: SlotId) -> bool {
+        self.entries[slot.index()]
+            .iter()
+            .any(|entry| self.heard(entry.id))
     }
 
     fn any_panel(&self) -> bool {
-        self.panels.iter().any(|panels| !panels.is_empty())
+        self.panels
+            .iter()
+            .flatten()
+            .any(|entry| self.heard(entry.id))
     }
 
     fn contributed(&self, slot: SlotId) -> bool {
-        !self.muted[slot.index()] && !self.entries[slot.index()].is_empty()
+        !self.muted[slot.index()] && self.has_live_entry(slot)
     }
 
     fn replacer(&self, slot: SlotId) -> Option<&Entry> {
@@ -258,7 +291,15 @@ impl SlotTable {
         }
         self.entries[slot.index()]
             .iter()
-            .find(|entry| entry.contribution.mode == Composition::Replace)
+            .find(|entry| entry.contribution.mode == Composition::Replace && self.heard(entry.id))
+    }
+
+    fn latch(&mut self) {
+        self.latched = true;
+        self.muted = [true; SLOT_COUNT];
+        for revision in self.revisions.iter_mut() {
+            *revision += 1;
+        }
     }
 
     fn allows_private(&self, owner: &SharedString) -> bool {
@@ -281,6 +322,7 @@ pub struct ContributionInfo {
     pub mode: Composition,
     pub priority: i32,
     pub shadowed: bool,
+    pub silenced: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,6 +424,10 @@ impl SlotHandle {
                     table.revisions[SlotId::dock(edge).index()] += 1;
                     removed = true;
                 }
+            }
+            table.silenced.retain(|silenced| *silenced != self.id);
+            if table.highlight == Some(self.id) {
+                table.highlight = None;
             }
             removed
         })
@@ -644,31 +690,203 @@ pub fn set_muted(slot: SlotId, muted: bool, cx: &mut App) -> bool {
 }
 
 pub fn recover(cx: &mut App) -> bool {
-    let mut busy: Vec<SlotId> = match cx.try_global::<Registry>() {
-        Some(registry) => SlotId::ALL
-            .iter()
-            .copied()
-            .filter(|slot| registry.table.active(*slot))
-            .collect(),
-        None => return false,
-    };
-    if busy.is_empty() {
+    let busy = cx
+        .try_global::<Registry>()
+        .is_some_and(|registry| SlotId::ALL.iter().any(|slot| registry.table.active(*slot)));
+    if !busy && !crate::plugins::hooks::active(cx) {
         return false;
     }
-    for edge in DockEdge::ALL {
-        let dock = SlotId::dock(edge);
-        if !busy.contains(&dock) {
-            busy.push(dock);
-        }
+    latch(cx);
+    ardia_telemetry::counts::count("chrome_slots_recovered");
+    tell_safe_mode(true, cx);
+    true
+}
+
+pub type SafeModeObserver = Rc<dyn Fn(bool, &mut App)>;
+
+#[derive(Default)]
+struct SafeModeHook {
+    observer: Option<SafeModeObserver>,
+}
+
+impl Global for SafeModeHook {}
+
+pub fn observe_safe_mode(observer: SafeModeObserver, cx: &mut App) {
+    cx.default_global::<SafeModeHook>().observer = Some(observer);
+}
+
+fn tell_safe_mode(on: bool, cx: &mut App) {
+    let observer = cx
+        .try_global::<SafeModeHook>()
+        .and_then(|hook| hook.observer.clone());
+    if let Some(observer) = observer {
+        observer(on, cx);
+    }
+}
+
+fn latch(cx: &mut App) {
+    inspection::reset(cx);
+    edit(cx, SlotTable::latch);
+    crate::keybindings::plugins::cancel_pending(cx);
+}
+
+fn unlatch(cx: &mut App) -> bool {
+    let muted = cx.try_global::<Registry>().is_some_and(|registry| {
+        registry.table.latched || registry.table.muted.iter().any(|muted| *muted)
+    });
+    if !muted {
+        return false;
     }
     edit(cx, |table| {
-        for slot in &busy {
-            table.muted[slot.index()] = true;
+        table.latched = false;
+        table.muted = [false; SLOT_COUNT];
+        for revision in table.revisions.iter_mut() {
+            *revision += 1;
+        }
+    });
+    true
+}
+
+pub fn enter_safe_mode(cx: &mut App) -> bool {
+    if is_latched(cx) {
+        return false;
+    }
+    latch(cx);
+    ardia_telemetry::counts::count("chrome_slots_safe_mode_latched");
+    tell_safe_mode(true, cx);
+    true
+}
+
+pub fn exit_safe_mode(cx: &mut App) -> bool {
+    if !unlatch(cx) {
+        return false;
+    }
+    tell_safe_mode(false, cx);
+    true
+}
+
+pub fn acknowledge_safe_mode(on: bool, cx: &mut App) -> bool {
+    if !on {
+        return unlatch(cx);
+    }
+    if is_latched(cx) {
+        return false;
+    }
+    latch(cx);
+    true
+}
+
+pub fn is_latched(cx: &App) -> bool {
+    cx.try_global::<Registry>()
+        .is_some_and(|registry| registry.table.latched)
+}
+
+pub fn latched() -> bool {
+    with_table(|table| table.latched).unwrap_or(false)
+}
+
+fn owning_slot(table: &SlotTable, id: u64) -> Option<SlotId> {
+    SlotId::ALL
+        .iter()
+        .copied()
+        .find(|slot| {
+            table.entries[slot.index()]
+                .iter()
+                .any(|entry| entry.id == id)
+        })
+        .or_else(|| {
+            DockEdge::ALL
+                .into_iter()
+                .find(|edge| {
+                    table.panels[edge_index(*edge)]
+                        .iter()
+                        .any(|entry| entry.id == id)
+                })
+                .map(SlotId::dock)
+        })
+}
+
+pub fn set_contribution_muted(id: u64, muted: bool, cx: &mut App) -> bool {
+    let known = cx
+        .try_global::<Registry>()
+        .and_then(|registry| owning_slot(&registry.table, id));
+    let Some(slot) = known else {
+        return false;
+    };
+    edit(cx, |table| {
+        let at = table.silenced.iter().position(|silenced| *silenced == id);
+        match (muted, at) {
+            (true, None) => table.silenced.push(id),
+            (false, Some(at)) => {
+                table.silenced.swap_remove(at);
+            }
+            _ => return false,
+        }
+        table.revisions[slot.index()] += 1;
+        true
+    })
+}
+
+pub fn contribution_muted(id: u64, cx: &App) -> bool {
+    cx.try_global::<Registry>()
+        .is_some_and(|registry| registry.table.silenced.contains(&id))
+}
+
+pub fn set_highlight(id: Option<u64>, cx: &mut App) -> bool {
+    let current = cx
+        .try_global::<Registry>()
+        .and_then(|registry| registry.table.highlight);
+    if current == id {
+        return false;
+    }
+    edit(cx, |table| {
+        let slots: Vec<SlotId> = [current, id]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| owning_slot(table, id))
+            .collect();
+        table.highlight = id;
+        for slot in slots {
             table.revisions[slot.index()] += 1;
         }
     });
-    ardia_telemetry::counts::count("chrome_slots_recovered");
     true
+}
+
+pub fn highlighted() -> Option<u64> {
+    with_table(|table| table.highlight).flatten()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelInfo {
+    pub id: u64,
+    pub panel: SharedString,
+    pub title: SharedString,
+    pub owner: SharedString,
+    pub edge: DockEdge,
+    pub silenced: bool,
+}
+
+pub fn dock_panels(cx: &App) -> Vec<PanelInfo> {
+    let Some(registry) = cx.try_global::<Registry>() else {
+        return Vec::new();
+    };
+    let table = &registry.table;
+    DockEdge::ALL
+        .into_iter()
+        .flat_map(|edge| {
+            table.panels[edge_index(edge)]
+                .iter()
+                .map(move |entry| PanelInfo {
+                    id: entry.id,
+                    panel: entry.panel.id.clone(),
+                    title: entry.panel.title.clone(),
+                    owner: entry.panel.owner.clone(),
+                    edge,
+                    silenced: table.silenced.contains(&entry.id),
+                })
+        })
+        .collect()
 }
 
 pub fn is_muted(slot: SlotId, cx: &App) -> bool {
@@ -676,7 +894,7 @@ pub fn is_muted(slot: SlotId, cx: &App) -> bool {
         .is_some_and(|registry| registry.table.muted[slot.index()])
 }
 
-fn info(entry: &Entry, shadowed: bool) -> ContributionInfo {
+fn info(entry: &Entry, shadowed: bool, silenced: bool) -> ContributionInfo {
     ContributionInfo {
         id: entry.id,
         owner: entry.contribution.owner.clone(),
@@ -684,47 +902,13 @@ fn info(entry: &Entry, shadowed: bool) -> ContributionInfo {
         mode: entry.contribution.mode,
         priority: entry.contribution.priority,
         shadowed,
+        silenced,
     }
 }
 
-pub fn contributions(slot: SlotId, cx: &App) -> Vec<ContributionInfo> {
-    let Some(registry) = cx.try_global::<Registry>() else {
-        return Vec::new();
-    };
-    let table = &registry.table;
-    let winner = table.replacer(slot).map(|entry| entry.id);
-    table.entries[slot.index()]
-        .iter()
-        .map(|entry| {
-            let shadowed = entry.contribution.mode == Composition::Replace
-                && winner.is_some_and(|winner| winner != entry.id);
-            info(entry, shadowed || table.muted[slot.index()])
-        })
-        .collect()
-}
-
-pub fn conflicts(cx: &App) -> Vec<SlotConflict> {
-    let Some(registry) = cx.try_global::<Registry>() else {
-        return Vec::new();
-    };
-    let table = &registry.table;
-    SlotId::ALL
-        .iter()
-        .filter_map(|slot| {
-            let mut replacers = table.entries[slot.index()]
-                .iter()
-                .filter(|entry| entry.contribution.mode == Composition::Replace);
-            let winner = replacers.next()?;
-            let shadowed: Vec<ContributionInfo> =
-                replacers.map(|entry| info(entry, true)).collect();
-            (!shadowed.is_empty()).then(|| SlotConflict {
-                slot: *slot,
-                winner: info(winner, false),
-                shadowed,
-            })
-        })
-        .collect()
-}
+#[path = "chrome_slot_conflicts.rs"]
+mod resolution;
+pub use resolution::{conflicts, contributions, inline_count};
 
 pub fn sync_thread(cx: &App) {
     let current = cx
@@ -747,11 +931,12 @@ fn with_table<R>(read: impl FnOnce(&SlotTable) -> R) -> Option<R> {
 }
 
 pub fn any() -> bool {
-    with_table(|table| {
-        table.entries.iter().any(|entries| !entries.is_empty())
-            || table.panels.iter().any(|panels| !panels.is_empty())
-    })
-    .unwrap_or(false)
+    inspection::is_open()
+        || with_table(|table| {
+            table.entries.iter().any(|entries| !entries.is_empty())
+                || table.panels.iter().any(|panels| !panels.is_empty())
+        })
+        .unwrap_or(false)
 }
 
 pub fn active(slot: SlotId) -> bool {
@@ -765,6 +950,27 @@ pub fn contributed(slot: SlotId) -> bool {
 pub fn contributed_in(slot: SlotId, private: bool) -> bool {
     with_table(|table| table.contributed(slot) && (!private || table.private_entries(slot)))
         .unwrap_or(false)
+}
+
+pub fn shown_in(slot: SlotId, window: &str) -> bool {
+    visible(slot, window, |_| true)
+}
+
+pub fn shown_for(slot: SlotId, window: &str, key: Option<&str>) -> bool {
+    visible(slot, window, |entry| entry.contribution.matches(key))
+}
+
+fn visible(slot: SlotId, window: &str, matches: impl Fn(&Entry) -> bool) -> bool {
+    let private = private_window(window);
+    with_table(|table| {
+        table.active(slot)
+            && table.entries[slot.index()].iter().any(|entry| {
+                table.heard(entry.id)
+                    && matches(entry)
+                    && (!private || table.allows_private(&entry.contribution.owner))
+            })
+    })
+    .unwrap_or(false)
 }
 
 pub fn private_allowed(owner: &str) -> bool {
@@ -801,6 +1007,16 @@ pub fn shown_dock_panels_in(
     docks: &ardia_state::docks::Docks,
     private: bool,
 ) -> Vec<(DockEdge, DockPanel)> {
+    shown_dock_handles_in(docks, private)
+        .into_iter()
+        .map(|(edge, _, panel)| (edge, panel))
+        .collect()
+}
+
+pub fn shown_dock_handles_in(
+    docks: &ardia_state::docks::Docks,
+    private: bool,
+) -> Vec<(DockEdge, u64, DockPanel)> {
     with_table(|table| {
         DockEdge::ALL
             .into_iter()
@@ -809,14 +1025,37 @@ pub fn shown_dock_panels_in(
                     .iter()
                     .map(move |entry| (home, entry))
             })
+            .filter(|(_, entry)| table.heard(entry.id))
             .filter(|(_, entry)| !private || table.allows_private(&entry.panel.owner))
             .filter(|(_, entry)| !docks.is_removed(&entry.panel.id))
             .map(|(home, entry)| (docks.edge_of(&entry.panel.id).unwrap_or(home), entry))
             .filter(|(edge, _)| !table.muted[SlotId::dock(*edge).index()])
-            .map(|(edge, entry)| (edge, entry.panel.clone()))
+            .map(|(edge, entry)| (edge, entry.id, entry.panel.clone()))
             .collect()
     })
     .unwrap_or_default()
+}
+
+pub fn highlight_outline() -> gpui::Hsla {
+    crate::primitives::theme_bridge::hsla(ardia_theme::tokens::DARK.form_accent)
+}
+
+pub(crate) fn outlined(id: u64, fills: bool, element: AnyElement) -> AnyElement {
+    let selector = format!("slot-highlight:{id}");
+    let frame = div().relative();
+    let frame = if fills { frame.size_full() } else { frame };
+    frame
+        .child(element)
+        .child(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .absolute()
+                .inset_0()
+                .border_2()
+                .border_color(highlight_outline()),
+        )
+        .into_any_element()
 }
 
 fn guarded(owner: &SharedString, render: impl FnOnce() -> AnyElement) -> AnyElement {
@@ -848,6 +1087,21 @@ pub fn compose_covered(
     default: impl FnOnce() -> AnyElement,
     cover: Option<Cover<'_>>,
 ) -> AnyElement {
+    inspection::track(
+        slot,
+        window,
+        key,
+        compose_inner(slot, window, key, default, cover),
+    )
+}
+
+fn compose_inner(
+    slot: SlotId,
+    window: &str,
+    key: Option<&str>,
+    default: impl FnOnce() -> AnyElement,
+    cover: Option<Cover<'_>>,
+) -> AnyElement {
     let table = THREAD_TABLE.with_borrow(|thread| {
         thread
             .as_ref()
@@ -864,11 +1118,21 @@ pub fn compose_covered(
     let context = SlotContext { slot, window, key };
     let entries: Vec<&Entry> = table.entries[slot.index()]
         .iter()
+        .filter(|entry| table.heard(entry.id) && entry.contribution.matches(key))
         .filter(|entry| !private || table.allows_private(&entry.contribution.owner))
         .collect();
+    let lit = table.highlight;
     let covered = |element: AnyElement| match cover {
         Some(cover) => cover(element),
         None => element,
+    };
+    let rendered = |entry: &Entry, fills: bool, render: &dyn Fn() -> AnyElement| {
+        let element = guarded(&entry.contribution.owner, render);
+        if lit == Some(entry.id) {
+            outlined(entry.id, fills, element)
+        } else {
+            element
+        }
     };
     let replacer = entries
         .iter()
@@ -876,9 +1140,9 @@ pub fn compose_covered(
         .find(|entry| entry.contribution.mode == Composition::Replace);
     let mut base = match replacer {
         Some(entry) => {
-            let inner = default();
-            covered(guarded(&entry.contribution.owner, || {
-                (entry.contribution.render)(&context, Some(inner))
+            let inner = RefCell::new(Some(default()));
+            covered(rendered(entry, true, &|| {
+                (entry.contribution.render)(&context, inner.borrow_mut().take())
             }))
         }
         None => default(),
@@ -889,8 +1153,9 @@ pub fn compose_covered(
         .copied()
         .filter(|entry| entry.contribution.mode == Composition::Wrap)
     {
-        base = covered(guarded(&entry.contribution.owner, || {
-            (entry.contribution.render)(&context, Some(base))
+        let inner = RefCell::new(Some(base));
+        base = covered(rendered(entry, true, &|| {
+            (entry.contribution.render)(&context, inner.borrow_mut().take())
         }));
     }
     let mut before = entries
@@ -907,7 +1172,7 @@ pub fn compose_covered(
         return base;
     }
     let render = |entry: &Entry| {
-        covered(guarded(&entry.contribution.owner, || {
+        covered(rendered(entry, slot.layered(), &|| {
             (entry.contribution.render)(&context, None)
         }))
     };
@@ -922,25 +1187,7 @@ pub fn compose_covered(
             .children(after.map(render).map(layer))
             .into_any_element();
     }
-    let row = div().flex().when_horizontal(slot.horizontal());
-    row.children(before.map(render))
-        .child(base)
-        .children(after.map(render))
-        .into_any_element()
-}
-
-trait Axis {
-    fn when_horizontal(self, horizontal: bool) -> Self;
-}
-
-impl Axis for gpui::Div {
-    fn when_horizontal(self, horizontal: bool) -> Self {
-        if horizontal {
-            self.flex_row().items_center()
-        } else {
-            self.flex_col()
-        }
-    }
+    layout::inline(slot, before.map(render), base, after.map(render))
 }
 
 #[derive(Default)]
@@ -1038,14 +1285,6 @@ impl Portal {
 impl Element for Portal {
     type RequestLayoutState = ();
     type PrepaintState = Option<gpui::CaughtPrepaintToken>;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,
@@ -1156,14 +1395,6 @@ impl Element for NativeSlot {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -1230,14 +1461,6 @@ impl Element for Tracked {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -1292,6 +1515,27 @@ pub fn view_contribution(
             .into_any_element()
     })
 }
+
+#[path = "chrome_slots_window_views.rs"]
+mod window_views;
+
+pub use window_views::{MAX_WINDOW_VIEWS, MakeWindowView, window_view_contribution};
+
+pub fn forget_window_views(window: &str) -> usize {
+    window_views::forget_window(window)
+}
+
+pub fn kept_window_views(window: &str) -> Vec<(&'static str, usize)> {
+    window_views::kept_for(window)
+}
+
+#[cfg(test)]
+#[path = "chrome_slots_latch_tests.rs"]
+mod latch_tests;
+
+#[cfg(test)]
+#[path = "chrome_slots_safe_mode_tests.rs"]
+mod safe_mode_tests;
 
 #[cfg(test)]
 mod tests {

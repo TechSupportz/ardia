@@ -17,9 +17,9 @@ export type WashPhase = "idle" | "waiting" | "showing" | "finishing" | "fading" 
 
 export type WashInput = { progress: number; loading: boolean; snap: number; trickles: boolean; reduced: boolean };
 
-export type WashState = { phase: WashPhase; clock: number; fill: number; velocity: number; creep: number; alpha: number; from: number; fromAlpha: number; snap: number; revealed: boolean };
+export type WashState = { phase: WashPhase; clock: number; loadAge: number | null; fill: number; velocity: number; creep: number; alpha: number; from: number; fromAlpha: number; snap: number; revealed: boolean };
 
-export const IDLE_WASH: WashState = { phase: "idle", clock: 0, fill: 0, velocity: 0, creep: 0, alpha: 0, from: 0, fromAlpha: 0, snap: 0, revealed: false };
+export const IDLE_WASH: WashState = { phase: "idle", clock: 0, loadAge: null, fill: 0, velocity: 0, creep: 0, alpha: 0, from: 0, fromAlpha: 0, snap: 0, revealed: false };
 
 export const IDLE_WASH_INPUT: WashInput = { progress: 0, loading: false, snap: 0, trickles: true, reduced: false };
 
@@ -104,7 +104,7 @@ export function stepWash(was: WashState, input: WashInput, elapsedMs: number): W
     return { ...state, phase: "finishing", clock: 0, alpha, from: state.fill, velocity: 0 };
   }
   if (state.phase === "finishing") {
-    if (input.loading) return { ...state, phase: "clearing", clock: 0, fromAlpha: state.alpha };
+    if (input.loading) return { ...state, phase: "clearing", clock: 0, loadAge: 0, fromAlpha: state.alpha };
     const clock = state.clock + dt;
     const t = Math.min(1, clock / LOAD_WASH.finishMs);
     const fill = state.from + (1 - state.from) * easeOutCubic(t);
@@ -112,15 +112,20 @@ export function stepWash(was: WashState, input: WashInput, elapsedMs: number): W
     return t >= 1 ? { ...state, phase: "fading", clock: 0, fill: 1, alpha, fromAlpha: alpha } : { ...state, clock, fill, alpha };
   }
   if (state.phase === "fading") {
-    if (input.loading) return { ...state, phase: "clearing", clock: 0, fromAlpha: state.alpha };
+    if (input.loading) return { ...state, phase: "clearing", clock: 0, loadAge: 0, fromAlpha: state.alpha };
     const clock = state.clock + dt;
     const t = Math.min(1, clock / LOAD_WASH.fadeOutMs);
     return t >= 1 ? reset(state, "idle") : { ...state, clock, alpha: state.fromAlpha * (1 - smoothstep(t)) };
   }
   const clock = state.clock + dt;
+  const loadAge = !input.loading ? null : state.loadAge === null ? 0 : state.loadAge + dt;
   const t = Math.min(1, clock / LOAD_WASH.clearMs);
-  if (t >= 1) return reset(state, input.loading ? "waiting" : "idle");
-  return { ...state, clock, alpha: state.fromAlpha * (1 - t) };
+  if (t >= 1) {
+    if (loadAge === null) return reset(state, "idle");
+    const waiting = reset(state, "waiting");
+    return loadAge >= LOAD_WASH.revealDelayMs ? { ...waiting, phase: "showing", revealed: true } : { ...waiting, clock: loadAge };
+  }
+  return { ...state, clock, loadAge, alpha: state.fromAlpha * (1 - t) };
 }
 
 export function washRests(state: WashState, input: WashInput): boolean {
@@ -129,4 +134,122 @@ export function washRests(state: WashState, input: WashInput): boolean {
   if (state.phase !== "showing" || !input.loading || state.alpha < 1) return false;
   const settled = LOAD_WASH.settleShare;
   return washCeiling(input) - state.creep < settled && Math.abs(state.creep - state.fill) < settled && Math.abs(state.velocity) < settled;
+}
+
+export type NativeLoadRevealTimer = {
+  schedule: (run: () => void, ms: number) => unknown;
+  cancel: (handle: unknown) => void;
+};
+
+export type NativeLoadRevealKey = string | number;
+
+export type NativeLoadRevealShow = (progress: number, isLoading: boolean, loadId?: NativeLoadRevealKey) => void;
+
+export type NativeLoadRevealTracker = {
+  watch: (
+    tabId: string,
+    subscribe: (show: NativeLoadRevealShow) => () => void,
+    onReveal: () => void,
+    timer?: NativeLoadRevealTimer,
+  ) => () => void;
+  finish: (tabId: string) => void;
+  forget: (tabId: string) => void;
+  size: () => number;
+};
+
+const defaultRevealTimer: NativeLoadRevealTimer = {
+  schedule: (run, ms) => setTimeout(run, ms),
+  cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+const ACTIVE_NATIVE_LOAD = Symbol("activeNativeLoad");
+const MAX_TRACKED_NATIVE_LOADS = 128;
+
+export function createNativeLoadRevealTracker(maxTracked = MAX_TRACKED_NATIVE_LOADS): NativeLoadRevealTracker {
+  const limit = Math.max(1, Math.floor(maxTracked));
+  const countedLoads = new Map<string, NativeLoadRevealKey | typeof ACTIVE_NATIVE_LOAD>();
+  const touchCounted = (tabId: string, key: NativeLoadRevealKey | typeof ACTIVE_NATIVE_LOAD) => {
+    countedLoads.delete(tabId);
+    while (countedLoads.size >= limit) {
+      const oldest = countedLoads.keys().next().value;
+      if (oldest === undefined) break;
+      countedLoads.delete(oldest);
+    }
+    countedLoads.set(tabId, key);
+  };
+  return {
+    watch: (tabId, subscribe, onReveal, timer = defaultRevealTimer) => {
+      let active = true;
+      let pending: unknown = null;
+      let pendingKey: NativeLoadRevealKey | typeof ACTIVE_NATIVE_LOAD | null = null;
+      const clear = () => {
+        if (pending !== null) {
+          timer.cancel(pending);
+          pending = null;
+        }
+        pendingKey = null;
+      };
+      const stop = subscribe((_progress, loading, loadId) => {
+        if (!active) return;
+        if (!loading) {
+          clear();
+          countedLoads.delete(tabId);
+          return;
+        }
+        const key = loadId ?? ACTIVE_NATIVE_LOAD;
+        if (countedLoads.has(tabId)) {
+          if (countedLoads.get(tabId) === key) {
+            touchCounted(tabId, key);
+            clear();
+            return;
+          }
+          countedLoads.delete(tabId);
+        }
+        if (pending !== null && pendingKey === key) return;
+        clear();
+        pendingKey = key;
+        const handle = timer.schedule(() => {
+          pending = null;
+          if (!active || pendingKey !== key) return;
+          pendingKey = null;
+          if (countedLoads.get(tabId) === key) return;
+          touchCounted(tabId, key);
+          onReveal();
+        }, LOAD_WASH.revealDelayMs);
+        if (pendingKey === key) pending = handle;
+      });
+      return () => {
+        active = false;
+        clear();
+        stop();
+      };
+    },
+    finish: (tabId) => {
+      countedLoads.delete(tabId);
+    },
+    forget: (tabId) => {
+      countedLoads.delete(tabId);
+    },
+    size: () => countedLoads.size,
+  };
+}
+
+const defaultNativeLoadRevealTracker = createNativeLoadRevealTracker();
+
+export function watchNativeLoadReveal(
+  tabId: string,
+  subscribe: (show: NativeLoadRevealShow) => () => void,
+  onReveal: () => void,
+  timer: NativeLoadRevealTimer = defaultRevealTimer,
+  tracker: NativeLoadRevealTracker = defaultNativeLoadRevealTracker,
+): () => void {
+  return tracker.watch(tabId, subscribe, onReveal, timer);
+}
+
+export function finishNativeLoadReveal(tabId: string) {
+  defaultNativeLoadRevealTracker.finish(tabId);
+}
+
+export function forgetNativeLoadReveal(tabId: string) {
+  defaultNativeLoadRevealTracker.forget(tabId);
 }

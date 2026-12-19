@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ActivityIndicator, BackHandler, StyleSheet, Text, View, type ViewInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { cameraErrorAccess, makeScanJudge, openCameraSettings, prepareCamera, type CameraAccess } from "../../state/sync/scan";
-import { haptics } from "../../state/app/haptics";
+import { haptic } from "../../state/app/haptics";
 import { MAC_HINT, SCAN_REJECTED } from "../../state/sync/syncRules";
 import { copy } from "../../lib/platformCopy";
 import { actionWords, dismissWords, syncWords } from "../../lib/sharedWords";
-import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
+import Animated, { FadeIn, ReduceMotion, FadeOut } from "react-native-reanimated";
 import Svg, { Path } from "react-native-svg";
 import { ActionButton, CodeCamera, controlSize, font, ink, ModalOverlay, Portal, scanInk, scanLayout, scanMotion, smoothCorners, space, Symbol, tabsMotion } from "../ui";
 import { OverlayCancelButton } from "../ui/LookViews";
@@ -20,37 +20,54 @@ export function SyncScan({ onScan, onEnterWords, onCancel, inline = false, retur
   const [access, setAccess] = useState<CameraAccess | "checking">("checking");
   const [rejected, setRejected] = useState(false);
   const judge = useRef(makeScanJudge()).current;
-  const done = useRef(false);
+  const exit = useRef<"open" | "leaving" | "cancelled" | "closed">("open");
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [leaving, setLeaving] = useState(false);
-  const leave = (then: () => void) => {
-    if (leaving) return;
+  const leave = (then: () => void, reason: "leaving" | "cancelled" = "leaving") => {
+    const current = exit.current;
+    if (current !== "open" && !(current === "leaving" && reason === "cancelled")) return;
+    if (timer.current !== null) clearTimeout(timer.current);
+    exit.current = reason;
     setLeaving(true);
-    setTimeout(then, scanMotion.cameraStopMs);
+    timer.current = setTimeout(() => {
+      if (exit.current !== reason) return;
+      timer.current = null;
+      exit.current = "closed";
+      then();
+    }, scanMotion.cameraStopMs);
   };
+  const cancel = () => leave(onCancel, "cancelled");
+  useLayoutEffect(() => {
+    exit.current = "open";
+    return () => {
+      exit.current = "closed";
+      if (timer.current !== null) clearTimeout(timer.current);
+      timer.current = null;
+    };
+  }, []);
   useEffect(() => {
     void prepareCamera().then(setAccess);
   }, []);
   useEffect(() => {
     const back = BackHandler.addEventListener("hardwareBackPress", () => {
-      leave(onCancel);
+      cancel();
       return true;
     });
     return () => back.remove();
   }, [onCancel, leaving]);
   const read = (text: string) => {
-    if (done.current) return;
+    if (exit.current !== "open") return;
     const verdict = judge(text);
     if (verdict.kind === "accept") {
-      done.current = true;
       const phrase = verdict.phrase;
       leave(() => onScan(phrase));
+      haptic("detent");
     } else if (verdict.kind === "reject") {
-      haptics.error();
+      haptic("error");
       setRejected(true);
     }
   };
   const cancelButton = useRef<ViewInstance>(null);
-  const cancel = () => leave(onCancel);
   const screen = (
       <ModalOverlay open closing={leaving} onDismiss={cancel} focus={cancelButton} returnFocusTo={returnFocusTo} testID="syncScanner" style={styles.screen}>
         {access === "checking" ? <ActivityIndicator style={styles.center} color={ink.white} /> : null}
@@ -71,7 +88,7 @@ export function SyncScan({ onScan, onEnterWords, onCancel, inline = false, retur
               </View>
               <FinderCorners />
               {rejected ? (
-                <Animated.Text testID="scanRejected" entering={FadeIn.duration(tabsMotion.fade)} exiting={FadeOut.duration(tabsMotion.fade)} style={[font.subheadline, styles.medium, styles.white, styles.rejected]}>
+                <Animated.Text testID="scanRejected" entering={FadeIn.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never)} exiting={FadeOut.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never)} style={[font.subheadline, styles.medium, styles.white, styles.rejected]}>
                   {SCAN_REJECTED}
                 </Animated.Text>
               ) : (

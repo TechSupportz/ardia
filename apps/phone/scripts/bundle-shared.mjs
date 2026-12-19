@@ -16,6 +16,7 @@ const BUNDLES = [
   { file: "ardia-core.js", global: "ArdiaCore", entry: "packages/core/src/mobile.ts" },
 ];
 
+const JSON_IMPORT = /^import\s+(\w+)\s+from\s+"([^"]+\.json)"\s+with\s+\{\s*type:\s*"json"\s*\};?[^\S\n]*$/gm;
 const IMPORT = /^import\s+(?:type\s+)?(?:\{([^}]*)\}|\*\s+as\s+(\w+))\s+from\s+"([^"]+)";?[^\S\n]*$/gm;
 const EXPORT_FROM = /^export\s+(?:\*|\{([^}]*)\})\s+from\s+"([^"]+)";?[^\S\n]*$/gm;
 const EXPORT_DECL = /^export\s+(?:(async\s+)?function\*?|const|let|var|class)\s+([A-Za-z_$][\w$]*)/gm;
@@ -37,6 +38,10 @@ function bundle({ entry, global }) {
   const visit = (path) => {
     if (modules.has(path)) return;
     const source = readFileSync(join(root, path), "utf8");
+    if (path.endsWith(".json")) {
+      modules.set(path, { code: `const __json = ${JSON.stringify(JSON.parse(source))};`, exported: [{ local: "__json", as: "default" }], reexports: [] });
+      return;
+    }
     const templates = [];
     let code = stripTypeScriptTypes(source, { mode: "strip" }).replace(TEMPLATE, (literal) => `\u0000${templates.push(literal) - 1}\u0000`);
     const deps = [];
@@ -53,6 +58,7 @@ function bundle({ entry, global }) {
       reexports.push({ target, list: list === undefined ? null : names(list) });
       return "";
     });
+    code = code.replace(JSON_IMPORT, (_, name, spec) => `const { default: ${name} } = __require(${JSON.stringify(dep(spec))});`);
     code = code.replace(IMPORT, (_, list, star, spec) => {
       const target = dep(spec);
       if (star) return `const ${star} = __require(${JSON.stringify(target)});`;

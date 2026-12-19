@@ -1,4 +1,4 @@
-import { pageObscuresInsets } from "@ardia/phone-native";
+import { pageObscuresInsets, pageSoftScrollEdges } from "@ardia/phone-native";
 import { createContext, useContext, type ReactNode } from "react";
 import { Platform } from "react-native";
 import { designFor, type Design } from "../../lib/design";
@@ -38,6 +38,8 @@ export const usePageUnderBars = () => {
   const design = useDesign();
   return (design === "redesigned" || design === "material") && pageObscuresInsets();
 };
+
+export const usePageSoftScrollEdges = () => usePageUnderBars() && pageSoftScrollEdges();
 
 export function DesignProvider({ design, children }: { design: Design; children: ReactNode }) {
   return <DesignContext.Provider value={design}>{children}</DesignContext.Provider>;

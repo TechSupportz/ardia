@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
 import { checkRepo, checkTexts, evaluate, reaching } from "./cache-trust.mjs";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -24,6 +25,27 @@ const problems = (text, extra = {}) => checkTexts({ workflows: { "w.yml": text, 
 
 test("no untrusted run in this repository can write a cache a trusted run restores", () => {
   assert.deepEqual(checkRepo(ROOT), []);
+});
+
+test("Linux install containers save on main pushes and allow main dispatches for deb only", () => {
+  const { steps } = parse(readFileSync(new URL("../../.github/workflows/linux.yml", import.meta.url), "utf8")).jobs["gpui-install"];
+  const restore = steps.find((step) => step.id === "distro-cache");
+  assert.match(restore.uses, /^actions\/cache\/restore@/);
+  assert.equal(restore.with.key, "linux-distro-v1-${{ matrix.suite }}-${{ steps.apt-meta.outputs.week }}${{ (matrix.suite == 'rpm-alma' || matrix.suite == 'rpm-fedora') && '-repodata' || '' }}");
+  const save = steps.find((step) => step.uses?.startsWith("actions/cache/save@") && step.with.path === restore.with.path);
+  assert.equal(save.with.key, "${{ steps.distro-cache.outputs.cache-primary-key }}");
+  for (const step of [steps.find((step) => step.id === "distro-packages"), save]) {
+    assert.equal(evaluate(step.if, "pull_request"), false);
+    const ready = step.if.replace("steps.install.outputs.tested", "'true'")
+      .replace("steps.distro-cache.outputs.cache-hit", "'false'").replace("steps.distro-packages.outputs.save", "'true'");
+    const main = ready.replace("github.ref", "'refs/heads/main'");
+    for (const suite of ["deb", "rpm-fedora", "flatpak-ubuntu"]) {
+      const condition = main.replace("matrix.suite", `'${suite}'`);
+      assert.equal(evaluate(condition, "push"), true);
+      assert.equal(evaluate(condition, "workflow_dispatch"), suite === "deb");
+    }
+    assert.equal(evaluate(ready.replace("github.ref", "'refs/heads/topic'"), "workflow_dispatch"), false);
+  }
 });
 
 test("the check sees this repository's untrusted events, reusable calls and composite actions", () => {

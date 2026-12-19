@@ -27,6 +27,19 @@ struct PageMediaReportTests {
     #expect(report.plays == 2)
   }
 
+  @Test func playbackGenerationsReachFullscreenCommands() throws {
+    for playback in [7, Int(Int32.max)] {
+      let report = try #require(PageMediaReport.parse(Self.playing.merging(["playback": playback]) { _, value in value }))
+      #expect(report.playback == playback)
+      let script = try #require(PageMediaCommand.pause.script(token: report.token, seconds: nil, stamp: report.playback, clock: 900, fullscreen: true))
+      #expect(script.contains("\"fullscreen:pause\", 0, \(playback), 900)"))
+    }
+    #expect(PageMediaReport.parse(Self.playing)?.playback == 0)
+    for invalid: Any in [0, -1, 1.5, 2_147_483_648, Double.infinity, Double.nan, true, "7"] {
+      #expect(PageMediaReport.parse(Self.playing.merging(["playback": invalid]) { _, value in value })?.playback == 0)
+    }
+  }
+
   @Test func refusesReportsWithoutAKnownShape() {
     #expect(PageMediaReport.parse(nil) == nil)
     #expect(PageMediaReport.parse("media") == nil)
@@ -119,6 +132,26 @@ struct PageMediaCommandTests {
     #expect(depart.contains(", 3, 900, 850)"))
     let play = try #require(PageMediaCommand.play.script(token: "abc123def0", seconds: nil, clock: 900, leftAt: 850))
     #expect(!play.contains("850"))
+  }
+
+  @Test func aSeekSendsAWholeSecondAndRefusesANegativeOrUnreadableOne() throws {
+    #expect(PageMediaCommand.seekSecond(41.6) == 42)
+    #expect(PageMediaCommand.seekSecond(0) == 0)
+    for refused in [nil, -1, .nan, .infinity, 8.0 * 24 * 3600] as [Double?] {
+      #expect(PageMediaCommand.seekSecond(refused) == nil)
+    }
+    let seek = try #require(PageMediaCommand.seek.script(token: "abc123def0", seconds: 42, clock: 900))
+    #expect(seek.contains("\"seek\", 42, 0, 900)"))
+    #expect(PageMediaCommand.seek.script(token: "abc123def0", seconds: nil) == nil)
+  }
+
+  @Test func fullscreenCommandsCarryThePlaybackAndDispatchScope() throws {
+    for command in [PageMediaCommand.play, .pause, .skip, .seek] {
+      let script = try #require(command.script(token: "abc123def0", seconds: 15, stamp: 7, clock: 900, fullscreen: true))
+      #expect(script.contains("\"fullscreen:\(command.rawValue)\", \(command == .skip || command == .seek ? 15 : 0), 7, 900)"))
+      #expect(command.script(token: "abc123def0", seconds: 15, fullscreen: true) == nil)
+    }
+    #expect(PageMediaCommand.next.script(token: "abc123def0", seconds: nil, stamp: 7, fullscreen: true) == nil)
   }
 
   @Test func skipsOnlyByTheOfferedLengths() {
@@ -1105,9 +1138,9 @@ struct PageMediaDepartureRunTests {
     let held = HeldDeparture([music, video])
     let run = held.run(privacy: ["music": false, "video": false], answerLimit: .milliseconds(200), realTime: true)
     let clock = ContinuousClock()
-    let started = clock.now
     let work = Task { await run.run(orders([music, video])) }
     await held.until { held.pending == 2 }
+    let started = clock.now
     held.answer(1, from: video)
     guard await value(of: work, within: .seconds(20)) != nil else {
       Issue.record("the run didn't end within 20 s of its 200 ms bound")
@@ -1356,10 +1389,12 @@ final class HeldResponses: NSObject, WKURLSchemeHandler {
     for one in ready { one.resume(returning: holding) }
   }
 
-  func release() {
+  func release(failing error: (any Error)? = nil) {
     let releasing = held
     held.removeAll()
-    for task in releasing { answer(task) }
+    for task in releasing {
+      if let error { task.didFailWithError(error) } else { answer(task) }
+    }
   }
 
   private func answer(_ task: any WKURLSchemeTask) {

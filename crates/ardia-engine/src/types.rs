@@ -449,7 +449,6 @@ impl Modifiers {
     pub const NUMERIC_PAD: Self = Self(1 << 21);
     pub const HELP: Self = Self(1 << 22);
     pub const FUNCTION: Self = Self(1 << 23);
-    pub const DEVICE_INDEPENDENT: Self = Self(0xffff_0000);
     pub const CHORD: Self =
         Self(Self::SHIFT.0 | Self::CONTROL.0 | Self::OPTION.0 | Self::COMMAND.0 | Self::FUNCTION.0);
 
@@ -634,6 +633,16 @@ pub struct OpenTab {
     pub url: String,
     pub profile: EngineProfileId,
     pub foreground: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+}
+
+pub const MAX_CONTAINER_ID_BYTES: usize = 128;
+
+pub fn valid_container_id(container: &str) -> bool {
+    !container.is_empty()
+        && container.len() <= MAX_CONTAINER_ID_BYTES
+        && !container.chars().any(char::is_control)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,6 +710,10 @@ pub struct PasswordPrompt {
 pub const PASSWORD_PROMPT_GENERATION: &str = "generation";
 
 impl PasswordPrompt {
+    pub fn asks_to_save(&self) -> bool {
+        matches!(self.state.as_str(), "save" | "update")
+    }
+
     pub fn generation(&self) -> u64 {
         self.extra
             .get(PASSWORD_PROMPT_GENERATION)
@@ -1007,6 +1020,7 @@ pub enum ServiceTopic {
     ExtensionInstalled,
     ExtensionInstallInvalidated,
     ExtensionsAction,
+    ExtensionGrants,
     ExtensionsSync,
     ContentBlockerChanged,
     TabsStrips,
@@ -1026,6 +1040,7 @@ impl ServiceEvent {
             "extensionInstalled" => ServiceTopic::ExtensionInstalled,
             "extensionInstallInvalidated" => ServiceTopic::ExtensionInstallInvalidated,
             "extensions.action" => ServiceTopic::ExtensionsAction,
+            "extensions.grants" => ServiceTopic::ExtensionGrants,
             "extensions.sync" => ServiceTopic::ExtensionsSync,
             "contentBlocker.changed" => ServiceTopic::ContentBlockerChanged,
             "tabs.strips" => ServiceTopic::TabsStrips,

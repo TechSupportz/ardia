@@ -7,12 +7,14 @@ import { dismissSearch } from "../search/store";
 import { openRemote } from "../sync/actions";
 import { readPreferences, writePreference } from "../store/browserDatabase";
 import { browserDatabase } from "../store/database";
-import { selectedProfile, syncData } from "../sync/store";
+import { selectedProfile, shownSpace, syncData, useSync } from "../sync/store";
 import { belongsToSpace } from "../tabs/spaces";
 import { openNewTab, useTabs } from "../tabs/store";
-import { countUsage } from "../telemetry/telemetry";
+import { countUsage, usageCountingWindow } from "../telemetry/telemetry";
 import { markFailuresSeen } from "../downloads/outcomes";
-import { forgettingHidden, hidingEntry, historyEntries, keepingHidden, type HiddenHistory, type HistoryEntry, type HistoryVisitInput } from "./historyTimeline";
+import { forgettingHidden, hidingEntry, keepingHidden, type HiddenHistory, type HistoryEntry, type HistoryVisitInput } from "./historyTimeline";
+import { createHistoryFeed } from "./historyFeed";
+import { createHistoryLoader } from "./historyLoader";
 import { destinationWords } from "../../lib/sharedWords";
 
 export type DownloadedFile = Awaited<ReturnType<typeof downloads.files>>[number];
@@ -30,22 +32,25 @@ export const LIBRARY_CLEAR_DATA = "clearData";
 
 export const HIDDEN_HISTORY_KEY = "library.hiddenHistory";
 
-export const HISTORY_FETCH_LIMIT = 5000;
-
-const HISTORY_SCAN = 20_000;
-
 type LibraryState = {
   open: boolean;
   section: LibrarySection;
   alone: boolean;
   path: string[];
-  history: HistoryEntry[];
+  historyScope: number;
+  history: readonly HistoryEntry[];
   historyLoaded: boolean;
+  historyQuery: string;
+  historyComplete: boolean;
+  historyFailed: boolean;
+  historyPending: boolean;
   files: DownloadedFile[];
   filesLoaded: boolean;
 };
 
-export const useLibrary = create<LibraryState>()(() => ({ open: false, section: "history", alone: false, path: [], history: [], historyLoaded: false, files: [], filesLoaded: false }));
+const emptyHistory = { history: [], historyLoaded: false, historyQuery: "", historyComplete: false, historyFailed: false, historyPending: false };
+
+export const useLibrary = create<LibraryState>()(() => ({ open: false, section: "history", alone: false, path: [], historyScope: 0, ...emptyHistory, files: [], filesLoaded: false }));
 
 export function openLibrary(section: LibrarySection, { alone = false }: { alone?: boolean } = {}) {
   useLibrary.setState({ open: true, section, alone, path: [] });
@@ -91,12 +96,6 @@ export const followLibraryPath = (path: string[]) => useLibrary.setState({ path 
 
 export const popLibraryPage = () => useLibrary.setState((state) => ({ path: state.path.slice(0, -1) }));
 
-export function reloadLibrary() {
-  const section = useLibrary.getState().section;
-  if (section === "history") loadHistory();
-  if (section === "downloads") void loadDownloads();
-}
-
 type StoredHidden = Record<string, Record<string, number>>;
 
 function storedHidden(): StoredHidden {
@@ -122,51 +121,109 @@ function saveHidden(hidden: HiddenHistory, space: string | null) {
   writeHidden({ ...storedHidden(), [space]: { ...hidden } });
 }
 
-export function forgetHiddenHistory(since: number | null) {
-  const spaces = storedHidden();
-  writeHidden(Object.fromEntries(Object.entries(spaces).map(([space, hidden]) => [space, forgettingHidden(hidden, since)])));
-  if (useLibrary.getState().open) reloadLibrary();
+export function clearHistory(since: number | null) {
+  history().clear(since);
+  try {
+    const spaces = storedHidden();
+    writeHidden(Object.fromEntries(Object.entries(spaces).map(([space, hidden]) => [space, forgettingHidden(hidden, since)])));
+  } finally {
+    invalidateHistory();
+  }
 }
 
-const syncedSpace = () => (syncData().status.isEnabled ? selectedProfile() : null);
+function historyIsOpen() {
+  const { open, section } = useLibrary.getState();
+  return open && section === "history";
+}
 
-const syncedVisits = (): HistoryVisitInput[] => (syncedSpace()?.history ?? []).map((item) => ({ url: item.url, title: item.title, visitedAt: item.lastVisit }));
+function invalidateHistory() {
+  const query = historyLoader.invalidate();
+  useLibrary.setState(emptyHistory);
+  if (historyIsOpen()) void loadHistory(query);
+}
 
 const settledHidden = (hidden: HiddenHistory, synced: readonly HistoryVisitInput[]) => (syncData().status.isSyncing ? hidden : keepingHidden(hidden, synced));
 
-let localSpaces = new Map<string, Set<string | null>>();
+type HistoryInputs = { space: string | null; synced: readonly HistoryVisitInput[]; hidden: HiddenHistory };
 
-function localVisits(): HistoryVisitInput[] {
-  const spaces = useTabs.getState().spaces;
-  const visits = history()
-    .search("", HISTORY_SCAN)
-    .filter((visit) => belongsToSpace(spaces, visit.profileSyncId))
-    .slice(0, HISTORY_FETCH_LIMIT);
-  localSpaces = new Map();
-  for (const visit of visits) {
-    const ids = localSpaces.get(visit.url) ?? new Set<string | null>();
-    ids.add(visit.profileSyncId);
-    localSpaces.set(visit.url, ids);
-  }
-  return visits.map((visit) => ({ url: visit.url, title: visit.title, visitedAt: visit.visitedAt }));
-}
-
-export function loadHistory() {
-  const space = syncedSpace()?.syncId ?? null;
-  const synced = syncedVisits();
+function historyInputs(): HistoryInputs {
+  const profile = selectedProfile();
+  const space = profile?.syncId ?? null;
+  const synced = (profile?.history ?? []).map((item) => ({ url: item.url, title: item.title, visitedAt: item.lastVisit }));
   const stored = loadHidden(space);
   const hidden = settledHidden(stored, synced);
   if (JSON.stringify(hidden) !== JSON.stringify(stored)) saveHidden(hidden, space);
-  useLibrary.setState({ history: historyEntries(localVisits(), synced, hidden), historyLoaded: true });
+  return { space, synced, hidden };
 }
 
-export function deleteHistoryEntry(entry: HistoryEntry) {
-  const space = syncedSpace()?.syncId ?? null;
-  const hidden = settledHidden(hidingEntry(entry, loadHidden(space)), syncedVisits());
-  saveHidden(hidden, space);
-  useLibrary.setState((state) => ({ history: state.history.filter((shown) => shown.url !== entry.url) }));
-  for (const profileSyncId of localSpaces.get(entry.url) ?? []) history().removeVisits([entry.url], profileSyncId);
-  localSpaces.delete(entry.url);
+const historyLoader = createHistoryLoader({
+  open(words) {
+    const { synced, hidden } = historyInputs();
+    const spaces = useTabs.getState().spaces;
+    const belongs = (profileSyncId: string | null) => belongsToSpace(spaces, profileSyncId);
+    return createHistoryFeed({ read: history().readBefore, synced, hidden, belongs, words });
+  },
+  deletion() {
+    const { space, synced } = historyInputs();
+    const spaces = useTabs.getState().spaces;
+    return (entry) => {
+      const nextHidden = settledHidden(hidingEntry(entry, loadHidden(space)), synced);
+      saveHidden(nextHidden, space);
+      history().removeVisitsInSpace(entry.url, (profile) => belongsToSpace(spaces, profile));
+    };
+  },
+  publish: (state) => useLibrary.setState(state),
+  onFailure() {
+    const count = usageCountingWindow();
+    const privateTab = useTabs.getState().incognito;
+    return () => {
+      if (!privateTab && !useTabs.getState().incognito) count("history_load_failures");
+    };
+  },
+});
+
+function invalidateHistoryScope() {
+  historyLoader.invalidate();
+  useLibrary.setState((state) => ({ ...emptyHistory, historyScope: state.historyScope + 1 }));
+}
+
+useTabs.subscribe((state, previous) => {
+  if (state.spaces !== previous.spaces) invalidateHistoryScope();
+});
+
+useSync.subscribe((state, previous) => {
+  const profile = shownSpace(state);
+  const before = shownSpace(previous);
+  if (profile?.syncId !== before?.syncId) {
+    invalidateHistoryScope();
+    return;
+  }
+  if (state.historyRemovals !== previous.historyRemovals) {
+    const spaces = useTabs.getState().spaces;
+    const local = new Set<string>();
+    for (const [id, urls] of state.historyRemovals) {
+      if (belongsToSpace(spaces, id)) for (const url of urls) local.add(url);
+    }
+    const synced = profile && state.historyRemovals.get(profile.syncId);
+    if (local.size || synced?.size) {
+      void historyLoader.refresh(historyIsOpen(), (entry) => entry.source === "thisDevice" ? local.has(entry.url) : synced?.has(entry.url) === true);
+      return;
+    }
+  }
+  if (profile?.history === before?.history) return;
+  const urls = new Set(profile?.history.map((entry) => entry.url));
+  if (before?.history.some((entry) => !urls.has(entry.url))) invalidateHistory();
+  else void historyLoader.refresh(historyIsOpen());
+});
+
+export const loadHistory = historyLoader.load;
+
+export const loadMoreHistory = historyLoader.more;
+
+export const retryHistory = historyLoader.retry;
+
+export function deleteHistoryEntries(scope: number, entries: readonly HistoryEntry[]) {
+  if (scope === useLibrary.getState().historyScope) return historyLoader.remove(entries);
 }
 
 export async function loadDownloads() {

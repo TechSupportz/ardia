@@ -15,8 +15,9 @@ export function PlateSystemGlyph({ role = "label", ...props }: Omit<ComponentPro
   return <SystemGlyph {...props} color={useSurfaceInk().roles[role]} />;
 }
 
-export function PlatePlusGlyph() {
-  return <BarPlusGlyph color={useSurfaceInk().roles.label} />;
+export function PlatePlusGlyph({ color }: { color?: string | null } = {}) {
+  const fallback = useSurfaceInk().roles.label;
+  return <BarPlusGlyph color={color ?? fallback} />;
 }
 
 export function PlateText({ inkRole = "label", style, ...props }: ComponentProps<typeof Text> & { inkRole?: PlateRole }) {

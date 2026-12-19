@@ -53,7 +53,9 @@ function Restore-RegistryValue([string]$key, [string]$name, $saved) {
 }
 
 function Invoke-Quietly([string]$program, [string]$what) {
+  $elapsed = [Diagnostics.Stopwatch]::StartNew()
   $run = Start-Process -FilePath $program -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+  Write-Host "installer-check: $what took $($elapsed.ElapsedMilliseconds) ms"
   if ($run.ExitCode -ne 0) { throw "$what exited with $($run.ExitCode)" }
 }
 
@@ -149,6 +151,19 @@ try {
   $count = @(Get-ChildItem -LiteralPath $folder -Recurse -File).Count
   Write-Host "installer-check: installed Ardia $($installed.DisplayVersion), $count files in $folder"
 
+  $verifier = Join-Path (Split-Path -Parent $PSScriptRoot) "verify-packaged-features.mjs"
+  $featuresOut = Join-Path ([System.IO.Path]::GetTempPath()) "ardia-installed-features"
+  & node $verifier --app $folder --platform windows --only updates.configured --expect-updates configured --out $featuresOut | ForEach-Object { Write-Host $_ }
+  if ($LASTEXITCODE -ne 0) { throw "the installed copy's Settings › Updates isn't set up (packaged feature check updates.configured, $featuresOut)" }
+  $quitDeadline = (Get-Date).AddSeconds(30)
+  do {
+    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($folder, [StringComparison]::OrdinalIgnoreCase) })
+    if (-not $running.Count -or (Get-Date) -ge $quitDeadline) { break }
+    Start-Sleep -Milliseconds 100
+  } while ($true)
+  if ($running.Count) { throw "Ardia processes from $folder still run after the feature check: $(($running | ForEach-Object { "$($_.Name) $($_.Id)" }) -join ', ')" }
+  Write-Host "installer-check: the installed copy's Settings › Updates is set up"
+
   $legacyAsset = "ardia-ui\locked-asset.js"
   $legacyPath = Join-Path $folder $legacyAsset
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $legacyPath) | Out-Null
@@ -172,7 +187,7 @@ try {
 
   Invoke-Quietly (Join-Path $folder "unins000.exe") "the uninstaller"
   $deadline = (Get-Date).AddSeconds(30)
-  while ((Get-Date) -lt $deadline -and ((Test-Path -LiteralPath $folder) -or (Test-Path -LiteralPath $entry))) { Start-Sleep -Milliseconds 500 }
+  while ((Get-Date) -lt $deadline -and ((Test-Path -LiteralPath $folder) -or (Test-Path -LiteralPath $entry))) { Start-Sleep -Milliseconds 100 }
   if (Test-Path -LiteralPath $folder) { throw "the uninstaller left $(@(Get-ChildItem -LiteralPath $folder -Recurse -File).Count) files in $folder" }
   if (Test-Path -LiteralPath $entry) { throw "the uninstaller left its uninstall entry" }
   if (Test-Path -LiteralPath $shortcut) { throw "the uninstaller left the Start Menu shortcut" }

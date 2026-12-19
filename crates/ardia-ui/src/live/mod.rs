@@ -3,31 +3,66 @@ pub mod feed;
 pub mod menus;
 pub mod views;
 
+use crate::msg::Msg;
+use ardia_state::live::{GithubSessionStatus, LiveErrorKind, LiveSourceId};
+use ardia_state::{Action, NewTab, WindowId};
+
+pub const GITHUB_LOGIN_URL: &str = "https://github.com/login";
+
+pub fn github_login_tab(window: &WindowId, profile: &str) -> Msg {
+    Msg::Store(Action::NewTab {
+        window: window.clone(),
+        tab: NewTab {
+            url: Some(GITHUB_LOGIN_URL.to_owned()),
+            profile: Some(ardia_state::ProfileId::from(profile.to_owned())),
+            ..NewTab::default()
+        },
+    })
+}
+
+pub fn github_fix_error_msg(
+    window: &WindowId,
+    live: &ardia_state::live::LiveState,
+    folder_id: &str,
+) -> Msg {
+    let github_signed_out = live
+        .status
+        .get(folder_id)
+        .and_then(|s| s.error.as_ref())
+        .is_some_and(|e| e.source == LiveSourceId::Github && e.kind == LiveErrorKind::SignedOut);
+    if !github_signed_out
+        || live.github_session_off
+        || live.accounts.contains_key(&LiveSourceId::Github)
+    {
+        return Msg::SettingsAt(crate::settings::rows::Pane::Automations);
+    }
+    let Some(profile) = live.folders.get(folder_id).map(|f| f.profile_id.clone()) else {
+        return Msg::SettingsAt(crate::settings::rows::Pane::Automations);
+    };
+    if matches!(
+        live.github_sessions.get(profile.as_str()),
+        Some(GithubSessionStatus::SignedIn { .. })
+    ) {
+        return Msg::SettingsAt(crate::settings::rows::Pane::Automations);
+    }
+    github_login_tab(window, profile.as_str())
+}
+
 use std::collections::{BTreeSet, HashMap};
 
 pub mod tokens {
-    pub const PENDING_DARK: u32 = 0xD299_22FF;
-    pub const MERGED_DARK: u32 = 0xA371_F7FF;
-    pub const DRAFT_DARK: u32 = 0x8B94_9EFF;
-    pub const CONFLICT_DARK: u32 = 0xDB6D_28FF;
-    pub const CI_TRACK_DARK: u32 = 0xFFFF_FF1A;
-    pub const CHIP_DARK: u32 = 0xFFFF_FF1A;
-    pub const BADGE_RING_DARK: u32 = 0x0000_0059;
-    pub const AVATAR_FILL_DARK: u32 = 0x4A4A_4FFF;
-    pub const PENDING_LIGHT: u32 = 0x9A67_00FF;
-    pub const MERGED_LIGHT: u32 = 0x8250_DFFF;
-    pub const DRAFT_LIGHT: u32 = 0x6E77_81FF;
-    pub const CONFLICT_LIGHT: u32 = 0xBC4C_00FF;
-    pub const CI_TRACK_LIGHT: u32 = 0x0000_0014;
-    pub const CHIP_LIGHT: u32 = 0x0000_000F;
-    pub const BADGE_RING_LIGHT: u32 = 0xFFFF_FFCC;
-    pub const AVATAR_FILL_LIGHT: u32 = 0xD5D5_DAFF;
-    pub const AVATAR_SCALE: f32 = 0.42;
-    pub const WIGGLE_STEP_MS: u64 = 100;
-    pub const WIGGLE: [f32; 6] = [1.0, -1.0, 0.8, -0.6, 0.3, 0.0];
-    pub const WIGGLE_DEGREES: f32 = 4.0;
     pub const ALERT_WIDTH: f32 = 300.0;
-    pub const ALERT_EDGE: f32 = 8.0;
+    pub const ALERT_EDGE: f32 = ardia_theme::tokens::space::M;
+    pub const ALERT_RADIUS: f32 = ardia_theme::tokens::radius::PANEL;
+    pub const ALERT_PADDING: f32 = ardia_theme::tokens::space::L;
+    pub const ALERT_ACTION_HEIGHT: f32 = 30.0;
+    pub const ALERT_ACTION_RADIUS: f32 =
+        ardia_theme::tokens::concentric(ALERT_RADIUS, ALERT_PADDING);
+    pub const ALERT_CLOSE_SIZE: f32 = crate::primitives::controls::PANEL_CLOSE_BOX;
+    pub const ALERT_CLOSE_INSET: f32 = ardia_theme::tokens::space::M;
+    pub const ALERT_CLOSE_GAP: f32 = ardia_theme::tokens::space::XS;
+    pub const ALERT_HEADER_RESERVE: f32 =
+        ALERT_CLOSE_INSET + ALERT_CLOSE_SIZE + ALERT_CLOSE_GAP - ALERT_PADDING;
     pub const CALENDAR_DOT: f32 = 8.0;
 }
 

@@ -3,6 +3,7 @@ import Darwin
 import ArdiaDesign
 import CoreSpotlight
 import ExpoModulesCore
+import PhoneSync
 import UIKit
 
 @MainActor
@@ -17,16 +18,22 @@ public final class PhoneSystemLinks {
 
   public let defaultBrowser = DefaultBrowserStatus(defaults: .standard, asksSystem: true)
 
-  var sink: (([String: Any]) -> Void)? {
+  var sink: (([String: Any]) -> Bool)? {
     didSet { flush() }
   }
 
   private var queued: [[String: Any]] = []
+  private var recentOpens = RecentOpens()
 
   @discardableResult
-  public func receive(url: URL, source: String = "system") -> Bool {
+  public func receive(url: URL) -> Bool {
+    guard SystemInputLimits.fitsLink(url.absoluteString) else { return false }
     if let link = SystemLink(url) {
-      deliver(Self.payload(link, source: source))
+      let key = SystemLinkKey.shared
+      let signed = SystemLinkKey.isSigned(url, by: key)
+      let shareOpenID = signed ? ShareOpenHandoff.requestID(url) : nil
+      let source = shareOpenID != nil ? "share" : (signed ? "extension" : "system")
+      deliver(Self.payload(link, source: source), shareOpenID: shareOpenID)
       return true
     }
     guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
@@ -51,7 +58,7 @@ public final class PhoneSystemLinks {
       return true
     }
     guard userActivity.activityType == NSUserActivityTypeBrowsingWeb, let url = userActivity.webpageURL,
-          let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
+          SystemInputLimits.fitsLink(url.absoluteString), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
     deliver(["kind": "open", "url": url.absoluteString, "source": "handoff"])
     return true
   }
@@ -84,23 +91,36 @@ public final class PhoneSystemLinks {
   }
 
   func takeInitial() -> [String: Any]? {
-    queued.isEmpty ? nil : queued.removeFirst()
+    guard !queued.isEmpty else { return nil }
+    return queued.removeFirst()
+  }
+
+  func acknowledgeOpen(_ id: UUID) {
+    recentOpens.acknowledge(id, now: .now, store: SystemStore.shared)
   }
 
   private func drainInbox() {
     guard let store = SystemStore.shared else { return }
-    for item in store.pendingInbox() {
-      switch item.action {
-      case .open:
-        store.removeFromInbox(item.id)
-        if let url = item.url { deliver(["kind": "open", "url": url, "source": "share"]) }
-      case .send(let target):
-        PhoneSyncHost.shared.sendFromShareSheet(item, to: target, store: store)
-      }
+    recentOpens.retryCleanup(in: store)
+    for item in store.pendingShareOpens() {
+      guard let url = item.url else { continue }
+      deliver(["kind": "open", "url": url, "source": "share"], shareOpenID: item.id)
+    }
+    for item in store.pendingShareAdds() {
+      guard let url = item.url else { continue }
+      if queued.contains(where: { $0["key"] as? String == item.id.uuidString }) { continue }
+      var payload: [String: Any] = ["kind": "add", "url": url, "title": item.title, "key": item.id.uuidString, "source": "share"]
+      if let space = item.spaceId { payload["space"] = space }
+      deliver(payload)
     }
   }
 
-  private func deliver(_ payload: [String: Any]) {
+  private func deliver(_ payload: [String: Any], shareOpenID: UUID? = nil) {
+    var payload = payload
+    if let shareOpenID {
+      guard recentOpens.begin(shareOpenID, now: .now, store: SystemStore.shared) else { return }
+      payload["shareOpenId"] = shareOpenID.uuidString
+    }
     if PhoneTestBuild.flag("ArdiaLogSystemLinks"),
        let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
       NSLog("ARDIA_SYSTEM_LINK %@", String(decoding: data, as: UTF8.self))
@@ -111,7 +131,13 @@ public final class PhoneSystemLinks {
 
   private func flush() {
     guard let sink else { return }
-    while !queued.isEmpty { sink(queued.removeFirst()) }
+    while !queued.isEmpty {
+      let next = queued.removeFirst()
+      guard sink(next) else {
+        queued.insert(next, at: 0)
+        return
+      }
+    }
   }
 
   static func payload(_ link: SystemLink, source: String) -> [String: Any] {
@@ -136,19 +162,49 @@ public final class SystemModule: Module {
 
     OnCreate {
       PhoneExits.shared.follow(sharing: UsageConsent.state().sharing)
-      DispatchQueue.main.async { MainActor.assumeIsolated { KeyboardWarmUp.watchTouches() } }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          KeyboardWarmUp.watchTouches()
+          PhoneDisplayCorner.warm(in: nil)
+        }
+      }
     }
 
     Events("onSystemLink")
 
     OnStartObserving {
       onMain {
-        PhoneSystemLinks.shared.sink = { [weak self] link in self?.sendEvent("onSystemLink", link) }
+        PhoneSystemLinks.shared.sink = { [weak self] link in
+          guard let self else { return false }
+          sendEvent("onSystemLink", link)
+          return true
+        }
       }
     }
 
     OnStopObserving {
       onMain { PhoneSystemLinks.shared.sink = nil }
+    }
+
+    Function("databaseDirectory") { () throws -> String in
+      guard let folder = BrowserDatabaseLocation.settledFolder else { throw BrowserDatabaseUnsettled() }
+      return folder.path(percentEncoded: false)
+    }
+
+    Function("browserDatabaseExists") { () throws -> Bool in
+      guard BrowserDatabaseLocation.settledFolder != nil else { throw BrowserDatabaseUnsettled() }
+      return try BrowserDatabaseLocation.app.databaseExists()
+    }
+
+    Function("browserDatabaseRecoveryPending") { BrowserDatabaseLocation.app.recoveryPending }
+
+    Function("acknowledgeBrowserDatabaseRecovery") { BrowserDatabaseLocation.app.acknowledgeRecovery() }
+
+    Function("browserDatabaseMoved") { BrowserDatabaseLocation.movedAtLaunch }
+
+    Function("setAsideDatabase") { (name: String, stamp: String) throws -> Bool in
+      guard BrowserDatabaseLocation.settledFolder != nil else { return false }
+      return try BrowserDatabaseLocation.app.setAside(name, stamp: stamp)
     }
 
     Function("labLog") { (line: String) in
@@ -157,6 +213,10 @@ public final class SystemModule: Module {
 
     Function("setWidgetColorChoice") { (choice: String?) in
       DispatchQueue.main.async { MainActor.assumeIsolated { PhoneSyncHost.shared.widgetColorChoice = choice } }
+    }
+
+    Function("displayCornerRadius") { () -> Double? in
+      DisplayCorner.current().map(Double.init)
     }
 
     Function("usageConsent") { () -> [String: Any] in
@@ -193,6 +253,16 @@ public final class SystemModule: Module {
       DispatchQueue.main.async { MainActor.assumeIsolated { LaunchBackdrop.interfaceDrawn() } }
     }
 
+    Function("acknowledgeShareAdd") { (id: String) -> Bool in
+      guard let id = UUID(uuidString: id) else { return false }
+      return SystemStore.shared?.acknowledgeShareAdd(id) == true
+    }
+
+    AsyncFunction("acknowledgeOpen") { (id: String) in
+      guard let id = UUID(uuidString: id) else { return }
+      MainActor.assumeIsolated { PhoneSystemLinks.shared.acknowledgeOpen(id) }
+    }.runOnQueue(.main)
+
     AsyncFunction("initialLink") { () -> [String: Any]? in
       MainActor.assumeIsolated { PhoneSystemLinks.shared.takeInitial() }
     }.runOnQueue(.main)
@@ -210,6 +280,8 @@ public final class SystemModule: Module {
     }.runOnQueue(.main)
   }
 }
+
+struct BrowserDatabaseUnsettled: Error {}
 
 public final class DefaultBrowserModule: Module {
   public func definition() -> ModuleDefinition {
@@ -245,5 +317,16 @@ enum ProcessStart {
     let start = record.kp_proc.p_un.__p_starttime
     let milliseconds = Double(start.tv_sec) * 1000 + Double(start.tv_usec) / 1000
     return milliseconds > 0 ? milliseconds.rounded() : nil
+  }
+}
+
+@MainActor
+public enum PhoneDisplayCorner {
+  public static func warm(in window: UIWindow?) {
+    let measured = DisplayCorner.warm(in: window)
+    if PhoneTestBuild.isOn {
+      let current = DisplayCorner.current()
+      NSLog("ARDIA_DISPLAY_CORNER measured=%.2f current=%.2f model=%@", measured ?? -1, current ?? -1, DisplayCorner.hardwareModel() ?? "nil")
+    }
   }
 }

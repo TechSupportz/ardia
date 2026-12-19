@@ -18,10 +18,12 @@ public final class PageRequest: Identifiable {
     case httpAuthentication(realm: String?, isProxy: Bool, failedBefore: Bool, isSecure: Bool)
     case mediaCapture(MediaCaptureKind)
     case location
+    case download(fileName: String, canView: Bool)
   }
 
   public enum Answer: Sendable {
     case dismissed
+    case cancelled
     case accepted
     case text(String)
     case credential(user: String, password: String)
@@ -55,6 +57,8 @@ public final class PageRequest: Identifiable {
       String(localized: "“\(host)” Would Like to Access the Camera and Microphone")
     case .location:
       String(localized: "“\(host)” Would Like to Use Your Current Location")
+    case .download(let fileName, _):
+      String(localized: "Download “\(fileName)”?")
     }
   }
 
@@ -72,7 +76,7 @@ public final class PageRequest: Identifiable {
       } else {
         realm.map { String(localized: "Your login information will be sent securely to “\($0)”.") }
       }
-    case .mediaCapture, .location:
+    case .mediaCapture, .location, .download:
       nil
     }
   }
@@ -88,7 +92,11 @@ public final class PageRequest: Identifiable {
     answer(.dismissed)
   }
 
+  public func cancel() {
+    answer(.cancelled)
+  }
+
   isolated deinit {
-    completion?(.dismissed)
+    completion?(.cancelled)
   }
 }

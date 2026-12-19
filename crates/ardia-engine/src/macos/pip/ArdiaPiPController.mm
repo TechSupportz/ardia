@@ -18,10 +18,11 @@ namespace ardia_pip {
 NSString *const kZoomDefault = @"ACPictureInPictureZoom";
 
 void StyleVideoClip(CALayer *layer) {
-  layer.cornerCurve = kCACornerCurveCircular;
+  const BOOL contrast = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+  layer.cornerCurve = kCACornerCurveContinuous;
   layer.masksToBounds = YES;
-  layer.borderWidth = 1;
-  layer.borderColor = [NSColor colorWithWhite:1 alpha:0.17].CGColor;
+  layer.borderWidth = contrast ? 1 : 0;
+  layer.borderColor = [NSColor colorWithWhite:1 alpha:0.5].CGColor;
 }
 
 }
@@ -70,6 +71,31 @@ BOOL IsChromeVideoPictureInPicture(NSWindow *window) {
 
 BOOL IsChromeDocumentPictureInPicture(NSWindow *window) {
   return ACPiPIsChromeFramelessWindow(window) && ShowsPage(window.contentView);
+}
+
+BOOL IsPictureInPictureWindow(NSWindow *window) {
+  if (!window) return NO;
+  if ([ArdiaPiPController forWindow:window]) return YES;
+  return IsChromeDocumentPictureInPicture(window) && IsChromeFloatingWindow(window);
+}
+
+BOOL PressHeldOverPictureInPicture() {
+  if (!(NSEvent.pressedMouseButtons & 1)) return NO;
+  const NSInteger number = [NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0];
+  return IsPictureInPictureWindow([NSApp windowWithWindowNumber:number]);
+}
+
+BOOL PictureInPictureShown() {
+  for (NSWindow *window in NSApp.windows)
+    if (window.visible && IsPictureInPictureWindow(window)) return YES;
+  return NO;
+}
+
+BOOL SightWaitsForFocus() {
+  if (!NSApp.isActive) return NO;
+  NSWindow *key = NSApp.keyWindow;
+  if (!key) return PictureInPictureShown();
+  return IsPictureInPictureWindow(key) || PressHeldOverPictureInPicture();
 }
 
 }
@@ -197,6 +223,10 @@ NSString *CornerName(int corner) {
                                               object:window
                                                queue:nil
                                           usingBlock:^(NSNotification *) { [weakSelf stopMotion]; [weakSelf resizeStarted]; }]];
+    [_observers addObject:[center addObserverForName:@"ArdiaPictureInPictureWillHide"
+                                              object:window
+                                               queue:nil
+                                          usingBlock:^(NSNotification *) { [weakSelf cancelInput]; }]];
     [_observers addObject:[center addObserverForName:NSWindowWillCloseNotification
                                               object:window
                                                queue:nil
@@ -205,21 +235,39 @@ NSString *CornerName(int corner) {
                                                                                  object:nil
                                                                                   queue:nil
                                                                              usingBlock:^(NSNotification *) { [weakSelf activeSpaceChanged]; }];
+    _contrastObserver = [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                                                                                    object:nil
+                                                                                     queue:nil
+                                                                                usingBlock:^(NSNotification *) { [weakSelf restyleVideoClip]; }];
     self.keepOnTop = KeepOnTop();
   }
   return self;
 }
 
-- (void)detach {
+- (BOOL)acceptsInput {
+  return _window.visible && (!_window.ignoresMouseEvents || ardia_host::Background()) && _view.inPictureInPicture && _view.tab;
+}
+
+- (void)cancelInput {
+  CancelPressOn(_window);
+  _dragging = NO;
+  _dragStamp = nil;
+  _dragSamples.clear();
+  _dragTrace = nil;
+  [self stopMotion];
   [ArdiaPiPZoom dropStandInOn:_window];
   [ArdiaPiPController abandonSwipeOn:_window];
+}
+
+- (void)detach {
+  [self cancelInput];
   for (id observer in _observers) [NSNotificationCenter.defaultCenter removeObserver:observer];
   [_observers removeAllObjects];
   if (_spaceObserver) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:_spaceObserver];
   _spaceObserver = nil;
-  [self endMomentumWait];
+  if (_contrastObserver) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:_contrastObserver];
+  _contrastObserver = nil;
   [NSObject cancelPreviousPerformRequestsWithTarget:self];
-  [_slide invalidate];
   [_resizeCursor detach];
   [_overlay removeFromSuperview];
   objc_setAssociatedObject(_window, kControllerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -236,8 +284,13 @@ NSString *CornerName(int corner) {
   dispatch_async(dispatch_get_main_queue(), ^{ [self->_window invalidateShadow]; });
 }
 
+- (void)restyleVideoClip {
+  CALayer *layer = _window.contentView.layer;
+  if (layer) StyleVideoClip(layer);
+}
+
 - (CGFloat)cornerRadius {
-  return ardia_pip_throw::CornerRadius(ThrowRect(_window.frame), ThrowRect([self homeScreen].visibleFrame));
+  return ardia_pip_throw::kWindowRadius;
 }
 
 - (void)fitCorners:(BOOL)animated {
@@ -297,8 +350,8 @@ NSString *CornerName(int corner) {
 }
 
 - (void)backToTabBecause:(NSString *)why {
+  if (!self.acceptsInput) return;
   ACPiPSource *view = self.view;
-  if (!view) return;
   const BOOL fromOtherApp = ActivateApp(why);
   [view emit:@"activateRequest" payload:@{@"reason" : @"pictureInPicture", @"fromOtherApp" : @(fromOtherApp)}];
   [view exitPictureInPicture];
@@ -465,7 +518,6 @@ NSString *CornerName(int corner) {
 
 - (void)throwTo:(NSRect)target velocity:(NSPoint)velocity corner:(int)corner {
   [self stopMotion];
-  [self bendCornersTo:ardia_pip_throw::kFreeRadius animated:NO];
   [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(settle) object:nil];
   _sawDrag = NO;
   if (_stashedEdge != ArdiaPiPEdgeNone) [self setStashedEdge:ArdiaPiPEdgeNone];

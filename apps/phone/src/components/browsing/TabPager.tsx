@@ -5,7 +5,7 @@ import { Gesture } from "react-native-gesture-handler";
 import Animated, { cancelAnimation, runOnJS, runOnUI, useAnimatedProps, useAnimatedReaction, useAnimatedStyle, useSharedValue, withSequence, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
 import { incomingPose, landedNear, outgoingPose, PAGER, pagerCommitDistance, resolvedOffset, snapTarget } from "../../lib/pagerPhysics";
 import { screenCornerRadius } from "../../state/app/displayCorner";
-import { haptics } from "../../state/app/haptics";
+import { haptic, prepareHaptic } from "../../state/app/haptics";
 import { usePageTone } from "../../state/browse/hooks";
 import { display } from "../../state/search/omnibox";
 import type { BrowserTab } from "../../state/tabs/tabModels";
@@ -272,7 +272,6 @@ export function useTabPager({ width, dragSpan = width, selectedId, left, right, 
       return;
     }
     traceSlice("swipe commit");
-    haptics.tabLanded();
     const onScreen = to === mountedPage.current;
     if (later) {
       carryHeldBarAction(() => onCommit(to, onScreen));
@@ -382,6 +381,7 @@ export function useTabPager({ width, dragSpan = width, selectedId, left, right, 
 
   const settleTo = (wanted: number, velocity: number) => {
     const target = (wanted > 0 && !hasLeft.value) || (wanted < 0 && !hasRight.value) ? 0 : wanted;
+    if (target !== 0) haptic("land");
     turn.value += 1;
     panning.value = 0;
     catching.value = 0;
@@ -420,6 +420,7 @@ export function useTabPager({ width, dragSpan = width, selectedId, left, right, 
     .activeOffsetX([-PAGER.minimumDistance, PAGER.minimumDistance])
     .failOffsetY([-PAGER.minimumDistance, PAGER.minimumDistance])
     .onBegin(() => {
+      prepareHaptic("land");
       runOnJS(beginSequence)();
     })
     .onFinalize(() => {
@@ -475,7 +476,10 @@ export function useTabPager({ width, dragSpan = width, selectedId, left, right, 
       const projected = at + velocity * PAGER.projectionTime;
       const candidate = projected > 0 ? latchedLeft.value : projected < 0 ? latchedRight.value : "";
       if (target === 0) runOnJS(logSwipe)("refused", lift, from, candidate, projected, swipeRefusal(candidate, projected, span.value, commitAt.value));
-      else runOnJS(logSwipe)("accepted", lift, from, target > 0 ? latchedLeft.value : latchedRight.value, projected, "accepted");
+      else {
+        haptic("land");
+        runOnJS(logSwipe)("accepted", lift, from, target > 0 ? latchedLeft.value : latchedRight.value, projected, "accepted");
+      }
       if (caught) settleCaught(target, velocity, lift);
       else settleFromCursor(target, velocity, lift);
     });
@@ -496,9 +500,9 @@ export function useTabPager({ width, dragSpan = width, selectedId, left, right, 
   return { offset, from: fromId, active, cursor, landed, turn, panning, travel, rendered: shownId, renderedLeft, renderedRight, gesture, outgoing, outgoingCorner, dim, grab, track, settleTo, peek, validates, landedTarget, landedScope, refusedTurn };
 }
 
-type NeighbourProps = { pager: TabPager; tab: BrowserTab; side: -1 | 0 | 1; width: number; statusHeight: number; statusOver?: boolean; hasLeft: boolean; hasRight: boolean; coverId?: string };
+type NeighbourProps = { pager: TabPager; tab: BrowserTab; side: -1 | 0 | 1; width: number; statusHeight: number; statusOver?: boolean; softEdges?: boolean; hasLeft: boolean; hasRight: boolean; coverId?: string };
 
-export function PagerNeighbour({ pager, tab, side, width, statusHeight, statusOver = false, hasLeft, hasRight, coverId }: NeighbourProps) {
+export function PagerNeighbour({ pager, tab, side, width, statusHeight, statusOver = false, softEdges = false, hasLeft, hasRight, coverId }: NeighbourProps) {
   const theme = usePageTheme();
   const tone = usePageTone(tab.id);
   const { offset, from, cursor, rendered, renderedLeft, renderedRight } = pager;
@@ -539,7 +543,7 @@ export function PagerNeighbour({ pager, tab, side, width, statusHeight, statusOv
           <TabFace tab={faceTab} title={tab.title || shown.host} host={shown.host} tone={tone?.top ?? null} roles={theme} />
         </View>
         {warm ? <Image testID="pagerWarmPicture" source={{ uri: warm.uri }} fadeDuration={0} style={[styles.warm, { left: warm.frame.x, top: warm.frame.y, width: warm.frame.width, height: warm.frame.height }]} /> : null}
-        {statusOver ? <View testID="pagerStatusStrip" style={[styles.statusOver, { height: statusHeight, backgroundColor: tone?.top ?? theme.pageSurface }]} /> : null}
+        {statusOver && !softEdges ? <View testID="pagerStatusStrip" style={[styles.statusOver, { height: statusHeight, backgroundColor: tone?.top ?? theme.pageSurface }]} /> : null}
         {cuts && !arrived ? <UiFrameMark testID="pagerFaceMark" markWhenShown={`dest-face:${tab.id}`} style={[uiFrameMarkStyle, faceShown]} /> : null}
       </Animated.View>
     </>
@@ -553,9 +557,9 @@ export function aheadPose(side: -1 | 1, id: string, inner: string, cursor: strin
   return { shown: false, x: side * width };
 }
 
-type AheadProps = { pager: TabPager; tab: BrowserTab; side: -1 | 1; inner: string; width: number; statusHeight: number; statusOver?: boolean };
+type AheadProps = { pager: TabPager; tab: BrowserTab; side: -1 | 1; inner: string; width: number; statusHeight: number; statusOver?: boolean; softEdges?: boolean };
 
-export function PagerAhead({ pager, tab, side, inner, width, statusHeight, statusOver = false }: AheadProps) {
+export function PagerAhead({ pager, tab, side, inner, width, statusHeight, statusOver = false, softEdges = false }: AheadProps) {
   const theme = usePageTheme();
   const tone = usePageTone(tab.id);
   const { cursor, panning, travel } = pager;
@@ -572,7 +576,7 @@ export function PagerAhead({ pager, tab, side, inner, width, statusHeight, statu
       <View style={styles.body}>
         <TabFace tab={face} title={tab.title || shown.host} host={shown.host} tone={tone?.top ?? null} roles={theme} />
       </View>
-      {statusOver ? <View style={[styles.statusOver, { height: statusHeight, backgroundColor: tone?.top ?? theme.pageSurface }]} /> : null}
+      {statusOver && !softEdges ? <View testID="pagerStatusStrip" style={[styles.statusOver, { height: statusHeight, backgroundColor: tone?.top ?? theme.pageSurface }]} /> : null}
       <UiFrameMark testID="pagerAheadMark" markWhenShown={`dest-face:${tab.id}`} style={[uiFrameMarkStyle, faceShown]} />
     </Animated.View>
   );

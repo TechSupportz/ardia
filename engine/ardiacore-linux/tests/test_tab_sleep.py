@@ -2,10 +2,8 @@ import pathlib
 import tempfile
 import unittest
 
-from support import VALUES, compile_and_run
+from support import VALUES, compile_and_run, ROOT, LINUX
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-LINUX = ROOT / 'src/ardia/linux'
 
 STUBS = {
     'base/time/time.h': r'''
@@ -144,8 +142,10 @@ class TabSleepTests(unittest.TestCase):
                 (include / path).parent.mkdir(parents=True, exist_ok=True)
                 (include / path).write_text(text)
             output = compile_and_run(self, 'tab-sleep', [
-                LINUX / 'ac_linux_tab_sleep.cc', ROOT / 'tests/fixtures/tab_sleep_scenarios.cc',
-            ], extra_includes=[include])
+                LINUX / 'ac_linux_tab_sleep.cc',
+                ROOT.parent / 'ardiacore-desktop/src/ardia/desktop/ac_desktop_sleep_core.cc',
+                ROOT / 'tests/fixtures/tab_sleep_scenarios.cc',
+            ], extra_includes=[include, ROOT.parent / 'ardiacore-desktop/src'])
         self.assertIn('tab sleep scenarios passed', output)
 
     def test_the_mac_checks_and_sleeps_an_unused_tab_in_one_call(self):

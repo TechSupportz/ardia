@@ -99,6 +99,7 @@ public final class SyncService {
 
   public var selectedProfile: SyncedProfile? { snapshot.profile(selectedProfileId) }
 
+  @ObservationIgnored public var afterBackgroundRefresh: (@MainActor () async -> Void)?
   @ObservationIgnored public var loginsRevoker: (@MainActor (Int) async -> Bool)?
   @ObservationIgnored var afterLoginsRevoked: (@MainActor () async -> Void)?
   @ObservationIgnored var cycleReturned: (@MainActor () async -> Void)?
@@ -167,8 +168,7 @@ public final class SyncService {
     stopping = false
     foregroundLoop?.cancel()
     foregroundLoop = nil
-    debounce?.cancel()
-    debounce = nil
+    cancelScheduledCycles()
     if let held = engine {
       held.disown()
       engine = nil
@@ -246,12 +246,15 @@ public final class SyncService {
     didSet {
       guard engine !== oldValue else { return }
       engineGeneration += 1
+      busyRetries = 0
       hasEngine = engine != nil
     }
   }
   @ObservationIgnored private var running = false
   @ObservationIgnored private var again = false
-  @ObservationIgnored private var idle: [CheckedContinuation<Void, Never>] = []
+  @ObservationIgnored private var cycleStartSerial = 0
+  @ObservationIgnored private var finishedCycleSerial = 0
+  @ObservationIgnored private var idle: [CycleWaiter] = []
   @ObservationIgnored private var visitsDue = true
   @ObservationIgnored private var visitGeneration = 0
   @ObservationIgnored private var dueVisits: Set<String> = []
@@ -259,6 +262,9 @@ public final class SyncService {
   @ObservationIgnored private var transitionTail: Task<Void, Never>?
   @ObservationIgnored private var transitioning = false
   @ObservationIgnored private var cycleOwed = false
+  @ObservationIgnored private var busyRetries = 0
+  @ObservationIgnored private(set) var busyRetryTask: Task<Void, Never>?
+  @ObservationIgnored var sleepBeforeBusyRetry: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
   @ObservationIgnored private var transitionsRun = 0
   @ObservationIgnored private(set) var transitionsAskedFor = 0
   @ObservationIgnored var transitionWillRun: (@MainActor () async -> Void)?
@@ -272,6 +278,7 @@ public final class SyncService {
   @ObservationIgnored private var backgrounded = false
   @ObservationIgnored private var missingSince: Date?
   @ObservationIgnored private var foregroundLoop: Task<Void, Never>?
+  @ObservationIgnored var sleepBeforeForegroundCycle: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
   @ObservationIgnored private var debounce: Task<Void, Never>?
   @ObservationIgnored private var retiring: Task<Void, Never>?
   @ObservationIgnored private let now: @Sendable () -> Date
@@ -280,6 +287,8 @@ public final class SyncService {
   public static let defaultDirectory = URL.applicationSupportDirectory.appending(path: "Sync", directoryHint: .isDirectory)
   static let cycleInterval: Duration = .seconds(15)
   static let afterEdit: Duration = .seconds(3)
+  static let busyRetry: Duration = .seconds(2)
+  static let busyRetryLimit = 3
   static let historyWindow: TimeInterval = 90 * 86_400
   static let resetConfirmation: TimeInterval = 60
   static let transitionDeadline: Duration = .seconds(120)
@@ -342,6 +351,17 @@ public final class SyncService {
     case reset(SyncEngine, serial: Int)
   }
 
+  private enum CycleCompletion {
+    case finished
+    case cancelled
+  }
+
+  private struct CycleWaiter {
+    let continuation: CheckedContinuation<CycleCompletion, Never>
+    let requestSerial: Int?
+    let lifetime: SyncLease
+  }
+
   @discardableResult
   private func enqueue<Value: Sendable>(ifTimedOut fallback: Value, _ body: @escaping @MainActor () async -> Value) -> Task<Value, Never> {
     transitionsAskedFor += 1
@@ -402,8 +422,7 @@ public final class SyncService {
   }
 
   private func quiesceCycles() async {
-    debounce?.cancel()
-    debounce = nil
+    cancelScheduledCycles()
     guard running else { return }
     engine?.cancelCoordination()
     await untilIdle()
@@ -618,6 +637,7 @@ public final class SyncService {
     }
     folderName = prepared.location.name
     missingSince = nil
+    busyRetries = 0
     set(\.phase, .starting)
     if opened { adopt(selected) } else { Task { await runCycle() } }
     return .connected
@@ -646,17 +666,25 @@ public final class SyncService {
   }
 
   public func syncNow() async {
+    await transitionsSettled()
+    var requestSerial = cycleStartSerial
     for _ in 0..<3 {
-      await transitionsSettled()
+      guard !Task.isCancelled, finishedCycleSerial <= requestSerial else { return }
       let before = transitionsRun
+      let completion: CycleCompletion
       if running {
-        again = true
-        await withCheckedContinuation { idle.append($0) }
+        completion = await waitForRunningCycle(requestSerial: requestSerial)
       } else {
         await runCycle()
+        completion = .finished
       }
+      guard !Task.isCancelled else { return }
       await transitionsSettled()
-      guard transitionsRun != before else { return }
+      if transitionsRun != before {
+        requestSerial = cycleStartSerial
+      } else if completion == .finished {
+        return
+      }
     }
   }
 
@@ -686,8 +714,9 @@ public final class SyncService {
     debounce = Task { [weak self] in
       await SyncLease.$current.withValue(nil) {
         try? await Task.sleep(for: Self.afterEdit)
-        guard !Task.isCancelled else { return }
-        await self?.runCycle()
+        guard !Task.isCancelled, let self else { return }
+        self.debounce = nil
+        await self.runCycle()
       }
     }
   }
@@ -704,8 +733,9 @@ public final class SyncService {
     Task { await runCycle() }
   }
 
-  public func appWillResignActive() {
-    guard !isDemo else { return }
+  @discardableResult
+  public func appWillResignActive() -> Task<Void, Never>? {
+    guard !isDemo else { return nil }
     foreground = false
     backgrounded = true
     missingSince = nil
@@ -713,23 +743,24 @@ public final class SyncService {
     foregroundLoop = nil
     meta.lastSyncedAt = lastSynced
     saveMeta()
-    guard isEnabled, let engine else { return }
+    guard isEnabled, let engine else { return nil }
     scheduleBackgroundRefresh()
-    guard running || localDirty || debounce != nil else { return }
-    let flush = localDirty || debounce != nil
-    debounce?.cancel()
-    debounce = nil
+    let flush = localDirty || debounce != nil || busyRetryTask != nil
+    guard running || flush else { return nil }
+    cancelScheduledCycles()
     #if canImport(UIKit)
     let assertion = BackgroundAssertion()
-    assertion.begin {
-      engine.cancelCoordination()
-    }
-    Task {
+    let work = Task {
       if flush { await syncNow() } else { await untilIdle() }
       assertion.end()
     }
+    assertion.begin {
+      engine.cancelCoordination()
+      work.cancel()
+    }
+    return work
     #else
-    Task { if flush { await syncNow() } }
+    return Task { if flush { await syncNow() } }
     #endif
   }
 
@@ -740,8 +771,7 @@ public final class SyncService {
   private func closeNow() async {
     foregroundLoop?.cancel()
     foregroundLoop = nil
-    debounce?.cancel()
-    debounce = nil
+    cancelScheduledCycles()
     meta.lastSyncedAt = lastSynced
     saveMeta()
     guard let engine else { return }
@@ -750,10 +780,22 @@ public final class SyncService {
   }
 
   var engineIdentity: ObjectIdentifier? { engine.map(ObjectIdentifier.init) }
+  var cycleWaiterCount: Int { idle.count }
 
   func untilIdle() async {
     guard running else { return }
-    await withCheckedContinuation { idle.append($0) }
+    _ = await waitForRunningCycle()
+  }
+
+  private func waitForRunningCycle(requestSerial: Int? = nil) async -> CycleCompletion {
+    let lifetime = SyncLease()
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation {
+        idle.append(CycleWaiter(continuation: $0, requestSerial: requestSerial, lifetime: lifetime))
+      }
+    } onCancel: {
+      lifetime.revoke()
+    }
   }
 
   @discardableResult
@@ -779,8 +821,7 @@ public final class SyncService {
     guard stillOwned else { return loginsRevoked }
     foregroundLoop?.cancel()
     foregroundLoop = nil
-    debounce?.cancel()
-    debounce = nil
+    cancelScheduledCycles()
     set(\.isEnabled, false)
     let local = LocalBrowsing(deviceName: meta.deviceName, tabs: nil, visits: nil)
     var landed = false
@@ -827,24 +868,25 @@ public final class SyncService {
   }
 
   @discardableResult
-  public func send(url: URL, title: String, to device: SyncedDevice, profileSyncId: String? = nil, key: UUID = UUID()) async -> Bool {
+  public func send(url: URL, title: String, to device: SyncedDevice, profileSyncId: String? = nil, key: UUID = UUID(), createdAt: Date? = nil, syncImmediately: Bool = true) async -> Bool {
     guard !isDemo else { return true }
     guard let engine, let profile = profileSyncId ?? selectedProfile?.syncId,
           devicesThatReceiveTabs(in: profile).contains(where: { $0.id == device.id })
     else { return false }
     do {
-      try await engine.send(url: url.absoluteString, title: title, to: device.id, profileSyncId: profile, key: key)
+      try await engine.send(url: url.absoluteString, title: title, to: device.id, profileSyncId: profile, key: key, createdAt: createdAt)
     } catch {
       return false
     }
-    Task { await runCycle() }
+    if syncImmediately { Task { await runCycle() } }
     return true
   }
 
-  public func sendState(key: UUID) async -> String? {
+  public func sendState(key: UUID, profileSyncId: String? = nil, afterCurrentCycle: Bool = false) async -> String? {
+    if afterCurrentCycle { await untilIdle() }
     guard !isDemo else { return "published" }
     guard let engine else { return nil }
-    return try? await engine.sendState(key: key)
+    return try? await engine.sendState(key: key, profileSyncId: profileSyncId)
   }
 
   @discardableResult
@@ -912,7 +954,7 @@ public final class SyncService {
   private func nextCompletedCycle() async {
     if running {
       again = true
-      await withCheckedContinuation { idle.append($0) }
+      _ = await waitForRunningCycle()
     } else {
       await runCycle()
     }
@@ -927,7 +969,12 @@ public final class SyncService {
           return
         }
         let completion = BackgroundCompletion(task)
-        let work = Task { @MainActor in await SyncService.active?.backgroundCycle() ?? true }
+        let work = Task { @MainActor in
+          guard let service = SyncService.active else { return true }
+          let success = await service.backgroundCycle()
+          if !Task.isCancelled { await service.afterBackgroundRefresh?() }
+          return success
+        }
         task.expirationHandler = {
           Task { @MainActor in
             SyncService.active?.cancelCoordination()
@@ -954,7 +1001,7 @@ public final class SyncService {
     #endif
   }
 
-  func cancelCoordination() {
+  public func cancelCoordination() {
     engine?.cancelCoordination()
   }
 
@@ -979,10 +1026,10 @@ public final class SyncService {
 
   private func startForegroundLoop() {
     guard foregroundLoop == nil else { return }
-    foregroundLoop = Task { [weak self] in
+    foregroundLoop = Task { [weak self, sleepBeforeForegroundCycle] in
       await SyncLease.$current.withValue(nil) {
         while !Task.isCancelled {
-          try? await Task.sleep(for: Self.cycleInterval)
+          try? await sleepBeforeForegroundCycle(Self.cycleInterval)
           guard !Task.isCancelled, let self else { return }
           await self.runCycle()
         }
@@ -991,7 +1038,7 @@ public final class SyncService {
   }
 
   private func runCycle() async {
-    guard engine != nil, isEnabled, !isDemo else { return }
+    guard engine != nil, isEnabled, !isDemo, !Task.isCancelled else { return }
     if transitioning {
       cycleOwed = true
       return
@@ -1009,26 +1056,43 @@ public final class SyncService {
       }
       let waiting = idle
       idle = []
-      for continuation in waiting { continuation.resume() }
+      let completion: CycleCompletion = Task.isCancelled ? .cancelled : .finished
+      if completion == .finished { finishedCycleSerial = cycleStartSerial }
+      for waiter in waiting { waiter.continuation.resume(returning: completion) }
     }
     repeat {
       again = false
-      guard let engine, isEnabled else { break }
-      debounce?.cancel()
-      debounce = nil
+      guard let engine, isEnabled, !Task.isCancelled else { break }
+      cycleStartSerial += 1
+      cancelScheduledCycles()
       let fetchedAt = now()
       let generation = visitGeneration
       let folderGeneration = loginsConnection.serial
+      let read: Result<LocalBrowsing, any Error>
+      do {
+        read = .success(try await gatherLocal(at: fetchedAt))
+      } catch {
+        read = .failure(error)
+      }
+      guard !Task.isCancelled else { break }
+      guard currentCycle(engine, serial: folderGeneration) else {
+        again = again || self.engine != nil
+        continue
+      }
       let local: LocalBrowsing
       do {
-        local = try gatherLocal(at: fetchedAt)
+        local = try read.get()
       } catch is LocalBrowsingNotReady {
         set(\.phase, .stalled(Self.localNotReadyMessage))
+        break
+      } catch is LocalBrowsingBusy {
+        retryAfterBusyRead()
         break
       } catch {
         set(\.phase, .stalled(Self.localDataMessage))
         break
       }
+      busyRetries = 0
       let dirty = localDirty
       localDirty = false
       let slow = Task { [weak self] in
@@ -1087,7 +1151,9 @@ public final class SyncService {
         set(\.phase, .stalled(Self.stalledMessage))
       }
       slow.cancel()
-    } while again && isEnabled && !transitioning
+    } while isEnabled && !transitioning && (again || idle.contains {
+      $0.requestSerial == cycleStartSerial && $0.lifetime.isOwned
+    })
     if again, transitioning { cycleOwed = true }
   }
 
@@ -1266,19 +1332,37 @@ public final class SyncService {
     return landed ? nil : deviceId
   }
 
-  private func gatherLocal(at time: Date) throws -> LocalBrowsing {
-    guard let source else { return LocalBrowsing(deviceName: meta.deviceName, tabs: nil, visits: nil) }
-    try source.beginRead()
-    defer { source.endRead() }
-    var visits: [LocalVisitRecord]?
+  private func gatherLocal(at time: Date) async throws -> LocalBrowsing {
+    let deviceName = meta.deviceName
+    guard let source else { return LocalBrowsing(deviceName: deviceName, tabs: nil, visits: nil) }
+    var since: Date?
     if visitsDue {
       let window = time.addingTimeInterval(-Self.historyWindow)
-      let since = meta.visitsSyncedThrough.map { max(window, $0.addingTimeInterval(-Self.visitOverlap)) } ?? window
-      visits = try source.syncedVisits(since: since)
+      since = meta.visitsSyncedThrough.map { max(window, $0.addingTimeInterval(-Self.visitOverlap)) } ?? window
     }
     let due = dueVisits
-    if !due.isEmpty { visits = (visits ?? []) + (try source.syncedVisits(urls: due)) }
-    return LocalBrowsing(deviceName: meta.deviceName, tabs: try source.syncedTabs(), visits: visits, fetchedDue: due)
+    let read = try await source.read(LocalBrowsingRequest(visitsSince: since, dueUrls: due))
+    return LocalBrowsing(deviceName: deviceName, tabs: read.tabs, visits: read.visits, fetchedDue: due)
+  }
+
+  private func retryAfterBusyRead() {
+    guard busyRetryTask == nil, busyRetries < Self.busyRetryLimit else { return }
+    busyRetries += 1
+    busyRetryTask = Task { [weak self, sleepBeforeBusyRetry] in
+      await SyncLease.$current.withValue(nil) {
+        try? await sleepBeforeBusyRetry(Self.busyRetry)
+        guard !Task.isCancelled, let self else { return }
+        self.busyRetryTask = nil
+        await self.runCycle()
+      }
+    }
+  }
+
+  private func cancelScheduledCycles() {
+    debounce?.cancel()
+    debounce = nil
+    busyRetryTask?.cancel()
+    busyRetryTask = nil
   }
 
   private func saveMeta() {
@@ -1377,14 +1461,14 @@ private final class BackgroundAssertion {
 
 #if os(iOS)
 @MainActor
-private final class BackgroundCompletion {
+public final class BackgroundCompletion {
   private var task: BGTask?
 
-  init(_ task: BGTask) {
+  public init(_ task: BGTask) {
     self.task = task
   }
 
-  func finish(success: Bool) {
+  public func finish(success: Bool) {
     task?.setTaskCompleted(success: success)
     task = nil
   }

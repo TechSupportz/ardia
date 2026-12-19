@@ -10,7 +10,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 const GUARDED = [
   "scripts/benchmarks/desktop/seed.mjs",
-  "apps/phone/scripts/android-version.ts",
+  "apps/android/scripts/android-version.ts",
   "apps/phone/scripts/bundle-export.ts",
   "apps/phone/scripts/bundle-guard.ts",
   "apps/phone/scripts/phone-sync-relay.mjs",
@@ -18,7 +18,10 @@ const GUARDED = [
   "scripts/lib/release-note.mjs",
   "scripts/benchmarks/desktop/gate-verdict.mjs",
   "scripts/benchmarks/desktop/bench-sweep.mjs",
+  "scripts/benchmarks/desktop/speedometer.mjs",
+  "scripts/benchmarks/desktop/pgo-train.mjs",
   "scripts/release/preflight.mjs",
+  "scripts/release/artifact-entry-fetch.mjs",
   "scripts/lint-pipefail-readers.mjs",
   "scripts/engine/upstream-pins.mjs",
   "scripts/lib/instance.mjs",
@@ -33,8 +36,10 @@ const GUARDED = [
   "scripts/ci/promises.mjs",
   "scripts/ci/cache-trust.mjs",
   "scripts/ci/prune-caches.mjs",
+  "scripts/ci/linux-fixture-scope.mjs",
   "scripts/lib/worktree-deps.mjs",
   "scripts/linux/drm-check.mjs",
+  "scripts/verify-packaged-features.mjs",
 ];
 
 const ARGV1 = String.raw`process\.argv\s*\[\s*1\s*\]`;

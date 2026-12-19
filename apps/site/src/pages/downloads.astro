@@ -1,5 +1,6 @@
 ---
 import { getEntry } from "astro:content";
+import { linuxTarball, windowsInstaller } from "../data/desktopAssets";
 import { base, homeUrl, pagePath } from "../data/site";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
@@ -21,7 +22,10 @@ import {
   REPO,
   TESTFLIGHT,
   VERSION,
+  WINDOWS_LABEL,
+  WINDOWS_NIGHTLY,
   WINDOWS_SETUP,
+  WINDOWS_VERSION,
 } from "../data/release";
 import { aboutArdiaPage, breadcrumbs, howToJsonLd } from "../data/jsonLd";
 
@@ -42,11 +46,11 @@ const jsonLd = [
       },
       {
         name: "Windows (10 & 11)",
-        text: "Download Ardia-Setup-x64.exe or Ardia-Setup-arm64.exe and run the self-updating per-user installer.",
+        text: `Download ${windowsInstaller(WINDOWS_VERSION, "x64")} or ${windowsInstaller(WINDOWS_VERSION, "arm64")} and run the self-updating per-user installer.`,
       },
       {
         name: "Linux (x86-64)",
-        text: `Download Ardia-${LINUX_VERSION}-linux-x64.tar.xz, unpack it, and run sudo ardia/install.sh.`,
+        text: `Download ${linuxTarball(LINUX_VERSION)}, unpack it, and run sudo ardia/install.sh.`,
       },
       {
         name: "iPhone, iPad & Android",
@@ -71,12 +75,11 @@ const linuxInstallCommand = "sudo ardia/install.sh";
     <section class="downloads paint dark" data-paint="night" aria-labelledby="downloads-title">
       <div class="wrap">
         <header class="downloads-head">
-          <p class="label kicker">Downloads</p>
           <h1 class="poster" id="downloads-title">
-            <span class="visually-hidden">Download Ardia: </span>Pick your <br />platform.
+            Download <br />Ardia.
           </h1>
           <p class="lede">
-            Latest builds for Mac, Windows, Linux, iPhone and Android. Free, open source under GPL-3.0.
+            Choose your device below. Ardia is free and open source on every platform.
           </p>
           <p class="meta-links">
             <a class="link" href={whatsNew}>What’s new in {VERSION}</a>
@@ -138,7 +141,7 @@ const linuxInstallCommand = "sudo ardia/install.sh";
                     <path d="M8 1v11.5M2.5 7.5 8 13l5.5-5.5M1.5 17h13" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
                   </svg>
                   <span>Nightly</span>
-                  <span class="btn-meta">Wet paint</span>
+                  <span class="btn-meta">Preview</span>
                 </a>
               </div>
               <p class="platform-alt">
@@ -213,7 +216,7 @@ const linuxInstallCommand = "sudo ardia/install.sh";
                 </div>
                 <div class="badges">
                   <span class="badge current-badge" data-current-badge>Your device</span>
-                  <span class="badge version-badge">Nightly</span>
+                  <span class="badge version-badge">{WINDOWS_LABEL}</span>
                 </div>
               </div>
               <p class="platform-sub">Windows 10 & 11 · Per-user installer · Updates itself</p>
@@ -222,8 +225,8 @@ const linuxInstallCommand = "sudo ardia/install.sh";
                   class="btn win-x64-btn"
                   href={WINDOWS_SETUP.x64}
                   data-track="download_clicked"
-                  data-track-version="nightly"
-                  data-track-channel="nightly"
+                  data-track-version={WINDOWS_VERSION}
+                  data-track-channel={WINDOWS_NIGHTLY ? "nightly" : undefined}
                   data-track-platform="windows"
                   data-track-arch="x64"
                   data-track-location="downloads"
@@ -238,8 +241,8 @@ const linuxInstallCommand = "sudo ardia/install.sh";
                   class="btn win-arm-btn"
                   href={WINDOWS_SETUP.arm64}
                   data-track="download_clicked"
-                  data-track-version="nightly"
-                  data-track-channel="nightly"
+                  data-track-version={WINDOWS_VERSION}
+                  data-track-channel={WINDOWS_NIGHTLY ? "nightly" : undefined}
                   data-track-platform="windows"
                   data-track-arch="arm64"
                   data-track-location="downloads"
@@ -289,6 +292,14 @@ const linuxInstallCommand = "sudo ardia/install.sh";
                   <span class="btn-meta">.tar.xz</span>
                 </a>
               </div>
+              <p class="platform-alt">
+                <span class="package-label">Or install with your package manager</span>
+                <a class="link" href={`${base}/docs/linux#debian-and-ubuntu`}>Debian / Ubuntu</a>
+                <a class="link" href={`${base}/docs/linux#fedora-and-opensuse`}>Fedora / openSUSE</a>
+                <a class="link" href={`${base}/docs/linux#arch-linux`}>Arch Linux / Omarchy</a>
+                <a class="link" href={`${base}/docs/linux#flatpak`}>Flatpak</a>
+                <a class="link" href={`${base}/docs/linux#nixos`}>NixOS</a>
+              </p>
             </div>
             <div class="cmd-box">
               <div class="cmd-row">
@@ -532,6 +543,9 @@ const linuxInstallCommand = "sudo ardia/install.sh";
     gap: 4px 12px;
     font-size: var(--t-small);
     color: var(--ink-2);
+  }
+  .package-label {
+    flex-basis: 100%;
   }
   .platform-alt .link {
     min-height: 36px;

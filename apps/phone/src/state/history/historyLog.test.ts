@@ -185,6 +185,18 @@ test("a title or address with a NUL is kept as SQLite stores it, so the summary 
   assert.deepEqual(log.summary(), fresh());
 });
 
+test("a page can't store a megabyte title or an endless address in history", () => {
+  const { log, fresh } = world({ summaryLimit: 50, summaryScan: 200 });
+  log.summary();
+  const visit = log.record("https://a.example/", "t".repeat(1_000_000), "link", null, 100)!;
+  assert.equal(visit.title.length, 1024);
+  assert.equal(log.record(`https://a.example/${"p".repeat(40_000)}`, "Long", "link", null, 101), null);
+  assert.equal(log.record(`https://a.example/${"界".repeat(12_000)}`, "Long Unicode", "link", null, 102), null);
+  log.amend(visit, { title: "u".repeat(5000) });
+  assert.equal(log.summary()[0]!.title, "u".repeat(1024));
+  assert.deepEqual(log.summary(), fresh());
+});
+
 test("repeating a title that is already stored writes nothing and keeps the summary in place", () => {
   const { log, fresh, rereads } = world({ summaryLimit: 50, summaryScan: 200 });
   log.summary();
@@ -196,4 +208,26 @@ test("repeating a title that is already stored writes nothing and keeps the summ
   assert.equal(log.summary(), before);
   assert.equal(rereads(), 0);
   assert.deepEqual(log.summary(), fresh());
+});
+
+test("pruning when no visit is old enough keeps the summary without re-reading history, and pruning old visits drops them", () => {
+  const { log, fresh, rereads } = world({ summaryLimit: 50, summaryScan: 200 });
+  log.record("https://old.example/", "Old", "link", null, 100);
+  log.record("https://new.example/", "New", "link", null, 500);
+  const before = log.summary();
+  const revision = log.revision();
+  const notices: (readonly string[] | null)[] = [];
+  log.subscribe((urls) => notices.push(urls));
+  log.pruneBefore(50);
+  assert.equal(log.revision(), revision);
+  assert.equal(log.summary(), before);
+  assert.deepEqual(notices, []);
+  log.pruneBefore(200);
+  assert.deepEqual(notices, [null]);
+  assert.deepEqual(
+    log.summary().map((row) => row.url),
+    ["https://new.example/"],
+  );
+  assert.deepEqual(log.summary(), fresh());
+  assert.equal(rereads(), 1);
 });

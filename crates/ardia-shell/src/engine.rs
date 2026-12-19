@@ -1,7 +1,9 @@
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use crate::diagnostics::Diagnostics;
 use crate::host_module::HostRegistry;
 use crate::loader::ModuleSource;
 use crate::runtime::HostLink;
@@ -73,8 +75,8 @@ pub struct EngineLimits {
 impl Default for EngineLimits {
     fn default() -> Self {
         Self {
-            memory_bytes: 64 * 1024 * 1024,
-            turn_budget: Duration::from_millis(100),
+            memory_bytes: 256 * 1024 * 1024,
+            turn_budget: Duration::from_millis(500),
             max_stack_bytes: 1024 * 1024,
             max_nodes: crate::snapshot::MAX_NODES,
         }
@@ -94,6 +96,9 @@ pub struct EngineEnv {
     pub widget_names: Arc<[String]>,
     pub link: HostLink,
     pub epoch: Epoch,
+    pub diagnostics: Arc<Diagnostics>,
+    pub timer_origin: std::time::Instant,
+    pub cancelled: Arc<AtomicBool>,
 }
 
 pub trait ScriptEngine {
@@ -114,7 +119,6 @@ pub trait ScriptEngine {
         generation: u64,
         handler: HandlerId,
         payload_json: &str,
-        seq: u64,
     ) -> Result<bool, ScriptError>;
     fn settle(&mut self, call: CallId, outcome: Result<String, String>) -> Result<(), ScriptError>;
     fn emit(
@@ -122,6 +126,11 @@ pub trait ScriptEngine {
         module: &str,
         event: &str,
         payload_json: &str,
+    ) -> Result<Vec<(Option<ViewId>, ScriptError)>, ScriptError>;
+    fn fire_timer(
+        &mut self,
+        id: u64,
+        now_ms: f64,
     ) -> Result<Vec<(Option<ViewId>, ScriptError)>, ScriptError>;
     fn take_dirty(&mut self) -> Result<Vec<ViewId>, ScriptError>;
     fn render_calls(&self) -> u64;

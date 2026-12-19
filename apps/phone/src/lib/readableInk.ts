@@ -131,6 +131,26 @@ export function compositeOver(top: string, bottom: string): string {
   return `#${[mix(red, under[0]), mix(green, under[1]), mix(blue, under[2])].map((value) => value.toString(16).padStart(2, "0")).join("").toUpperCase()}`;
 }
 
+export function readableSolidFill(fill: string, dark: boolean): string {
+  const [red, green, blue] = inkChannels(fill);
+  const lin = [red ** 2.2, green ** 2.2, blue ** 2.2];
+  const light = 0.2126 * lin[0]! + 0.7152 * lin[1]! + 0.0722 * lin[2]!;
+  if (dark && light > plateBounds.ceiling) {
+    const share = plateBounds.ceiling / Math.max(light, 0.0001);
+    for (let i = 0; i < 3; i++) lin[i] = lin[i]! * share;
+  } else if (!dark && light < plateBounds.floor) {
+    const share = (plateBounds.floor - light) / Math.max(1 - light, 0.0001);
+    for (let i = 0; i < 3; i++) lin[i] = lin[i]! + (1 - lin[i]!) * share;
+  } else {
+    return fill;
+  }
+  const encode = (value: number) => {
+    const scaled = clampUnit(value) ** (1 / 2.2) * 255;
+    return Math.min(255, Math.max(0, dark ? Math.floor(scaled) : Math.ceil(scaled)));
+  };
+  return `#${lin.map((value) => encode(value).toString(16).padStart(2, "0")).join("").toUpperCase()}`;
+}
+
 const contrastWith = (ink: string, color: string) => {
   const [red, green, blue] = inkChannels(color);
   const under = plateLuminance(red, green, blue);

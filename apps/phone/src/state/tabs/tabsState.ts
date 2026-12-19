@@ -13,11 +13,16 @@ import { pageWords } from "../../lib/sharedWords.ts";
 
 export type ClosedTab = { tab: BrowserTab; wasSelected: boolean };
 
+export type ClosedGroup = { id: number; tabs: ClosedTab[] };
+
+export type ClosedBy = { id: number; count: number };
+
 export type TabsData = {
   open: BrowserTab[];
   privates: BrowserTab[];
   selectedId: string | null;
-  undo: ClosedTab[][];
+  undo: ClosedGroup[];
+  closeSerial: number;
   archive: BrowserTab[] | null;
   archivedCount: number;
   spaces: TabSpaces;
@@ -45,7 +50,7 @@ export type OpenRequest = {
 
 export const UNDO_LIMIT = 20;
 
-export const emptyTabs = (): TabsData => ({ open: [], privates: [], selectedId: null, undo: [], archive: null, archivedCount: 0, spaces: UNSYNCED });
+export const emptyTabs = (): TabsData => ({ open: [], privates: [], selectedId: null, undo: [], closeSerial: 0, archive: null, archivedCount: 0, spaces: UNSYNCED });
 
 export function launchTabs(open: BrowserTab[], archivedCount: number): TabsData {
   const sorted = [...open].sort((a, b) => a.position - b.position);
@@ -69,7 +74,7 @@ export const tabMenuTitle = (tab: BrowserTab, host: string, byAddress = false): 
 
 export const spaceTabs = (data: Pick<TabsData, "open" | "spaces">): readonly BrowserTab[] => tabsInSpace(data.open, data.spaces);
 
-export const deckOrder = (data: TabsData): BrowserTab[] => recencyOrder([...spaceTabs(data), ...data.privates], data.selectedId);
+export const deckOrder = (data: Pick<TabsData, "open" | "privates" | "selectedId" | "spaces">): BrowserTab[] => recencyOrder([...spaceTabs(data), ...data.privates], data.selectedId);
 
 export function tabBefore(data: TabsData, id: string): BrowserTab | null {
   const closing = findTab(data, id);
@@ -80,12 +85,20 @@ export function tabBefore(data: TabsData, id: string): BrowserTab | null {
 
 const mostRecent = (tabs: readonly BrowserTab[]) => tabs.reduce<BrowserTab | null>((best, tab) => (best === null || tab.lastActive > best.lastActive ? tab : best), null);
 
-function reselectForSpace(data: TabsData): TabsData {
+export function spacePreviewOrder(data: Pick<TabsData, "open" | "privates" | "selectedId">, spaces: TabSpaces): BrowserTab[] {
+  const shown = tabsInSpace(data.open, spaces);
+  return recencyOrder(shown, selectionForSpace(data, shown));
+}
+
+function selectionForSpace(data: Pick<TabsData, "privates" | "selectedId">, shown: readonly BrowserTab[]): string | null {
   const selected = data.selectedId;
-  const shown = spaceTabs(data);
-  if (selected !== null && (isPrivateTab(data, selected) || shown.some((t) => t.id === selected))) return data;
-  const next = mostRecent(shown)?.id ?? null;
-  return next === selected ? data : { ...data, selectedId: next };
+  if (selected !== null && (isPrivateTab(data, selected) || shown.some((t) => t.id === selected))) return selected;
+  return mostRecent(shown)?.id ?? null;
+}
+
+function reselectForSpace(data: TabsData): TabsData {
+  const next = selectionForSpace(data, spaceTabs(data));
+  return next === data.selectedId ? data : { ...data, selectedId: next };
 }
 
 export function withSpaces(data: TabsData, spaces: TabSpaces): TabsData {
@@ -93,7 +106,7 @@ export function withSpaces(data: TabsData, spaces: TabSpaces): TabsData {
   return reselectForSpace({ ...data, spaces });
 }
 
-export function moveToSpace(data: TabsData, id: string, space: string): TabsChange {
+export function moveToSpace(data: TabsData, id: string, space: string | null): TabsChange {
   const index = data.open.findIndex((t) => t.id === id);
   const tab = data.open[index];
   if (!tab || tab.profileSyncId === space) return unchanged(data);
@@ -103,9 +116,35 @@ export function moveToSpace(data: TabsData, id: string, space: string): TabsChan
   return { data: reselectForSpace({ ...data, open }), put: [moved], remove: [], endedPages: [] };
 }
 
+export const gridOrder = (tabs: readonly BrowserTab[]): BrowserTab[] => [...tabs].sort((a, b) => a.position - b.position);
+
+export function moveTab(data: TabsData, id: string, before: string | null): TabsChange {
+  const privately = isPrivateTab(data, id);
+  const list = privately ? data.privates : data.open;
+  const tab = list.find((t) => t.id === id);
+  if (!tab || before === id) return unchanged(data);
+  const shownNow = gridOrder(privately ? data.privates : spaceTabs(data));
+  if (!shownNow.some((t) => t.id === id)) return unchanged(data);
+  const shown = shownNow.filter((t) => t.id !== id);
+  const at = before === null ? shown.length : shown.findIndex((t) => t.id === before);
+  if (at < 0 || shownNow[at]?.id === id) return unchanged(data);
+  const lower = shown[at - 1];
+  const upper = shown[at];
+  const rest = gridOrder(list).filter((t) => t.id !== id);
+  const anchor = upper ? rest.indexOf(upper) : lower ? rest.indexOf(lower) + 1 : rest.length;
+  const between = positionBetween(rest[anchor - 1]?.position, rest[anchor]?.position);
+  const store = (next: BrowserTab[], put: BrowserTab[]): TabsChange => ({ data: privately ? { ...data, privates: next } : { ...data, open: next }, put: privately ? [] : put, remove: [], endedPages: [] });
+  if (between !== null) {
+    const moved = { ...tab, position: between };
+    return store(insertSorted(list, moved), [moved]);
+  }
+  const fresh = renumbered([...rest.slice(0, anchor), tab, ...rest.slice(anchor)]);
+  return store(fresh, fresh);
+}
+
 export const isPrivateOnScreen = (data: Pick<TabsData, "privates">, incognito: boolean) => incognito || data.privates.length > 0;
 
-export const isPrivateTab = (data: TabsData, id: string) => data.privates.some((t) => t.id === id);
+export const isPrivateTab = (data: Pick<TabsData, "privates">, id: string) => data.privates.some((t) => t.id === id);
 
 function insertSorted(list: readonly BrowserTab[], tab: BrowserTab): BrowserTab[] {
   const rest = list.filter((t) => t.id !== tab.id);
@@ -209,14 +248,16 @@ export function archiveTabs(data: TabsData, ids: readonly string[], undoable: bo
   const set = new Set(ids);
   const closing = data.open.filter((t) => set.has(t.id));
   if (!closing.length) return unchanged(data);
-  const undo = undoable ? [...data.undo, closing.map((tab) => ({ tab, wasSelected: tab.id === data.selectedId }))].slice(-UNDO_LIMIT) : data.undo;
+  const closeSerial = undoable ? data.closeSerial + 1 : data.closeSerial;
+  const group: ClosedGroup = { id: closeSerial, tabs: closing.map((tab) => ({ tab, wasSelected: tab.id === data.selectedId })) };
+  const undo = undoable ? [...data.undo, group].slice(-UNDO_LIMIT) : data.undo;
   const shown = spaceTabs(data);
   const selectedIndex = shown.findIndex((t) => t.id === data.selectedId);
   const open = data.open.filter((t) => !set.has(t.id));
   const remaining = shown.filter((t) => !set.has(t.id));
   const archived = closing.map((tab) => ({ ...tab, archivedAt: now }));
   const archive = data.archive ? [...archived, ...data.archive].sort((a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0)) : null;
-  let next: TabsData = { ...data, open, undo, archive, archivedCount: data.archivedCount + archived.length };
+  let next: TabsData = { ...data, open, undo, closeSerial, archive, archivedCount: data.archivedCount + archived.length };
   const put: BrowserTab[] = [...archived];
   if (data.selectedId !== null && set.has(data.selectedId)) {
     const neighbour = selectedIndex >= 0 ? Math.min(selectedIndex, remaining.length - 1) : -1;
@@ -279,26 +320,44 @@ function unarchive(data: TabsData, restored: BrowserTab[]): TabsData {
   };
 }
 
-export function reopenLastClosed(data: TabsData, now: number): { change: TabsChange; reopened: BrowserTab[] } {
-  const group = data.undo[data.undo.length - 1];
-  if (!group) return { change: unchanged(data), reopened: [] };
+function freshStamps(group: ClosedGroup, now: number): Map<string, number> {
+  const focused = group.tabs.find((closed) => closed.wasSelected)?.tab.id ?? null;
+  const ranked = recencyOrder(group.tabs.map((closed) => closed.tab), focused);
+  return new Map(ranked.map((tab, index) => [tab.id, now - (ranked.length - 1 - index)]));
+}
+
+const lastClosed = (data: Pick<TabsData, "undo">): ClosedGroup | null => data.undo[data.undo.length - 1] ?? null;
+
+export const closedBy = (before: Pick<TabsData, "undo">, after: Pick<TabsData, "undo">): ClosedBy | null => {
+  const group = lastClosed(after);
+  return group !== null && group.id !== lastClosed(before)?.id ? { id: group.id, count: group.tabs.length } : null;
+};
+
+export const isLastClosed = (data: Pick<TabsData, "undo" | "closeSerial">, id: number): boolean => data.closeSerial === id && lastClosed(data)?.id === id;
+
+export function reopenLastClosed(data: TabsData, now: number, only?: number): { change: TabsChange; reopened: BrowserTab[] } {
+  const group = lastClosed(data);
+  if (!group || (only !== undefined && !isLastClosed(data, only))) return { change: unchanged(data), reopened: [] };
   let next: TabsData = { ...data, undo: data.undo.slice(0, -1) };
   const reopened: BrowserTab[] = [];
-  let selection: string | null = null;
-  for (const closed of group) {
+  const stamps = freshStamps(group, now);
+  for (const closed of group.tabs) {
     if (next.open.some((t) => t.id === closed.tab.id)) continue;
     const current = data.archive?.find((t) => t.id === closed.tab.id) ?? closed.tab;
     const clash = next.open.some((t) => t.position === closed.tab.position);
     const end = next.open.length ? next.open[next.open.length - 1]!.position + POSITION_STEP : 0;
-    const tab = { ...current, archivedAt: null, lastActive: now, position: clash ? end : closed.tab.position };
+    const tab = { ...current, archivedAt: null, lastActive: stamps.get(closed.tab.id) ?? now, position: clash ? end : closed.tab.position };
     next = { ...unarchive(next, [tab]), open: insertSorted(next.open, tab) };
     reopened.push(tab);
-    if (closed.wasSelected) selection = tab.id;
   }
-  const target = selection ?? reopened[reopened.length - 1]?.id ?? null;
+  const target = [...stamps.keys()].at(-1) ?? null;
   const selected = target ? selectTab(next, target, now) : unchanged(next);
-  const fresh = reopened.map((t) => selected.data.open.find((o) => o.id === t.id) ?? t);
-  return { change: { ...selected, put: dedupe([...fresh, ...selected.put]) }, reopened: fresh };
+  const open = selected.data.open.map((tab) => {
+    const lastActive = stamps.get(tab.id);
+    return lastActive === undefined ? tab : { ...tab, lastActive };
+  });
+  const fresh = reopened.map((t) => open.find((o) => o.id === t.id) ?? t);
+  return { change: { ...selected, data: { ...selected.data, open }, put: dedupe([...selected.put, ...open.filter((tab) => stamps.has(tab.id))]) }, reopened: fresh };
 }
 
 export function restoreArchived(data: TabsData, archived: BrowserTab, now: number): TabsChange {
@@ -355,7 +414,7 @@ export function deleteArchived(data: TabsData, ids: readonly string[]): TabsChan
     data: {
       ...data,
       archive: data.archive?.filter((t) => !set.has(t.id)) ?? null,
-      undo: data.undo.map((group) => group.filter((c) => !set.has(c.tab.id))).filter((group) => group.length > 0),
+      undo: data.undo.map((group) => ({ ...group, tabs: group.tabs.filter((c) => !set.has(c.tab.id)) })).filter((group) => group.tabs.length > 0),
       archivedCount: Math.max(0, data.archivedCount - removed),
     },
     put: [],
@@ -371,7 +430,7 @@ export function clearArchive(data: TabsData): TabsChange {
       ...data,
       archive: data.archive ? [] : null,
       archivedCount: 0,
-      undo: data.undo.map((group) => group.filter((c) => openIds.has(c.tab.id))).filter((group) => group.length > 0),
+      undo: data.undo.map((group) => ({ ...group, tabs: group.tabs.filter((c) => openIds.has(c.tab.id)) })).filter((group) => group.tabs.length > 0),
     },
     put: [],
     remove: [],

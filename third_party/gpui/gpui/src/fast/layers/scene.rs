@@ -169,6 +169,42 @@ impl From<Scene> for LayerContent {
     }
 }
 
+pub(super) struct RowBatchSpan {
+    pub(super) top: ScaledPixels,
+    pub(super) bottom: ScaledPixels,
+    pub(super) left: ScaledPixels,
+    pub(super) right: ScaledPixels,
+    pub(super) mask_left: ScaledPixels,
+    pub(super) mask_top: ScaledPixels,
+    pub(super) mask_right: ScaledPixels,
+    pub(super) mask_bottom: ScaledPixels,
+    pub(super) quads: std::ops::Range<usize>,
+    pub(super) mono: std::ops::Range<usize>,
+    pub(super) subpixel: std::ops::Range<usize>,
+    pub(super) poly: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct RowBatchMeta {
+    pub(super) spans: Vec<RowBatchSpan>,
+    pub(super) y_ordered: bool,
+    pub(super) quad_order: Option<u32>,
+    pub(super) mono_order: Option<u32>,
+    pub(super) subpixel_order: Option<u32>,
+    pub(super) poly_order: Option<u32>,
+}
+
+impl RowBatchMeta {
+    pub(super) fn clear(&mut self) {
+        self.spans.clear();
+        self.y_ordered = false;
+        self.quad_order = None;
+        self.mono_order = None;
+        self.subpixel_order = None;
+        self.poly_order = None;
+    }
+}
+
 impl From<Rc<Scene>> for LayerContent {
     fn from(scene: Rc<Scene>) -> Self {
         LayerContent {
@@ -194,6 +230,138 @@ impl LayerContent {
             [part] => Some(&part.scene),
             _ => None,
         }
+    }
+
+    pub(super) fn row_batches(&self, target: &mut Scene, meta: &mut RowBatchMeta) -> bool {
+        target.clear();
+        meta.clear();
+        let mut bottom = None;
+        let mut quad_order: Option<Option<u32>> = None;
+        let mut mono_order: Option<Option<u32>> = None;
+        let mut subpixel_order: Option<Option<u32>> = None;
+        let mut poly_order: Option<Option<u32>> = None;
+        let record_order = |slot: &mut Option<Option<u32>>, order: u32| match *slot {
+            None => *slot = Some(Some(order)),
+            Some(Some(prev)) if prev == order => {}
+            _ => *slot = Some(None),
+        };
+        for part in self.parts.iter() {
+            let Some(reach) = part.bounds else {
+                return false;
+            };
+            if reach.is_empty() {
+                continue;
+            }
+            if bottom.is_some_and(|previous| previous > reach.top()) {
+                return false;
+            }
+            bottom = Some(reach.bottom());
+            let q0 = target.quads.len();
+            let m0 = target.monochrome_sprites.len();
+            let s0 = target.subpixel_sprites.len();
+            let p0 = target.polychrome_sprites.len();
+            let mut left = ScaledPixels(f32::INFINITY);
+            let mut right = ScaledPixels(f32::NEG_INFINITY);
+            let mut top = ScaledPixels(f32::INFINITY);
+            let mut span_bottom = ScaledPixels(f32::NEG_INFINITY);
+            let mut mask_left = ScaledPixels(f32::NEG_INFINITY);
+            let mut mask_top = ScaledPixels(f32::NEG_INFINITY);
+            let mut mask_right = ScaledPixels(f32::INFINITY);
+            let mut mask_bottom = ScaledPixels(f32::INFINITY);
+            let mut note_bounds = |b: Bounds<ScaledPixels>, m: Bounds<ScaledPixels>| {
+                if b.origin.x < left {
+                    left = b.origin.x;
+                }
+                let br = b.origin.x + b.size.width;
+                if br > right {
+                    right = br;
+                }
+                if b.origin.y < top {
+                    top = b.origin.y;
+                }
+                let bb = b.origin.y + b.size.height;
+                if bb > span_bottom {
+                    span_bottom = bb;
+                }
+                if m.origin.x > mask_left {
+                    mask_left = m.origin.x;
+                }
+                if m.origin.y > mask_top {
+                    mask_top = m.origin.y;
+                }
+                let mr = m.origin.x + m.size.width;
+                if mr < mask_right {
+                    mask_right = mr;
+                }
+                let mb = m.origin.y + m.size.height;
+                if mb < mask_bottom {
+                    mask_bottom = mb;
+                }
+            };
+            for operation in &part.scene.paint_operations {
+                match operation {
+                    PaintOperation::Primitive(Primitive::Quad(q)) if q.order != 0 => {
+                        record_order(&mut quad_order, q.order);
+                        note_bounds(q.bounds, q.content_mask.bounds);
+                        target.quads.push(*q);
+                    }
+                    PaintOperation::Primitive(Primitive::MonochromeSprite(s))
+                        if s.order != 0
+                            && s.transformation == TransformationMatrix::unit()
+                            && s.animation == crate::SpriteAnimationId::NONE =>
+                    {
+                        record_order(&mut mono_order, s.order);
+                        note_bounds(s.bounds, s.content_mask.bounds);
+                        target.monochrome_sprites.push(*s);
+                    }
+                    PaintOperation::Primitive(Primitive::SubpixelSprite(s))
+                        if s.order != 0 && s.transformation == TransformationMatrix::unit() =>
+                    {
+                        record_order(&mut subpixel_order, s.order);
+                        note_bounds(s.bounds, s.content_mask.bounds);
+                        target.subpixel_sprites.push(*s);
+                    }
+                    PaintOperation::Primitive(Primitive::PolychromeSprite(s))
+                        if s.order != 0 && s.tile.texture_id.index < LAYER_TILE_TEXTURE_BASE =>
+                    {
+                        record_order(&mut poly_order, s.order);
+                        note_bounds(s.bounds, s.content_mask.bounds);
+                        target.polychrome_sprites.push(*s);
+                    }
+                    PaintOperation::StartLayer(_) | PaintOperation::EndLayer => {}
+                    _ => return false,
+                }
+            }
+            meta.spans.push(RowBatchSpan {
+                top: reach.top().min(top),
+                bottom: reach.bottom().max(span_bottom),
+                left,
+                right,
+                mask_left,
+                mask_top,
+                mask_right,
+                mask_bottom,
+                quads: q0..target.quads.len(),
+                mono: m0..target.monochrome_sprites.len(),
+                subpixel: s0..target.subpixel_sprites.len(),
+                poly: p0..target.polychrome_sprites.len(),
+            });
+        }
+        let uniform = !matches!(quad_order, Some(None))
+            && !matches!(mono_order, Some(None))
+            && !matches!(subpixel_order, Some(None))
+            && !matches!(poly_order, Some(None));
+        if uniform {
+            meta.y_ordered = true;
+            meta.quad_order = quad_order.flatten();
+            meta.mono_order = mono_order.flatten();
+            meta.subpixel_order = subpixel_order.flatten();
+            meta.poly_order = poly_order.flatten();
+        } else {
+            meta.clear();
+            crate::fast::scene::sort_in_drawing_order(target);
+        }
+        true
     }
 
     pub(crate) fn scene_mut(&mut self) -> Option<&mut Scene> {
@@ -427,7 +595,17 @@ pub(crate) fn translate_operation(
             region.content_mask = translate_bounds(region.content_mask, delta);
             PaintOperation::VisualEffect(region)
         }
-        PaintOperation::StartGroup(alpha) => PaintOperation::StartGroup(*alpha),
+        PaintOperation::StartGroup(style) => {
+            let mut style = *style;
+            if let Some(blur) = &mut style.blur {
+                blur.bounds = translate_bounds(blur.bounds, delta);
+            }
+            if let Some(surface) = &mut style.surface {
+                surface.bounds = translate_bounds(surface.bounds, delta);
+                surface.content_mask = translate_bounds(surface.content_mask, delta);
+            }
+            PaintOperation::StartGroup(style)
+        }
         PaintOperation::EndGroup => PaintOperation::EndGroup,
     }
 }
@@ -440,7 +618,37 @@ pub(crate) fn insert_effect(
     match translate_operation(operation, delta) {
         PaintOperation::LiquidGlass(region) => scene.insert_liquid_glass(region),
         PaintOperation::VisualEffect(region) => scene.insert_visual_effect(region),
-        PaintOperation::StartGroup(alpha) => scene.push_group(alpha),
+        PaintOperation::StartGroup(style) => scene.push_styled_group(style),
+        PaintOperation::EndGroup => scene.pop_group(),
+        _ => {}
+    }
+}
+
+pub(crate) fn insert_effect_clipped(
+    scene: &mut Scene,
+    operation: &PaintOperation,
+    delta: Point<ScaledPixels>,
+    viewport: Bounds<ScaledPixels>,
+) {
+    match translate_operation(operation, delta) {
+        PaintOperation::LiquidGlass(mut region) => {
+            region.content_mask = region.content_mask.intersect(&viewport);
+            if !region.visible_bounds().is_empty() {
+                scene.insert_liquid_glass(region);
+            }
+        }
+        PaintOperation::VisualEffect(mut region) => {
+            region.content_mask = region.content_mask.intersect(&viewport);
+            if !region.visible_bounds().is_empty() {
+                scene.insert_visual_effect(region);
+            }
+        }
+        PaintOperation::StartGroup(mut style) => {
+            if let Some(surface) = &mut style.surface {
+                surface.content_mask = surface.content_mask.intersect(&viewport);
+            }
+            scene.push_styled_group(style);
+        }
         PaintOperation::EndGroup => scene.pop_group(),
         _ => {}
     }
@@ -475,7 +683,7 @@ pub(crate) fn replay_effect(
             let fallback = translate_list(source.fallback_at(index));
             target.insert_visual_effect_or(region, fallback);
         }
-        PaintOperation::StartGroup(alpha) => target.push_group(alpha),
+        PaintOperation::StartGroup(style) => target.push_styled_group(style),
         PaintOperation::EndGroup => target.pop_group(),
         _ => {}
     }
@@ -547,5 +755,69 @@ mod tests {
         assert!(holds_effects(&[PaintOperation::Primitive(
             Primitive::MonochromeSprite(sprite(SpriteAnimationId(0))),
         )]));
+    }
+
+    #[test]
+    fn insert_effect_clipped_intersects_liquid_glass_and_visual_effect_with_viewport() {
+        use super::insert_effect_clipped;
+        use crate::{
+            BackdropAppearance, Corners, LiquidGlassRegion, LiquidGlassStyle, Point, ScaledPixels,
+            Scene, Size, VisualEffectBlending, VisualEffectMaterial, VisualEffectRegion,
+            VisualEffectState,
+        };
+        let rect = |x, y, w, h| Bounds {
+            origin: Point::new(ScaledPixels(x), ScaledPixels(y)),
+            size: Size::new(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let viewport = rect(0., 50., 200., 100.);
+        let mut scene = Scene::default();
+        let inside_glass = PaintOperation::LiquidGlass(LiquidGlassRegion {
+            id: 1,
+            order: 0,
+            bounds: rect(10., 30., 80., 60.),
+            content_mask: rect(0., 0., 200., 200.),
+            corner_radius: ScaledPixels(8.),
+            tint: None,
+            style: LiquidGlassStyle::Regular,
+            group_id: None,
+            alpha: 1.,
+            triangle: None,
+        });
+        let outside_glass = PaintOperation::LiquidGlass(LiquidGlassRegion {
+            id: 2,
+            order: 0,
+            bounds: rect(10., 0., 80., 40.),
+            content_mask: rect(0., 0., 200., 200.),
+            corner_radius: ScaledPixels(8.),
+            tint: None,
+            style: LiquidGlassStyle::Regular,
+            group_id: None,
+            alpha: 1.,
+            triangle: None,
+        });
+        let inside_effect = PaintOperation::VisualEffect(VisualEffectRegion {
+            id: 3,
+            order: 0,
+            bounds: rect(10., 30., 80., 60.),
+            content_mask: rect(0., 0., 200., 200.),
+            continuous: false,
+            corner_radii: Corners::default(),
+            material: VisualEffectMaterial::Sidebar,
+            blending: VisualEffectBlending::WithinWindow,
+            state: VisualEffectState::Active,
+            emphasized: false,
+            appearance: BackdropAppearance::System,
+            layers: None,
+            alpha: 1.,
+            triangle: None,
+        });
+        insert_effect_clipped(&mut scene, &inside_glass, Point::default(), viewport);
+        insert_effect_clipped(&mut scene, &outside_glass, Point::default(), viewport);
+        insert_effect_clipped(&mut scene, &inside_effect, Point::default(), viewport);
+        assert_eq!(scene.liquid_glass_regions.len(), 1);
+        assert_eq!(scene.liquid_glass_regions[0].id, 1);
+        assert_eq!(scene.liquid_glass_regions[0].content_mask, viewport);
+        assert_eq!(scene.visual_effect_regions.len(), 1);
+        assert_eq!(scene.visual_effect_regions[0].content_mask, viewport);
     }
 }

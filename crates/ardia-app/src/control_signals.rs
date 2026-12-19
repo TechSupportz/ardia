@@ -17,6 +17,26 @@ static APP_ACTIVE: AtomicU8 = AtomicU8::new(UNKNOWN);
 static ASLEEP: AtomicBool = AtomicBool::new(false);
 static WAKE_HOOKS: PerScope<Vec<Weak<AppCoordinator>>> = PerScope::new();
 
+impl AppCoordinator {
+    pub fn on_system_wake(self: &Arc<Self>) {
+        if self.is_shutting_down() {
+            return;
+        }
+        if let Some(clean_up) = self.auto_clean_up.get() {
+            clean_up.on_system_wake();
+        }
+        crate::gpu_access::on_system_wake(self);
+        let _ = self.ensure_control_socket();
+        let scope = self.control_socket_scope();
+        self.post(move |coordinator| {
+            scope.run(|| {
+                coordinator.reconcile_control_status();
+                coordinator.wake_user_scripts();
+            });
+        });
+    }
+}
+
 pub fn register_wake(coordinator: &Arc<AppCoordinator>) {
     WAKE_HOOKS.with(|hooks| {
         hooks.retain(|weak| weak.strong_count() > 0);
@@ -214,7 +234,6 @@ mod platform {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -249,24 +268,14 @@ mod platform {
     }
 
     fn add_observer(center: &AnyObject, name: &str, run: impl Fn() + 'static) {
-        unsafe {
-            let queue: Option<Retained<AnyObject>> = msg_send![class!(NSOperationQueue), mainQueue];
-            let Some(queue) = queue else {
-                return;
-            };
-            let block = RcBlock::new(move |_: NonNull<AnyObject>| run());
-            let name = NSString::from_str(name);
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: &*queue,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-            std::mem::forget(block);
-        }
+        let block = RcBlock::new(move |_: NonNull<AnyObject>| run());
+        std::mem::forget(crate::note_center::observe_on(
+            center,
+            name,
+            None,
+            crate::note_center::Queue::Main,
+            &block,
+        ));
     }
 
     pub fn observe() {

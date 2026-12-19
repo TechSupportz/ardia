@@ -1,9 +1,11 @@
+import type { SpaceSwipeGesture } from "./SpacePager";
 import { actionWords, listWords } from "../../lib/sharedWords";
 import { useEffect, useRef } from "react";
-import { Platform, Pressable, StyleSheet, Text, View, type ViewInstance } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View, type ViewInstance } from "react-native";
 import Animated, { useAnimatedStyle, useSharedValue, type SharedValue } from "react-native-reanimated";
+import { boundedBottomBarSide } from "../../lib/bottomBarSpan";
 import { withAlpha } from "../../lib/color";
-import type { MaterialScheme } from "../../lib/material/schemes";
+import type { MaterialScheme } from "@ardia/phone-native/src/materialSchemes.ts";
 import { menuOpenedHaptic } from "../../state/browse/tabMenus";
 import { useCanReopen } from "../../state/tabs/hooks";
 import { noteDeckBarTop, watchDeckBar } from "../../state/toasts/store";
@@ -29,6 +31,7 @@ type AnimatedOpacityStyle = ReturnType<typeof useAnimatedStyle>;
 
 type ChromeProps = Menus & {
   shown: boolean;
+  spaceSwipe: SpaceSwipeGesture;
   barBlocked?: boolean;
   inputFenced?: SharedValue<boolean>;
   safeTop: number;
@@ -45,11 +48,11 @@ type ChromeProps = Menus & {
 
 const ripple = (scheme: MaterialScheme, on: string = scheme.onSurface) => ({ color: withAlpha(on, MATERIAL_STATE.pressed), foreground: true });
 
-export function MaterialDeckChrome({ shown, barBlocked, inputFenced, safeTop, safeSide, safeBottom, deckHeight, incognito, privateCount, chromeStyle, onQuery, onCloseIncognito, onCloseAll, menusShown, onMenu }: ChromeProps) {
+export function MaterialDeckChrome({ shown, spaceSwipe, barBlocked, inputFenced, safeTop, safeSide, safeBottom, deckHeight, incognito, privateCount, chromeStyle, onQuery, onCloseIncognito, onCloseAll, menusShown, onMenu }: ChromeProps) {
   return (
     <>
       <MaterialDeckTopBar safeTop={safeTop} safeSide={safeSide} incognito={incognito} chromeStyle={chromeStyle} menusShown={menusShown} onMenu={onMenu} />
-      <MaterialDeckBottomRow shown={shown} barBlocked={barBlocked} inputFenced={inputFenced} safeSide={safeSide} safeBottom={safeBottom} deckHeight={deckHeight} incognito={incognito} privateCount={privateCount} onCloseIncognito={onCloseIncognito} onCloseAll={onCloseAll} chromeStyle={chromeStyle} onQuery={onQuery} menusShown={menusShown} onMenu={onMenu} />
+      <MaterialDeckBottomRow shown={shown} spaceSwipe={spaceSwipe} barBlocked={barBlocked} inputFenced={inputFenced} safeSide={safeSide} safeBottom={safeBottom} deckHeight={deckHeight} incognito={incognito} privateCount={privateCount} onCloseIncognito={onCloseIncognito} onCloseAll={onCloseAll} chromeStyle={chromeStyle} onQuery={onQuery} menusShown={menusShown} onMenu={onMenu} />
     </>
   );
 }
@@ -110,11 +113,11 @@ export function MaterialDeckTopBar({ safeTop, safeSide, incognito, chromeStyle, 
   );
 }
 
-type BottomProps = Menus & { barBlocked?: boolean; inputFenced?: SharedValue<boolean>; shown: boolean; safeSide: number; safeBottom: number; deckHeight: number; incognito: boolean; privateCount?: number; onCloseIncognito?: () => void; onCloseAll?: () => void; chromeStyle?: AnimatedOpacityStyle; onQuery: (needle: string) => void };
+type BottomProps = Menus & { spaceSwipe: SpaceSwipeGesture; barBlocked?: boolean; inputFenced?: SharedValue<boolean>; shown: boolean; safeSide: number; safeBottom: number; deckHeight: number; incognito: boolean; privateCount?: number; onCloseIncognito?: () => void; onCloseAll?: () => void; chromeStyle?: AnimatedOpacityStyle; onQuery: (needle: string) => void };
 
 export const materialKeyboardLift = (keyboard: number, safeBottom: number, os: string) => Math.max(0, keyboard + MATERIAL_DECK.keyboardGap - (os === "android" ? 0 : safeBottom) - materialBottomBar.inset);
 
-export function MaterialDeckBottomRow({ shown, barBlocked = false, inputFenced, safeSide, safeBottom, incognito, privateCount = 0, onCloseIncognito, onCloseAll, chromeStyle, onQuery, menusShown, onMenu }: BottomProps) {
+export function MaterialDeckBottomRow({ shown, spaceSwipe, barBlocked = false, inputFenced, safeSide, safeBottom, incognito, privateCount = 0, onCloseIncognito, onCloseAll, chromeStyle, onQuery, menusShown, onMenu }: BottomProps) {
   const scheme = useDeckScheme(incognito);
   const canReopen = useCanReopen();
   const search = useSearchTabs(shown, incognito, onQuery);
@@ -133,6 +136,7 @@ export function MaterialDeckBottomRow({ shown, barBlocked = false, inputFenced, 
     });
   const hosted = useMaterialBarRegistration("deck", {
     bar: { isTabOverview: true, scheme, search, incognito, privateCount, onCloseIncognito, onCloseAll, canReopen, menusShown, onMenu, container: { ref: row, onLayout: measure, style: riseStyle } },
+    gesture: spaceSwipe,
     hidden: !shown,
     blocked: !menusShown || barBlocked,
     fenced: inputFenced,
@@ -143,11 +147,13 @@ export function MaterialDeckBottomRow({ shown, barBlocked = false, inputFenced, 
     watchDeckBar(measure);
     return () => watchDeckBar(null);
   }, [hosted]);
+  const { width } = useWindowDimensions();
   if (hosted) return null;
-  const side = safeSide + materialBottomBar.edge;
+  const side = boundedBottomBarSide(width, { left: safeSide, right: safeSide }, materialBottomBar.edge);
   return (
     <MaterialBottomBar
       isTabOverview
+      gesture={spaceSwipe}
       scheme={scheme}
       search={search}
       incognito={incognito}
@@ -157,7 +163,7 @@ export function MaterialDeckBottomRow({ shown, barBlocked = false, inputFenced, 
       canReopen={canReopen}
       menusShown={menusShown}
       onMenu={onMenu}
-      container={{ ref: row, testID: "materialDeckBottomRow", onLayout: measure, pointerEvents: barBlocked ? "none" : "box-none", style: [styles.bottomRow, { bottom: safeBottom + materialBottomBar.inset, left: side, right: side }, riseStyle, chromeStyle] }}
+      container={{ ref: row, testID: "materialDeckBottomRow", onLayout: measure, pointerEvents: barBlocked ? "none" : "auto", style: [styles.bottomRow, { bottom: safeBottom + materialBottomBar.inset, left: side, right: side }, riseStyle, chromeStyle] }}
     />
   );
 }

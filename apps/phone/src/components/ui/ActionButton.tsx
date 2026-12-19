@@ -1,7 +1,7 @@
 import type { RefObject } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, View, type ViewInstance } from "react-native";
+import { ActivityIndicator, StyleSheet, Text, View, type ViewInstance } from "react-native";
 import { ChromeFrost, overlayPlateFill } from "./LookViews";
-import { usePressStyle } from "./pressFeedback";
+import { Press } from "./Press";
 import { Symbol } from "./Symbol";
 import type { SymbolName } from "./symbolPaths";
 import { useTheme, type Theme } from "./theme";
@@ -55,18 +55,18 @@ export function ActionButton({ title, onPress, variant = "filled", tone = "accen
     borderColor: colors.edge,
     borderWidth: variant === "outlined" ? actionLayout.edge : 0,
   };
-  const pressStyle = usePressStyle(variant === "filled" || variant === "glass" ? "filled" : "text", { disabled, style: [styles.button, box, variant === "glass" ? styles.plate : null, stretch ? styles.stretch : null] });
   return (
-    <Pressable
+    <Press
       ref={buttonRef}
       testID={testID}
-      accessibilityRole="button"
-      accessibilityLabel={title}
-      accessibilityHint={hint}
-      accessibilityState={{ disabled: disabled || busy, busy }}
-      disabled={disabled || busy}
+      kind={variant === "filled" || variant === "glass" ? "filled" : "text"}
+      shades={variant !== "glass"}
+      label={title}
+      hint={hint}
+      busy={busy}
+      disabled={disabled}
       onPress={onPress}
-      style={pressStyle}
+      style={[styles.button, box, variant === "glass" ? styles.plate : null, stretch ? styles.stretch : null]}
     >
       {frosted ? <ChromeFrost source={frostSource} variant="glass" dark carriesInk cornerRadius={cornerRadius} fill={overlayInk.glass} solidFill={overlayInk.solidGlass} style={StyleSheet.absoluteFill} /> : null}
       <View style={[styles.content, busy ? styles.hidden : null]}>
@@ -74,7 +74,7 @@ export function ActionButton({ title, onPress, variant = "filled", tone = "accen
         <Text style={[actionLayout.label[size], styles.label, { color: colors.label }]}>{title}</Text>
       </View>
       {busy ? <ActivityIndicator testID={testID ? `${testID}Busy` : undefined} color={colors.label} style={StyleSheet.absoluteFill} /> : null}
-    </Pressable>
+    </Press>
   );
 }
 

@@ -199,7 +199,7 @@ enum FullPageProbe {
   static let disturbances = ["navigate", "scroll", "sheet", "grow"]
   private static var probes = 0
 
-  static var folder: URL { URL.documentsDirectory.appending(path: "FullPageProbe", directoryHint: .isDirectory) }
+  static var folder: URL { URL.cachesDirectory.appending(path: "FullPageProbe", directoryHint: .isDirectory) }
 
   static func listen() {
     for name in [notification] + disturbances.map({ "\(notification).\($0)" }) {

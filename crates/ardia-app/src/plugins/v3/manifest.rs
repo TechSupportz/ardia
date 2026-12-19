@@ -3,11 +3,13 @@ use serde_json::{Map, Value};
 use ardia_state::docks::{DockEdge, valid_panel_id};
 use ardia_ui::chrome_slots::{Composition, MAX_PANEL_TITLE_BYTES, SlotId};
 
-pub use super::capabilities::Capabilities;
 use super::capabilities::read_capabilities;
+pub use super::capabilities::{Capabilities, Capability, CapabilitySet};
 use super::contributions::{self, Contributions};
+use super::program_decls::{self, TelemetryDisclosure};
 
 pub const MANIFEST_VERSION: i64 = 3;
+pub const HOST_API_VERSION: u32 = 1;
 pub const MANIFEST_FILE: &str = "plugin.json";
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 pub const MAX_ID_BYTES: usize = 64;
@@ -15,7 +17,7 @@ pub const MAX_ENTRY_BYTES: usize = 256;
 pub const MAX_DETAILS: usize = 32;
 pub const MAX_DETAIL_BYTES: usize = 256;
 pub const MAX_DOCKS: usize = 8;
-pub const MAX_SLOTS: usize = 32;
+pub const MAX_SLOTS: usize = SlotId::ALL.len();
 pub const MAX_SHORTCUTS: usize = 64;
 pub const MAX_COMMANDS: usize = 64;
 pub const ENTRY_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs"];
@@ -31,6 +33,7 @@ pub struct DockDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotDecl {
+    pub key: Option<String>,
     pub slot: SlotId,
     pub mode: Composition,
     pub view: String,
@@ -56,6 +59,7 @@ pub struct ManifestV3 {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub api_version: u32,
     pub description: String,
     pub main: Option<String>,
     pub capabilities: Capabilities,
@@ -64,6 +68,9 @@ pub struct ManifestV3 {
     pub shortcuts: Vec<ShortcutDecl>,
     pub commands: Vec<CommandDecl>,
     pub contributions: Contributions,
+    pub official: bool,
+    pub always_on: bool,
+    pub telemetry: Option<TelemetryDisclosure>,
 }
 
 impl ManifestV3 {
@@ -93,6 +100,9 @@ impl ManifestV3 {
             feed(&mut hasher, &slot.view);
             feed(&mut hasher, &slot.export);
             hasher.update(slot.priority.to_le_bytes());
+            if let Some(key) = &slot.key {
+                feed(&mut hasher, key);
+            }
         }
         hasher.update((self.shortcuts.len() as u64).to_le_bytes());
         for shortcut in &self.shortcuts {
@@ -115,12 +125,17 @@ impl ManifestV3 {
             let contributed = serde_json::to_string(&self.contributions).unwrap_or_default();
             feed(&mut hasher, &contributed);
         }
+        if self.official || self.always_on || self.telemetry.is_some() {
+            hasher.update([u8::from(self.official), u8::from(self.always_on)]);
+            let telemetry = serde_json::to_string(&self.telemetry).unwrap_or_default();
+            feed(&mut hasher, &telemetry);
+        }
         let digest = hasher.finalize();
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     pub fn needs_ui_overrides(&self) -> bool {
-        self.capabilities.ui_overrides
+        self.capabilities.has(Capability::UiOverrides)
             || !self.contributions.themes.is_empty()
             || self
                 .slots
@@ -310,6 +325,13 @@ fn read_slots(contributes: &Map<String, Value>, problems: &mut Vec<String>) -> V
                     "{at}.slot must name a chrome slot like sidebar.footer"
                 ));
             }
+            let key = match slot_key(slot, item.get("key")) {
+                Ok(key) => key,
+                Err(error) => {
+                    problems.push(format!("{at}.{error}"));
+                    None
+                }
+            };
             let mode = match item.get("mode") {
                 None => Some(Composition::Append),
                 Some(value) => value.as_str().and_then(Composition::parse),
@@ -334,6 +356,7 @@ fn read_slots(contributes: &Map<String, Value>, problems: &mut Vec<String>) -> V
             let view = entry_field(item, "view", &at, problems);
             let export = export_field(item, &at, problems);
             (problems.len() == before).then(|| SlotDecl {
+                key,
                 slot: slot.unwrap_or(SlotId::SidebarFooter),
                 mode: mode.unwrap_or(Composition::Append),
                 view,
@@ -436,6 +459,18 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
     }
     let name = reader.text("name", 80, true);
     let version = reader.text("version", 32, false);
+    let api_version = match doc.get("apiVersion") {
+        None => HOST_API_VERSION,
+        Some(Value::Number(num)) if num.as_u64() == Some(u64::from(HOST_API_VERSION)) => {
+            HOST_API_VERSION
+        }
+        Some(_) => {
+            reader
+                .problems
+                .push(format!("apiVersion must be {HOST_API_VERSION}"));
+            HOST_API_VERSION
+        }
+    };
     let description = reader.text("description", 300, false);
     let main = match doc.get("main") {
         None => None,
@@ -448,6 +483,7 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         }
     };
     let mut problems = reader.problems;
+    let metadata = program_decls::read_metadata(&doc, &mut problems);
     let capabilities = read_capabilities(doc.get("capabilities"), &mut problems);
     let empty = Map::new();
     let contributes = match doc.get("contributes") {
@@ -460,10 +496,22 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
     };
     let docks = read_docks(contributes, &mut problems);
     let slots = read_slots(contributes, &mut problems);
+    for slot in &slots {
+        if let Err(error) = check_page(&id, slot.slot, slot.mode, slot.key.as_deref()) {
+            problems.push(error.into());
+        }
+    }
     let shortcuts = read_shortcuts(contributes, &mut problems);
     let commands = read_commands(contributes, &mut problems);
     let contributions = contributions::read(contributes, &mut problems);
-    if !contributions.extensions.is_empty() && !capabilities.extensions {
+    program_decls::check(
+        &id,
+        &metadata,
+        &contributions.programs,
+        capabilities.has(Capability::Programs),
+        &mut problems,
+    );
+    if !contributions.extensions.is_empty() && !capabilities.has(Capability::Extensions) {
         problems.push("contributes.extensions needs capabilities.extensions".into());
     }
     if (!contributions.scripts.is_empty() || !contributions.styles.is_empty())
@@ -472,22 +520,24 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         problems
             .push("contributes.scripts and contributes.styles need capabilities.scripts".into());
     }
-    if !contributions.themes.is_empty() && !capabilities.ui_overrides {
+    if !contributions.themes.is_empty() && !capabilities.has(Capability::UiOverrides) {
         problems.push("contributes.themes needs capabilities.uiOverrides".into());
     }
-    if (!docks.is_empty() || !slots.is_empty()) && !capabilities.chrome {
+    if (!docks.is_empty() || !slots.is_empty()) && !capabilities.has(Capability::Chrome) {
         problems.push("contributes.docks and contributes.slots need capabilities.chrome".into());
     }
-    if !shortcuts.is_empty() && !capabilities.shortcuts {
+    if !shortcuts.is_empty() && !capabilities.has(Capability::Shortcuts) {
         problems.push("contributes.shortcuts needs capabilities.shortcuts".into());
     }
-    if slots.iter().any(|slot| slot.slot == SlotId::WindowRoot) && !capabilities.window_root {
+    if slots.iter().any(|slot| slot.slot == SlotId::WindowRoot)
+        && !capabilities.has(Capability::WindowRoot)
+    {
         problems.push("a window.root slot needs capabilities.windowRoot".into());
     }
     if slots
         .iter()
         .any(|slot| matches!(slot.mode, Composition::Wrap | Composition::Replace))
-        && !capabilities.ui_overrides
+        && !capabilities.has(Capability::UiOverrides)
     {
         problems.push("wrap and replace slots need capabilities.uiOverrides".into());
     }
@@ -508,6 +558,7 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         id,
         name,
         version,
+        api_version,
         description,
         main,
         capabilities,
@@ -516,9 +567,47 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         shortcuts,
         commands,
         contributions,
+        official: metadata.official,
+        always_on: metadata.always_on,
+        telemetry: metadata.telemetry,
     })
 }
 
 #[cfg(test)]
 #[path = "manifest_tests.rs"]
 mod tests;
+
+pub(super) fn slot_key(
+    slot: Option<SlotId>,
+    value: Option<&Value>,
+) -> Result<Option<String>, &'static str> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(key))
+            if slot.is_some_and(SlotId::accepts_key) && !key.is_empty() && key.len() <= 256 =>
+        {
+            Ok(Some(key.clone()))
+        }
+        Some(_) => Err("key requires an item slot and a 1 to 256 byte identifier"),
+    }
+}
+
+pub(super) fn check_page(
+    id: &str,
+    slot: SlotId,
+    mode: Composition,
+    key: Option<&str>,
+) -> Result<(), &'static str> {
+    if slot == SlotId::PageRoot
+        && (mode != Composition::Replace
+            || !key.is_some_and(|key| {
+                ardia_state::plugin_pages::valid_key(key)
+                    && key.split_once('/').is_some_and(|(owner, _)| owner == id)
+            }))
+    {
+        return Err(
+            "page.root requires replace mode and a key of the form own-plugin-id/page-name",
+        );
+    }
+    Ok(())
+}

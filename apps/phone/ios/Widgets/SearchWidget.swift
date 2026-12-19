@@ -61,7 +61,7 @@ struct SearchWidgetView: View {
       showsBackground: entry.showsBackground
     )
     .environment(\.profileLook, entry.look)
-    .widgetURL(SystemLink.search(query: nil).url)
+    .widgetURL(SystemLink.search(query: nil).signedURL)
     .containerBackground(for: .widget) {
       SearchWidgetBackground(showsBackground: entry.showsBackground, look: entry.look)
     }

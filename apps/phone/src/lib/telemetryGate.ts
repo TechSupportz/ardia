@@ -96,10 +96,10 @@ export function createGate(deps: GateDeps) {
     emitDue(next.due);
   }
 
-  function countingWindow(): (field: Counted) => void {
-    const opened = isSharing() ? generation : null;
+  function countingWindow(excluded: () => boolean = () => false): (field: Counted) => void {
+    const opened = !excluded() && isSharing() ? generation : null;
     return (field) => {
-      if (opened !== null && opened === generation) count(field);
+      if (opened !== null && opened === generation && !excluded()) count(field);
     };
   }
 

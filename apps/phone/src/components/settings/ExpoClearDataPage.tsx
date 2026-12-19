@@ -2,7 +2,6 @@ import { useState } from "react";
 import { PlatformColor } from "react-native";
 import { Button, ConfirmationDialog, Form, Picker, Section, Text, Toggle } from "@expo/ui/swift-ui";
 import { contentTransition, disabled, navigationBarTitleDisplayMode, navigationTitle, pickerStyle, tag, tint } from "@expo/ui/swift-ui/modifiers";
-import { haptics } from "../../state/app/haptics";
 import { clearBrowsingData, websiteDataClearsByTime } from "../../state/settings/actions";
 import { popSettings, type SettingsRoute } from "../../state/settings/nav";
 import { CLEAR_RANGES, clearChoice, clearFooter, clearIsEmpty, clearMessage, clearTitle, type ClearRange } from "../../state/settings/settingsRules";
@@ -21,7 +20,6 @@ export function ExpoClearDataPage({ onCleared = popSettings }: { route?: Setting
   const [byTime] = useState(websiteDataClearsByTime);
   const choice = clearChoice(history, cache, cookies, archive, range);
   const clear = async () => {
-    haptics.warning();
     setClearing(true);
     await clearBrowsingData(choice, range);
     setClearing(false);

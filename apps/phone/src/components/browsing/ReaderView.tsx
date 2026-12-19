@@ -20,7 +20,8 @@ import {
 import { copy } from "../../lib/platformCopy";
 import { initialPresence, presenceSettled, presenceShown, presenceTarget } from "../../lib/sheetPresence";
 import { dismissWords, ELLIPSIS } from "../../lib/sharedWords";
-import { ChromeSurface, PlateInk, PlateText, EmptyState, FrostSource, GlassSource, font, LoadingState, motionAliases, readerInk, readerLayout, smoothCorners, space, tabsMotion, TextSizeGlyph, useDesign, useModalOverlay, usePressStyle, useReduceMotion, type MenuItem } from "../ui";
+import { PlateInk, PlateText, EmptyState, FrostSource, GlassSource, font, LoadingState, motionAliases, readerInk, readerLayout, smoothCorners, space, tabsMotion, TextSizeGlyph, useDesign, useModalOverlay, usePressStyle, useReduceMotion, type MenuItem } from "../ui";
+import { ChromeGlass } from "./ChromeGlass";
 import { MaterialIconAction, MaterialTopBar } from "../ui/MaterialTopBar";
 import { MenuTrigger } from "../ui/MenuTrigger";
 import { pageMenuOpener } from "./pageMenuOpener";
@@ -84,8 +85,8 @@ export function ReaderView({ tabId, closing = false, onHidden }: { tabId: string
   const leaving = onHidden !== undefined && closing;
   const done = useRef<ViewInstance>(null);
   const { ref: overlayRef, ...overlay } = useModalOverlay({ open: true, closing, onDismiss: closeReader, focus: material ? undefined : done, returnFocusTo: pageMenuOpener });
-  const donePress = usePressStyle("text");
-  const appearancePress = usePressStyle("icon");
+  const donePress = usePressStyle("text", { scales: false });
+  const appearancePress = usePressStyle("icon", { scales: false });
   const readsPrivately = useTab(tabId)?.isPrivate === true;
   const dark = useDarkScheme();
   const settings = useReaderSettings();
@@ -157,18 +158,22 @@ export function ReaderView({ tabId, closing = false, onHidden }: { tabId: string
           <MenuTrigger items={items} trigger="tap" fixedOrder frost={null} dark={shown === "dark"} previewRadius={readerLayout.chromeButton / 2} place={{ top: insets.top + readerLayout.chromeBand, left: readerLayout.chromeSide }}>
             {({ onPress }) => (
               <Pressable accessibilityRole="button" accessibilityLabel="Text Appearance" onPress={onPress} style={appearancePress}>
-                <ChromeSurface shape="circle" cornerRadius={readerLayout.chromeButton / 2} dark={shown === "dark"} privately={readsPrivately} style={styles.circle}>
-                  <PlateInk>{(plate) => <TextSizeGlyph size={readerGlyphs.textSize} color={plate.roles.label} />}</PlateInk>
-                </ChromeSurface>
+                <ChromeGlass shape="circle" cornerRadius={readerLayout.chromeButton / 2} dark={shown === "dark"} privately={readsPrivately} style={styles.circle}>
+                  <View pointerEvents="none">
+                    <PlateInk>{(plate) => <TextSizeGlyph size={readerGlyphs.textSize} color={plate.roles.label} />}</PlateInk>
+                  </View>
+                </ChromeGlass>
               </Pressable>
             )}
           </MenuTrigger>
         ) : null}
         <View style={styles.fill} />
         <Pressable ref={done} testID="readerDone" accessibilityRole="button" accessibilityLabel={dismissWords.done} onPress={closeReader} style={donePress}>
-          <ChromeSurface shape="capsule" cornerRadius={readerLayout.chromeButton / 2} dark={shown === "dark"} privately={readsPrivately} style={styles.capsule}>
-            <PlateText style={[font.body, styles.bold]}>{dismissWords.done}</PlateText>
-          </ChromeSurface>
+          <ChromeGlass shape="capsule" cornerRadius={readerLayout.chromeButton / 2} dark={shown === "dark"} privately={readsPrivately} style={styles.capsule}>
+            <View pointerEvents="none">
+              <PlateText style={[font.body, styles.bold]}>{dismissWords.done}</PlateText>
+            </View>
+          </ChromeGlass>
         </Pressable>
       </View>
       )}

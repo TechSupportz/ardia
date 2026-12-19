@@ -9,6 +9,10 @@ export const CARD_MENU_ACTION = "Tab Options";
 
 export const CLOSE_TAB = "Close Tab";
 
+export const MOVE_TAB_EARLIER = "Move Earlier";
+
+export const MOVE_TAB_LATER = "Move Later";
+
 export const TAB_CARD_HINT = "Opens the tab.";
 
 export const UNTITLED_TAB = pageWords.untitledTab;
@@ -19,9 +23,19 @@ export const tabCardTitleText = { numberOfLines: 1, maxFontSizeMultiplier: DECK_
 
 export const useIsActiveTab = (id: string) => useHeldWhileDeckHidden(useTabs, (s) => s.selectedId === id);
 
-type TabCardAccessInput = { tab: BrowserTab; title: string; host: string; selected: boolean; open: () => void; close: () => void; menu?: () => void };
+type TabCardAccessInput = {
+  tab: BrowserTab;
+  title: string;
+  host: string;
+  selected: boolean;
+  open: () => void;
+  close: () => void;
+  menu?: () => void;
+  moveEarlier?: () => void;
+  moveLater?: () => void;
+};
 
-export function tabCardAccess({ tab, title, host, selected, open, close, menu }: TabCardAccessInput) {
+export function tabCardAccess({ tab, title, host, selected, open, close, menu, moveEarlier, moveLater }: TabCardAccessInput) {
   return {
     accessible: true,
     accessibilityRole: "button" as const,
@@ -29,6 +43,12 @@ export function tabCardAccess({ tab, title, host, selected, open, close, menu }:
     accessibilityValue: { text: tab.isPrivate ? `Incognito, ${host}` : host },
     accessibilityHint: TAB_CARD_HINT,
     accessibilityState: { selected },
-    ...screenReaderActions([{ name: "activate", run: open }, { name: "close", label: CLOSE_TAB, run: close }, ...(menu ? [{ name: "menu", label: CARD_MENU_ACTION, run: menu }] : [])]),
+    ...screenReaderActions([
+      { name: "activate", run: open },
+      { name: "close", label: CLOSE_TAB, run: close },
+      ...(moveEarlier ? [{ name: "moveEarlier", label: MOVE_TAB_EARLIER, run: moveEarlier }] : []),
+      ...(moveLater ? [{ name: "moveLater", label: MOVE_TAB_LATER, run: moveLater }] : []),
+      ...(menu ? [{ name: "menu", label: CARD_MENU_ACTION, run: menu }] : []),
+    ]),
   };
 }

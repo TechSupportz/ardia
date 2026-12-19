@@ -1,4 +1,5 @@
 import type { SqlDatabase } from "../../lib/sqlDatabase.ts";
+import { clampText, fitsUrl, LONGEST_TITLE } from "../../lib/inputLimits.ts";
 import { isSyncableUrl } from "../tabs/tabModels.ts";
 import {
   deleteVisitsBefore,
@@ -9,9 +10,12 @@ import {
   insertVisit,
   maxVisitId,
   newestVisits,
+  readVisitsBefore,
   searchVisits,
   updateVisit,
+  visitProfiles,
   type Visit,
+  type VisitCursor,
   type VisitTransition,
 } from "../store/browserDatabase.ts";
 import { summarizeVisits, SUMMARY_LIMIT, SUMMARY_SCAN, type HistoryRow } from "./historySummary.ts";
@@ -24,9 +28,11 @@ export type HistoryLog = {
   amend(visit: Visit, patch: { url?: string; title?: string }): Visit;
   summary(limit?: number, scan?: number): HistoryRow[];
   search(text: string, limit?: number): Visit[];
+  readBefore(before: VisitCursor | null, limit: number): Promise<Visit[]>;
   pruneBefore(cutoff: number): void;
   clear(since: number | null): void;
   removeVisits(urls: readonly string[], profileSyncId: string | null): void;
+  removeVisitsInSpace(url: string, belongs: (profileSyncId: string | null) => boolean): void;
   forget(matches: (url: string) => boolean): number;
 };
 
@@ -40,6 +46,10 @@ const storedText = (text: string) => {
   const end = text.indexOf("\0");
   return end < 0 ? text : text.slice(0, end);
 };
+
+const storedTitle = (title: string) => clampText(storedText(title), LONGEST_TITLE);
+
+const keepsUrl = (url: string) => isSyncableUrl(url) && fitsUrl(url);
 
 export function createHistoryLog(db: SqlDatabase, limits: HistoryLogLimits = {}): HistoryLog {
   const summaryLimit = limits.summaryLimit ?? SUMMARY_LIMIT;
@@ -81,9 +91,9 @@ export function createHistoryLog(db: SqlDatabase, limits: HistoryLogLimits = {})
       };
     },
     record(url, title, transition, profileSyncId, at) {
-      if (!isSyncableUrl(url)) return null;
+      if (!keepsUrl(url)) return null;
       nextId += 1;
-      const visit: Visit = { id: nextId, url: storedText(url), title: storedText(title), visitedAt: at, profileSyncId, transition };
+      const visit: Visit = { id: nextId, url: storedText(url), title: storedTitle(title), visitedAt: at, profileSyncId, transition };
       insertVisit(db, visit);
       applied(window?.record(visit) ?? null);
       return visit;
@@ -91,8 +101,8 @@ export function createHistoryLog(db: SqlDatabase, limits: HistoryLogLimits = {})
     amend(visit, patch) {
       const amended: Visit = {
         ...visit,
-        url: patch.url && isSyncableUrl(patch.url) ? storedText(patch.url) : visit.url,
-        title: patch.title ? storedText(patch.title) : visit.title,
+        url: patch.url && keepsUrl(patch.url) ? storedText(patch.url) : visit.url,
+        title: patch.title ? storedTitle(patch.title) : visit.title,
       };
       if (amended.url === visit.url && amended.title === visit.title) return visit;
       updateVisit(db, amended);
@@ -109,9 +119,9 @@ export function createHistoryLog(db: SqlDatabase, limits: HistoryLogLimits = {})
       const query = text.trim();
       return query ? searchVisits(db, query, limit) : newestVisits(db, limit);
     },
+    readBefore: (before, limit) => readVisitsBefore(db, before, limit),
     pruneBefore(cutoff) {
-      deleteVisitsBefore(db, cutoff);
-      resetAfterDelete();
+      if (deleteVisitsBefore(db, cutoff) > 0) resetAfterDelete();
     },
     clear(since) {
       deleteVisitsSince(db, since);
@@ -120,6 +130,14 @@ export function createHistoryLog(db: SqlDatabase, limits: HistoryLogLimits = {})
     removeVisits(urls, profileSyncId) {
       if (!urls.length) return;
       deleteVisitsFor(db, urls, profileSyncId);
+      resetAfterDelete();
+    },
+    removeVisitsInSpace(url, belongs) {
+      const profiles = visitProfiles(db, url).filter(belongs);
+      if (!profiles.length) return;
+      db.transaction(() => {
+        for (const profile of profiles) deleteVisitsFor(db, [url], profile);
+      });
       resetAfterDelete();
     },
     forget(matches) {

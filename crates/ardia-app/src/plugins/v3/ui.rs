@@ -7,6 +7,7 @@ use ardia_shell::{MountSpec, Responder, ShellRuntime, ShellView};
 use ardia_state::docks::DockEdge;
 use ardia_ui::chrome_slots::{self, Composition, DockPanel, SlotHandle, SlotId, SlotPolicy};
 use ardia_ui::keybindings::plugins::{KeymapHandle, PluginBinding, PluginKeymapRegistry};
+use ardia_ui::plugins::commands::PluginCommandRegistry;
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{App, AppContext as _, ClipboardItem, Entity};
@@ -37,6 +38,7 @@ pub struct DockMount {
 }
 
 pub struct SlotMount {
+    pub key: Option<String>,
     pub view: ViewMount,
     pub slot: SlotId,
     pub mode: Composition,
@@ -53,6 +55,13 @@ pub struct ShortcutBind {
 }
 
 pub enum UiOp {
+    ActionHook {
+        owner: String,
+        event: String,
+        binding: Option<(String, bool)>,
+        live: Live,
+        reply: Responder,
+    },
     Dock(Box<DockMount>, Option<Responder>),
     Slot(Box<SlotMount>, Option<Responder>),
     Unmount {
@@ -61,6 +70,11 @@ pub enum UiOp {
         reply: Option<Responder>,
     },
     Bind(Box<ShortcutBind>, Option<Responder>),
+    Commands {
+        owner: String,
+        commands: Vec<(String, String)>,
+        live: Live,
+    },
     Unbind {
         owner: String,
         command: String,
@@ -74,6 +88,9 @@ pub enum UiOp {
     WriteClipboard(String, Responder),
     Release {
         owner: String,
+    },
+    SafeMode {
+        on: bool,
     },
 }
 
@@ -120,7 +137,7 @@ impl UiSink for ChannelSink {
 
 struct Mount {
     handle: SlotHandle,
-    _view: Entity<ShellView>,
+    _view: Option<Entity<ShellView>>,
     panel: Option<String>,
 }
 
@@ -164,7 +181,7 @@ impl UiState {
         &mut self,
         owner: String,
         handle: SlotHandle,
-        view: Entity<ShellView>,
+        view: Option<Entity<ShellView>>,
         panel: Option<String>,
     ) -> u64 {
         let id = handle.id();
@@ -182,6 +199,20 @@ impl UiState {
 
     pub fn apply(&mut self, op: UiOp, cx: &mut App) {
         match op {
+            UiOp::ActionHook {
+                owner,
+                event,
+                binding,
+                live,
+                reply,
+            } => {
+                let result = if alive(&live) {
+                    ardia_ui::plugins::hooks::set(&owner, &event, binding, cx).map(Value::Bool)
+                } else {
+                    Err(super::host::STOPPED.into())
+                };
+                answer(Some(reply), result);
+            }
             UiOp::Dock(mount, reply) if !alive(&mount.view.live) => {
                 answer(reply, Err(super::host::STOPPED.into()));
             }
@@ -190,6 +221,14 @@ impl UiState {
             }
             UiOp::Bind(bind, reply) if !alive(&bind.live) => {
                 answer(reply, Err(super::host::STOPPED.into()));
+            }
+            UiOp::Commands { live, .. } if !alive(&live) => {}
+            UiOp::Commands {
+                owner, commands, ..
+            } => {
+                cx.default_global::<PluginCommandRegistry>()
+                    .set_owner(&owner, commands);
+                self.owners.entry(owner).or_default();
             }
             UiOp::Dock(mount, reply) => {
                 let DockMount {
@@ -206,7 +245,7 @@ impl UiState {
                     view: shown.clone().into(),
                 };
                 let outcome = chrome_slots::register_dock_panel_checked(edge, panel, cx)
-                    .map(|handle| self.keep(owner, handle, shown, Some(id)));
+                    .map(|handle| self.keep(owner, handle, Some(shown), Some(id)));
                 if outcome.is_ok() {
                     ardia_telemetry::plugins_v3::note(
                         ardia_telemetry::plugins_v3::Event::DockPanelRegistered,
@@ -219,22 +258,39 @@ impl UiState {
             }
             UiOp::Slot(mount, reply) => {
                 let SlotMount {
+                    key,
                     view,
                     slot,
                     mode,
                     priority,
                     policy,
                 } = *mount;
-                let (owner, shown) = mount_view(view, cx);
-                let contribution = chrome_slots::view_contribution(
-                    owner.clone(),
-                    slot,
-                    mode,
-                    shown.clone().into(),
-                )
-                .priority(priority);
-                let outcome = chrome_slots::register_checked(contribution, policy, cx)
-                    .map(|handle| self.keep(owner, handle, shown, None));
+                let (owner, contribution, shown) = if slot == SlotId::WindowRoot {
+                    let owner = view.owner.clone();
+                    let contribution = chrome_slots::window_view_contribution(
+                        owner.clone(),
+                        slot,
+                        mode,
+                        per_window(view),
+                    );
+                    (owner, contribution, None)
+                } else {
+                    let (owner, shown) = mount_view(view, cx);
+                    let contribution = chrome_slots::view_contribution(
+                        owner.clone(),
+                        slot,
+                        mode,
+                        shown.clone().into(),
+                    );
+                    (owner, contribution, Some(shown))
+                };
+                let contribution = match key {
+                    Some(key) => contribution.for_key(key),
+                    None => contribution,
+                };
+                let outcome =
+                    chrome_slots::register_checked(contribution.priority(priority), policy, cx)
+                        .map(|handle| self.keep(owner, handle, shown, None));
                 if outcome.is_ok() {
                     ardia_telemetry::plugins_v3::note(
                         ardia_telemetry::plugins_v3::Event::SlotRegistered,
@@ -313,12 +369,13 @@ impl UiState {
                 }
             }
             UiOp::ReadClipboard(reply) => {
-                let text = if self.isolated_clipboard {
-                    self.clipboard.clone()
+                if self.isolated_clipboard {
+                    reply.resolve(self.clipboard.clone().map_or(Value::Null, Value::String));
                 } else {
-                    cx.read_from_clipboard().and_then(|item| item.text())
-                };
-                reply.resolve(text.map_or(Value::Null, Value::String));
+                    ardia_ui::primitives::text_input::read_clipboard_text(cx, move |text, _| {
+                        reply.resolve(text.map_or(Value::Null, Value::String));
+                    });
+                }
             }
             UiOp::WriteClipboard(text, reply) => {
                 if text.len() > MAX_CLIPBOARD_BYTES {
@@ -334,16 +391,23 @@ impl UiState {
             UiOp::Release { owner } => {
                 self.release(&owner, cx);
             }
+            UiOp::SafeMode { on } => {
+                chrome_slots::acknowledge_safe_mode(on, cx);
+            }
         }
     }
 
     pub fn release(&mut self, owner: &str, cx: &mut App) -> usize {
+        ardia_ui::plugins::hooks::release(owner, cx);
+        super::image_loader::release_owner_assets(owner, cx);
+        let mut released = cx
+            .default_global::<PluginCommandRegistry>()
+            .unregister_owner(owner);
         let Some(owned) = self.owners.remove(owner) else {
             cx.default_global::<PluginKeymapRegistry>()
                 .unregister_owner(owner);
-            return 0;
+            return released;
         };
-        let mut released = 0;
         for mount in owned.mounts {
             released += 1 + usize::from(mount.handle.dispose(cx));
         }
@@ -368,6 +432,31 @@ fn mount_view(mount: ViewMount, cx: &mut App) -> (String, Entity<ShellView>) {
         live: _,
     } = mount;
     (owner, cx.new(|cx| ShellView::new(runtime, spec, cx)))
+}
+
+pub fn spec_for_window(spec: &MountSpec, window: &str) -> MountSpec {
+    let mut spec = spec.clone();
+    if !spec.props.is_object() {
+        spec.props = json!({});
+    }
+    if let Some(props) = spec.props.as_object_mut() {
+        props.insert("windowId".to_owned(), json!(window));
+    }
+    spec
+}
+
+fn per_window(mount: ViewMount) -> chrome_slots::MakeWindowView {
+    let ViewMount {
+        runtime,
+        spec,
+        owner: _,
+        live: _,
+    } = mount;
+    Rc::new(move |window: &str, cx: &mut App| {
+        let spec = spec_for_window(&spec, window);
+        cx.new(|cx| ShellView::new(runtime.clone(), spec, cx))
+            .into()
+    })
 }
 
 fn answer(reply: Option<Responder>, outcome: Result<Value, String>) {
@@ -399,7 +488,7 @@ fn bind_key(
         .map_err(|error| error.to_string())
 }
 
-pub type CommandFired = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type CommandFired = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 pub fn install(
     cx: &mut App,

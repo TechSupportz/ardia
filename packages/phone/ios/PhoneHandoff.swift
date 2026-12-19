@@ -1,12 +1,20 @@
 import ArdiaBrowser
-import Foundation
+import UIKit
 
 @MainActor
 enum PhoneHandoff {
   private static var activity: NSUserActivity?
   private static weak var owner: AnyObject?
 
-  static func offer(_ url: URL?, title: String, from owner: AnyObject) {
+  static func refresh(_ host: PageView) {
+    guard let page = host.page, host.window != nil, !host.isPrivate, !host.parked, !host.primed else {
+      withdraw(host)
+      return
+    }
+    offer(page.url, title: page.title, from: host)
+  }
+
+  private static func offer(_ url: URL?, title: String, from owner: AnyObject) {
     guard let url, BrowserURL.isSyncable(url.absoluteString) else {
       withdraw(owner)
       return

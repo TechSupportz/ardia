@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { floatingSheetHalfRest, floatingSheetScale, halfSheetPosition, SHEET_DETENT_FLICK, sheetDetentAfterDrag, sheetHalfRest } from "./sheetDetent.ts";
+import { floatingSheetHalfRest, floatingSheetScale, floatingSheetTravel, halfSheetPosition, SHEET_DETENT_FLICK, sheetDetentAfterDrag, sheetHalfRest } from "./sheetDetent.ts";
 import { TRAY_DRAG } from "./trayMotion.ts";
 
 const SCREEN = 900;
@@ -48,4 +48,15 @@ test("a floating half stop scaled to the inset card shows the iPhone medium card
   assert.equal(Math.round((812 - rest) * scale * 10) / 10, 450.6);
   assert.equal(floatingSheetHalfRest(300, 874, 0.5156, scale), 0);
   assert.equal(floatingSheetScale(10, 8), 1);
+});
+
+test("the floating card's entrance and a release below half use the same visible travel", () => {
+  const height = 812;
+  const half = 343;
+  const inset = 8;
+  assert.equal((1 - 0.5) * floatingSheetTravel(height, half, half, inset), 238.5);
+  const travel = floatingSheetTravel(height, half + 100, half, inset);
+  assert.equal(travel, 477);
+  assert.equal(floatingSheetTravel(height, half, half, inset), travel);
+  assert.ok(Math.abs((1200 / travel) * 477 - 1200) < 1e-9);
 });

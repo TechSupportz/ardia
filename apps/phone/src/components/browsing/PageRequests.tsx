@@ -11,9 +11,9 @@ import { currentTabs } from "../../state/tabs/store";
 import { findTab } from "../../state/tabs/tabsState";
 import { dismissWords } from "../../lib/sharedWords";
 
-export function PageRequestHost({ tabId, parked = false }: { tabId: string; parked?: boolean }) {
+export function PageRequestHost({ tabId, suspended = false }: { tabId: string; suspended?: boolean }) {
   const request = usePageRequest(tabId);
-  if (!request || parked) return null;
+  if (!request || suspended) return null;
   return <RequestDialog key={request.id} tabId={tabId} request={request} />;
 }
 

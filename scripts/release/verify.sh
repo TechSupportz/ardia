@@ -34,7 +34,7 @@ release_feed="$(plutil -extract SUFeedURL raw "$release_plist")"
 [ "$arch" = arm64 ] || release_feed="$(mac_feed_url "$release_feed" "$arch")"
 [ "$(info SUFeedURL)" = "$release_feed" ] || die "the GPUI app's feed is $(info SUFeedURL), not the $arch release's $release_feed ($release_plist)"
 [ "$(info SUPublicEDKey)" = "$(plutil -extract SUPublicEDKey raw "$release_plist")" ] || die "the GPUI app's update key isn't the release's ($release_plist)"
-[ -x "$app/Contents/Helpers/ArdiaPluginHost" ] || die "the GPUI app has no plugin host"
+[ ! -e "$app/Contents/Helpers/ArdiaPluginHost" ] || die "the retired plugin host is still in the app"
 [ -f "$app/Contents/Resources/HSTS/subdomains.hosts" ] || [ -n "$(ls "$app/Contents/Resources/HSTS" 2>/dev/null)" ] || die "the GPUI app has no HSTS preload list"
 [ ! -e "$app/Contents/Helpers/ArdiaFairPlay.app" ] || die "the removed FairPlay helper is still in the app"
 [ -f "$app/Contents/embedded.provisionprofile" ] || die "no Developer ID provisioning profile (keychain groups need it)"
@@ -72,6 +72,11 @@ else
 fi
 for helper in "$fwv"/Helpers/*"Renderer).app" "$fwv"/Helpers/*"GPU).app"; do
   [[ "$(entitlements "$helper")" == *cs.allow-jit* ]] || die "$(basename "$helper") lost allow-jit"
+done
+for helper in "$fwv"/Helpers/*"Alerts).app"; do
+  for key in CFBundleName CFBundleDisplayName; do
+    [[ "$(plutil -extract "$key" raw "$helper/Contents/Info.plist")" == Ardia ]] || die "$(basename "$helper") has $key $(plutil -extract "$key" raw "$helper/Contents/Info.plist" 2>&1), not Ardia: the notification prompt names it"
+  done
 done
 while IFS= read -r -d '' code; do
   details="$(codesign -dvv "$code" 2>&1)"

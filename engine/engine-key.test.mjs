@@ -45,14 +45,16 @@ const real = [
   'scripts/windows/engine/series_win.py',
   'scripts/windows/engine/key-inputs.json',
   'engine/engine-key.win-v1.json',
+  'engine/engine-key.test-paths',
 ]
 
 const BATCH_RUNNER = `
-import importlib.util, json, sys
+import functools, importlib.util, json, sys
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("ek", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+mod.git = functools.lru_cache(maxsize=128)(mod.git)
 items = json.loads(sys.stdin.read())
 out = []
 for item in items:
@@ -70,7 +72,7 @@ const series = `# fixture series
 chromium chromium-shared.patch
 chromium chromium-mac-only.patch mac
 chromium chromium-linux-only.patch linux
-chromium chromium-linux-taken.patch linux
+chromium chromium-linux-taken.patch linux,win
 chromium chromium-skipped-on-win.patch mac
 
 layer engine/chromium
@@ -166,6 +168,7 @@ const files = {
   'engine/ardiacore/src/ardia/core/ardiacore_engine.mm': 'mac engine\n',
   'engine/ardiacore/src/ardia/core/ac_content_hooks.h': 'content hooks\n',
   'engine/ardiacore/src/ardia/core/ac_host_visibility.h': 'host visibility\n',
+  'engine/ardiacore/src/ardia/core/ardia_page_snapshot.h': 'page snapshot\n',
   'engine/ardiacore/src/ardia/core/ac_launch_switches.cc': 'launch switches\n',
   'engine/ardiacore/src/ardia/core/ac_launch_switches.h': 'launch switches header\n',
   'engine/ardiacore/src/ardia/core/ac_mac_only.cc': 'not copied to windows\n',
@@ -204,10 +207,9 @@ const files = {
   'apps/browser/assets/offline-game/game.js': 'game\n',
   'apps/browser/assets/offline-game-pipeline/inline.py': 'inline\n',
   'packages/ardiacore/ios/page_script.js': 'page\n',
-  [`${win}/series-win`]: 'skip chromium-skipped-on-win.patch\ntake chromium-linux-taken.patch\nchromium chromium-win-own.patch\n',
+  [`${win}/series-win`]: 'chromium chromium-win-own.patch\n',
   [`${win}/patches/chromium-win-own.patch`]: 'windows\n',
   [`${win}/patches/chromium-win-unlisted.patch`]: 'not in series-win\n',
-  [`${win}/ardia-layer-win.patch`]: 'layer fixes\n',
   [`${win}/ardia_resources_win.txt`]: 'scripts/windows/engine/inputs/Ardia.ico chrome/app/theme/chromium/win/chromium.ico\n',
   [`${win}/accepted-patches.txt`]: 'chromium-shared.patch\n',
   [`${win}/env.sh`]: 'export AC_TARGET_OS=mac\n',
@@ -220,11 +222,13 @@ const files = {
   'scripts/windows/engine/inputs/Ardia.ico': 'ico\n',
   'scripts/windows/legacy-ui/App.cpp': 'not in the engine\n',
   'README.md': 'fixture\n',
-  'engine/engine-key.test-paths': 'engine/*/tests/**\npackages/core-rs/tests/**\n',
   'engine/ardiacore-linux/tests/test_layer.py': 'linux layer test\n',
   'engine/ardiacore-desktop/tests/test_desktop.py': 'desktop layer test\n',
   'packages/core-rs/tests/chromium/core_unittest.cc': 'core-rs test\n',
   [`${ardia}/tests/harness.h`]: 'a test harness inside the shared layer source\n',
+  [`${ardia}/tests/scenarios/scenarios.cc`]: 'a standalone scenario the layer tests compile\n',
+  [`${ardia}/test_helpers.h`]: 'a layer file whose name only starts like tests\n',
+  [`${win}/tests/webui_policy_test.cc`]: 'a Windows policy test\n',
 }
 
 const templateRoot = mkdtempSync(join(tmpdir(), 'engine-key-tpl-'))
@@ -362,7 +366,7 @@ function declare(root, write, edit) {
 
 const cases = [
   ['a Linux-only patch', 'engine/patches/chromium-linux-only.patch', { macos: false, linux: true, win: false }],
-  ['a macOS-only patch', 'engine/patches/chromium-mac-only.patch', { macos: true, linux: false, win: true }],
+  ['a macOS-only patch', 'engine/patches/chromium-mac-only.patch', { macos: true, linux: false, win: false }],
   ['a shared patch', 'engine/patches/chromium-shared.patch', { macos: true, linux: true, win: true }],
   ['the Linux layer', 'engine/ardiacore-linux/src/ardia/linux/shell.cc', { macos: false, linux: true, win: false }],
   ['a Linux layer file the Windows WebUI shell compiles', 'engine/ardiacore-linux/src/ardia/linux/ac_linux_session.cc', { macos: false, linux: true, win: true }],
@@ -395,11 +399,10 @@ const cases = [
   ['engine-key.py', 'engine/engine-key.py', { macos: false, linux: false, win: false }],
   ['engine-key.test.mjs', 'engine/engine-key.test.mjs', { macos: false, linux: false, win: false }],
   ['a file outside the engine', 'README.md', { macos: false, linux: false, win: false }],
-  ['a patch only Windows skips', 'engine/patches/chromium-skipped-on-win.patch', { macos: true, linux: false, win: false }],
-  ['a linux patch series-win takes', 'engine/patches/chromium-linux-taken.patch', { macos: false, linux: true, win: true }],
+  ['another macOS-only patch', 'engine/patches/chromium-skipped-on-win.patch', { macos: true, linux: false, win: false }],
+  ['a linux,win patch', 'engine/patches/chromium-linux-taken.patch', { macos: false, linux: true, win: true }],
   ['a patch of series-win', `${win}/patches/chromium-win-own.patch`, { macos: false, linux: false, win: true }],
   ['a Windows patch series-win does not name', `${win}/patches/chromium-win-unlisted.patch`, { macos: false, linux: false, win: false }],
-  ['the Windows layer fixes', `${win}/ardia-layer-win.patch`, { macos: false, linux: false, win: true }],
   ['the Windows sources', `${win}/src/ardia/win/app.cc`, { macos: false, linux: false, win: true }],
   ['a Windows build script', `${win}/env.sh`, { macos: false, linux: false, win: true }],
   ['the Windows accepted patch list', `${win}/accepted-patches.txt`, { macos: false, linux: false, win: true }],
@@ -419,7 +422,10 @@ const cases = [
   ['a Linux layer test, which engine-key.test-paths names', 'engine/ardiacore-linux/tests/test_layer.py', { macos: false, linux: false, win: false }],
   ['a desktop layer test, which engine-key.test-paths names', 'engine/ardiacore-desktop/tests/test_desktop.py', { macos: false, linux: false, win: false }],
   ['a core-rs test, which engine-key.test-paths names', 'packages/core-rs/tests/chromium/core_unittest.cc', { macos: false, linux: false, win: false }],
-  ['a tests folder deeper in a layer source, which no pattern names', `${ardia}/tests/harness.h`, { macos: true, linux: true, win: true }],
+  ['a test harness in the shared layer tests, which engine-key.test-paths names', `${ardia}/tests/harness.h`, { macos: false, linux: false, win: false }],
+  ['a nested shared layer test scenario, which engine-key.test-paths names', `${ardia}/tests/scenarios/scenarios.cc`, { macos: false, linux: false, win: false }],
+  ['a shared layer file beside its tests folder', `${ardia}/test_helpers.h`, { macos: true, linux: true, win: true }],
+  ['a Windows policy test, which engine-key.test-paths names', `${win}/tests/webui_policy_test.cc`, { macos: false, linux: false, win: false }],
 ]
 
 const appendable = new Set([
@@ -436,8 +442,8 @@ const dirtyCases = [
   ['an uncommitted edit to ac_external_apps_linux.cc', (fx) => appendFileSync(join(fx.root, ardia, 'ac_external_apps_linux.cc'), 'more\n'), { macos: false, linux: true, win: true }],
   ['an uncommitted edit to ac_external_apps.mm', (fx) => appendFileSync(join(fx.root, ardia, 'ac_external_apps.mm'), 'more\n'), { macos: true, linux: false, win: true }],
   ['an uncommitted edit to a Linux-only patch', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-linux-only.patch'), 'more\n'), { macos: false, linux: true, win: false }],
-  ['an uncommitted edit to a linux patch series-win takes', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-linux-taken.patch'), 'more\n'), { macos: false, linux: true, win: true }],
-  ['an uncommitted edit to a macOS-only patch', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-mac-only.patch'), 'more\n'), { macos: true, linux: false, win: true }],
+  ['an uncommitted edit to a linux,win patch', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-linux-taken.patch'), 'more\n'), { macos: false, linux: true, win: true }],
+  ['an uncommitted edit to a macOS-only patch', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-mac-only.patch'), 'more\n'), { macos: true, linux: false, win: false }],
   ['a new untracked file in the Linux layer', (fx) => fx.write('engine/ardiacore-linux/src/ardia/linux/new.cc', 'new\n'), { macos: false, linux: true, win: false }],
   ['a new untracked file in the macOS layer', (fx) => fx.write('engine/ardiacore/src/ardia/core/new.mm', 'new\n'), { macos: true, linux: false, win: false }],
   ['an uncommitted edit to a header the Linux layer copies', (fx) => appendFileSync(join(fx.root, 'engine/ardiacore/src/ardia/core/ac_hooks.h'), 'more\n'), { macos: true, linux: true, win: true }],
@@ -451,6 +457,9 @@ const dirtyCases = [
   ['an uncommitted edit to the Windows input check', (fx) => appendFileSync(join(fx.root, win, 'check_inputs.py'), 'more\n'), { macos: false, linux: false, win: false }],
   ['an uncommitted edit to a Windows patch series-win does not name', (fx) => appendFileSync(join(fx.root, win, 'patches/chromium-win-unlisted.patch'), 'more\n'), { macos: false, linux: false, win: false }],
   ['an uncommitted edit to a Linux layer test', (fx) => appendFileSync(join(fx.root, 'engine/ardiacore-linux/tests/test_layer.py'), 'more\n'), { macos: false, linux: false, win: false }],
+  ['an uncommitted edit to a shared layer test', (fx) => appendFileSync(join(fx.root, ardia, 'tests/harness.h'), 'more\n'), { macos: false, linux: false, win: false }],
+  ['a new untracked shared layer test', (fx) => fx.write(`${ardia}/tests/test_new.py`, 'new\n'), { macos: false, linux: false, win: false }],
+  ['an uncommitted edit to a Windows policy test', (fx) => appendFileSync(join(fx.root, win, 'tests/webui_policy_test.cc'), 'more\n'), { macos: false, linux: false, win: false }],
 ]
 
 const shasum = spawnSync('shasum', ['--version']).status === 0
@@ -470,22 +479,60 @@ function frozenScript() {
     assert.equal(source.split(anchor).length, 2, anchor)
     source = source.replace(anchor, frozen)
   }
+  const selectorAnchor = '        selector = fields[2] if len(fields) == 3 else "all"\n'
+  const platformSets =
+    selectorAnchor +
+    '        if "," in selector or selector == "win":\n' +
+    '            selector = "all" if platform in selector.split(",") else {"mac": "linux", "linux": "mac"}[platform]\n'
   for (const path of ['engine/patches/series.py', 'engine/patches/build/pathguard.py', 'engine/patches/build/target_config.py']) {
     mkdirSync(dirname(join(scratch, path)), { recursive: true })
-    writeFileSync(join(scratch, path), frozenFile(path))
+    let text = frozenFile(path)
+    if (path === 'engine/patches/series.py') {
+      assert.equal(text.split(selectorAnchor).length, 2, selectorAnchor)
+      text = text.replace(selectorAnchor, platformSets)
+    }
+    writeFileSync(join(scratch, path), text)
   }
   writeFileSync(join(scratch, 'engine-key.py'), source)
   return { script: join(scratch, 'engine-key.py'), cleanup: () => rmSync(scratch, { recursive: true, force: true }) }
 }
 
-function treeWithout(path, rev = 'HEAD') {
-  const index = join(mkdtempSync(join(tmpdir(), 'engine-key-index-')), 'index')
-  const env = { ...gitEnv, GIT_INDEX_FILE: index }
-  execFileSync('git', ['read-tree', rev], { cwd: repo, env })
-  execFileSync('git', ['rm', '-q', '--cached', '--ignore-unmatch', '--', path], { cwd: repo, env })
-  const tree = execFileSync('git', ['write-tree'], { cwd: repo, env, encoding: 'utf8' }).trim()
-  rmSync(dirname(index), { recursive: true, force: true })
-  return tree
+async function treeWithoutAsync(path, rev = 'HEAD') {
+  const dir = mkdtempSync(join(tmpdir(), 'engine-key-index-'))
+  const env = { ...gitEnv, GIT_INDEX_FILE: join(dir, 'index') }
+  try {
+    await execFileAsync('git', ['read-tree', rev], { cwd: repo, env })
+    await execFileAsync('git', ['update-index', '--force-remove', '--', path], { cwd: repo, env })
+    return (await execFileAsync('git', ['write-tree', '--missing-ok'], { cwd: repo, env, encoding: 'utf8' })).stdout.trim()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function importCommits(fx, specs) {
+  const chunks = []
+  const refs = []
+  const stamp = 'Test <test@example.com> 1700000000 +0000'
+  specs.forEach((spec, idx) => {
+    const ref = `refs/heads/fi-${idx}-${Date.now()}`
+    refs.push(ref)
+    const msg = Buffer.from(spec.message ?? `commit ${idx}`)
+    chunks.push(Buffer.from(`commit ${ref}\nmark :${idx + 1}\ncommitter ${stamp}\ndata ${msg.length}\n`))
+    chunks.push(msg)
+    chunks.push(Buffer.from(`\nfrom ${spec.from}\n`))
+    for (const [path, content] of spec.files) {
+      const buf = Buffer.isBuffer(content) ? content : Buffer.from(content)
+      const mode = path.endsWith('.sh') ? '100755' : '100644'
+      chunks.push(Buffer.from(`M ${mode} inline ${path}\ndata ${buf.length}\n`))
+      chunks.push(buf)
+      chunks.push(Buffer.from('\n'))
+    }
+    chunks.push(Buffer.from('\n'))
+  })
+  chunks.push(Buffer.from('done\n'))
+  const res = await spawnAsync('git', ['fast-import', '--quiet', '--done'], { cwd: fx.root, env: gitEnv, input: Buffer.concat(chunks) })
+  assert.equal(res.status, 0, res.stderr)
+  return (await fx.git('rev-parse', ...refs)).split('\n')
 }
 
 const PREBUILT_TABLES = [
@@ -494,6 +541,35 @@ const PREBUILT_TABLES = [
   'packages/ardiacore/prebuilt-engines-linux.tsv',
   'packages/ardiacore/prebuilt-engines-linux-arm64.tsv',
 ]
+
+function prefetchKeyHistory() {
+  if (spawnSync('git', ['config', '--bool', '--get', 'remote.origin.promisor'], { cwd: repo, encoding: 'utf8' }).stdout.trim() !== 'true') return
+  const manifests = execFileSync('git', ['ls-files', '-z', '--', 'engine/*/copies.tsv', 'engine/**/BUILD.gn'], { cwd: repo, encoding: 'utf8' })
+    .split('\0')
+    .filter(Boolean)
+  const copied = manifests.filter((path) => path.endsWith('/copies.tsv')).flatMap((path) =>
+    readFileSync(join(repo, path), 'utf8').split('\n').filter(Boolean).map((row) => row.split('\t')[0]),
+  )
+  const paths = [
+    ...PREBUILT_TABLES,
+    ...manifests,
+    ...copied,
+    'engine/engine-key.test-paths',
+    'engine/patches/series',
+    'engine/engine-key.py',
+    'engine/patches/series.py',
+    'engine/patches/build/pathguard.py',
+    'engine/patches/build/target_config.py',
+  ]
+  const objects = execFileSync('git', ['--literal-pathspecs', 'rev-list', '--objects', '--no-object-names', '--missing=print', 'HEAD', '--', ...paths], { cwd: repo, encoding: 'utf8' })
+  const missing = objects.match(/^\?[0-9a-f]{40}$/gm)
+  if (missing) {
+    execFileSync('git', ['fetch', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--filter=blob:none', 'origin', '--stdin'], {
+      cwd: repo,
+      input: missing.map((oid) => oid.slice(1)).join('\n') + '\n',
+    })
+  }
+}
 
 function pinnedRevisions() {
   const revisions = new Set()
@@ -506,7 +582,7 @@ function pinnedRevisions() {
       else if (commit && /^\+[0-9a-f]{40}\t/.test(line)) revisions.add(commit)
     }
   }
-  return [...revisions].sort()
+  return [...revisions]
 }
 
 function rows(table) {
@@ -516,18 +592,19 @@ function rows(table) {
     .map((line) => line.split('\t'))
 }
 
-describe('engine-key', { concurrency: true }, () => {
+describe('engine-key', { concurrency: Math.min(availableParallelism(), 6) }, () => {
   test(
     'every file change affects the exact expected platform keys',
     withFixture(async (fx) => {
       const base = await fx.git('rev-parse', 'HEAD')
-      const revs = []
-      for (const [, path] of cases) {
-        const content = appendable.has(path) ? `${readFileSync(join(fx.root, path), 'utf8')}\n` : `changed ${path}\n`
-        fx.write(path, content)
-        revs.push(await fx.commitOnly(`change ${path}`))
-        await fx.git('reset', '--hard', '-q', base)
-      }
+      const revs = await importCommits(
+        fx,
+        cases.map(([, path]) => ({
+          from: base,
+          message: `change ${path}`,
+          files: [[path, appendable.has(path) ? `${readFileSync(join(fx.root, path), 'utf8')}\n` : `changed ${path}\n`]],
+        })),
+      )
       const pairs = [base, ...revs].flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev]))
       const out = (await Promise.all(splitChunks(pairs, 6).map((chunk) => fx.batch(chunk)))).flat()
       const before = { macos: out[0], linux: out[1], win: out[2] }
@@ -538,34 +615,41 @@ describe('engine-key', { concurrency: true }, () => {
     }),
   )
 
-  test(
-    'uncommitted edits dirty the exact expected platform --paths',
-    withFixture(async (fx) => {
-      const dirtyWith = (specs) => fx.git('status', '--porcelain', '--untracked-files=all', '--', ...specs)
-      const [cleanMacSpecs, cleanLinuxSpecs, cleanWinSpecs] = await fx.batch([
-        ['paths', 'macos'],
-        ['paths', 'linux'],
-        ['paths', 'win'],
-      ])
-      for (const [name, edit, expected] of dirtyCases) {
-        assert.equal(await dirtyWith(cleanMacSpecs), '', `${name}: clean macOS`)
-        assert.equal(await dirtyWith(cleanLinuxSpecs), '', `${name}: clean Linux`)
-        assert.equal(await dirtyWith(cleanWinSpecs), '', `${name}: clean Windows`)
-        edit(fx)
-        const [macSpecs, linuxSpecs, winSpecs] = await fx.batch([
-          ['paths', 'macos'],
-          ['paths', 'linux'],
-          ['paths', 'win'],
-        ])
-        const [macDirty, linuxDirty, winDirty] = await Promise.all([dirtyWith(macSpecs), dirtyWith(linuxSpecs), dirtyWith(winSpecs)])
-        assert.equal(macDirty !== '', expected.macos, `${name}: macOS --paths ${expected.macos ? 'should' : 'should not'} be dirty`)
-        assert.equal(linuxDirty !== '', expected.linux, `${name}: Linux --paths ${expected.linux ? 'should' : 'should not'} be dirty`)
-        assert.equal(winDirty !== '', expected.win, `${name}: Windows --paths ${expected.win ? 'should' : 'should not'} be dirty`)
-        await fx.git('checkout', '--', '.')
-        await fx.git('clean', '-fd', '-q')
-      }
-    }),
-  )
+  test('uncommitted edits dirty the exact expected platform --paths', async () => {
+    await Promise.all(
+      splitChunks(dirtyCases, 4).map(async (chunk) => {
+        const fx = fixture()
+        try {
+          const dirtyWith = (specs) => fx.git('status', '--porcelain', '--untracked-files=all', '--', ...specs)
+          const [cleanMacSpecs, cleanLinuxSpecs, cleanWinSpecs] = await fx.batch([
+            ['paths', 'macos'],
+            ['paths', 'linux'],
+            ['paths', 'win'],
+          ])
+          for (const [name, edit, expected] of chunk) {
+            const [cMac, cLinux, cWin] = await Promise.all([dirtyWith(cleanMacSpecs), dirtyWith(cleanLinuxSpecs), dirtyWith(cleanWinSpecs)])
+            assert.equal(cMac, '', `${name}: clean macOS`)
+            assert.equal(cLinux, '', `${name}: clean Linux`)
+            assert.equal(cWin, '', `${name}: clean Windows`)
+            edit(fx)
+            const [macSpecs, linuxSpecs, winSpecs] = await fx.batch([
+              ['paths', 'macos'],
+              ['paths', 'linux'],
+              ['paths', 'win'],
+            ])
+            const [macDirty, linuxDirty, winDirty] = await Promise.all([dirtyWith(macSpecs), dirtyWith(linuxSpecs), dirtyWith(winSpecs)])
+            assert.equal(macDirty !== '', expected.macos, `${name}: macOS --paths ${expected.macos ? 'should' : 'should not'} be dirty`)
+            assert.equal(linuxDirty !== '', expected.linux, `${name}: Linux --paths ${expected.linux ? 'should' : 'should not'} be dirty`)
+            assert.equal(winDirty !== '', expected.win, `${name}: Windows --paths ${expected.win ? 'should' : 'should not'} be dirty`)
+            await fx.git('checkout', '--', '.')
+            await fx.git('clean', '-fd', '-q')
+          }
+        } finally {
+          fx.cleanup()
+        }
+      }),
+    )
+  })
 
   test(
     'engine-key.test-paths absence and validation',
@@ -581,6 +665,36 @@ describe('engine-key', { concurrency: true }, () => {
       const refused = await run(['--platform', 'linux'])
       assert.equal(refused.status, 1)
       assert.match(refused.stderr, /^engine-key: .*engine\/\*\*\/tests is not a relative path pattern with \*\* only at its end/)
+    }),
+  )
+
+  test(
+    'a build file that names a file a test path leaves out has no key on any platform',
+    withFixture(async ({ root, write, git, run }) => {
+      const base = await git('rev-parse', 'HEAD')
+      const builds = [
+        [`${ardia}/BUILD.gn`, 'source_set("harness") {\n  sources = [ "tests/harness.h" ]\n}\n', `${ardia}/tests/harness.h`],
+        [`${win}/src/ardia/win/BUILD.gn`, 'source_set("policy") {\n  sources = [ "../../../tests/webui_policy_test.cc" ]\n}\n', `${win}/tests/webui_policy_test.cc`],
+      ]
+      for (const [build, target, named] of builds) {
+        const existing = existsSync(join(root, build)) ? readFileSync(join(root, build), 'utf8') : ''
+        write(build, `${existing}\n${target}`)
+        await git('add', '-A')
+        await git('commit', '-q', '-m', `build ${named}`)
+        const platforms = build.startsWith(win) ? ['win'] : ['macos', 'linux', 'win']
+        for (const platform of platforms) {
+          for (const args of [['--platform', platform], ['--platform', platform, '--paths']]) {
+            const refused = await run(args)
+            assert.equal(refused.status, 1, `${build} ${args.join(' ')}`)
+            assert.ok(
+              refused.stderr.startsWith(`engine-key: ${build} names ${named}, which engine/engine-key.test-paths leaves out of every engine key`),
+              refused.stderr,
+            )
+          }
+        }
+        await git('reset', '--hard', '-q', base)
+        await git('clean', '-fdq')
+      }
     }),
   )
 
@@ -603,7 +717,7 @@ describe('engine-key', { concurrency: true }, () => {
           'chromium chromium-mac-only.patch mac\nchromium chromium-mac-new.patch mac\n',
         ),
       )
-      assertKeys(linuxLine, macLine, { macos: true, linux: false, win: true })
+      assertKeys(linuxLine, macLine, { macos: true, linux: false, win: false })
 
       await git('reset', '--hard', '-q', base)
       await git('clean', '-fd', '-q')
@@ -912,6 +1026,7 @@ describe('engine-key', { concurrency: true }, () => {
     'the macOS and Linux keys of every revision that added a prebuilt row and HEAD match the two-platform code',
     { skip: !inRepo(frozenBase) && `needs the history back to ${frozenBase.slice(0, 12)} (fetch-depth: 0)` },
     async () => {
+      prefetchKeyHistory()
       const revisions = pinnedRevisions()
       assert.ok(revisions.length >= 100, `found ${revisions.length} revisions that added a prebuilt row`)
       const frozen = frozenScript()
@@ -926,8 +1041,11 @@ describe('engine-key', { concurrency: true }, () => {
           .stdout.trim()
           .split('\n')
         const hasRule = new Set(revisions.filter((_, i) => batchCheck[i] && !batchCheck[i].endsWith(' missing')))
-        const keyed = new Map(revisions.map((rev) => [rev, hasRule.has(rev) ? treeWithout('engine/engine-key.test-paths', rev) : rev]))
-        const headWithoutRule = treeWithout('engine/engine-key.test-paths', 'HEAD')
+        const keyed = new Map(revisions.map((rev) => [rev, rev]))
+        await Promise.all(splitChunks([...hasRule], 8).map(async (chunk) => {
+          for (const rev of chunk) keyed.set(rev, await treeWithoutAsync('engine/engine-key.test-paths', rev))
+        }))
+        const headWithoutRule = await treeWithoutAsync('engine/engine-key.test-paths', 'HEAD')
         const curItems = [
           ...revisions.flatMap((rev) => ['macos', 'linux'].map((p) => [p, keyed.get(rev)])),
           ['macos', headWithoutRule],
@@ -1003,11 +1121,12 @@ describe('engine-key', { concurrency: true }, () => {
     assert.ok(!specs.includes('engine/ardiacore-linux/src/ardia/linux/ac_linux_host.cc'))
     assert.ok(!specs.includes('engine/patches/chromium-linux-window-state.patch'))
     assert.ok(!specs.includes('engine/patches/chromium-window-hosted-mac.patch'))
-    for (const line of readFileSync(join(repo, win, 'series-win'), 'utf8').split('\n')) {
-      const skip = line.match(/^skip (\S+)/)
-      if (skip) assert.ok(!specs.includes(`engine/patches/${skip[1]}`), `${skip[1]} is skipped on Windows`)
-      const take = line.match(/^take (\S+)/)
-      if (take) assert.ok(specs.includes(`engine/patches/${take[1]}`), `${take[1]} is taken on Windows`)
+    for (const line of readFileSync(join(repo, 'engine/patches/series'), 'utf8').split('\n')) {
+      const fields = line.split('#')[0].trim().split(/\s+/)
+      if (fields[0] !== 'chromium') continue
+      const platforms = (fields[2] ?? 'all').split(',')
+      const onWindows = platforms.includes('all') || platforms.includes('win')
+      assert.equal(specs.includes(`engine/patches/${fields[1]}`), onWindows, `${fields[1]} on Windows`)
     }
   })
 
@@ -1223,6 +1342,38 @@ describe('engine-key', { concurrency: true }, () => {
   })
 
   test(
+    'a revision whose series-win skips and takes keys Windows from the Mac set as it did then',
+    withFixture(async (fx) => {
+      declare(fx.root, fx.write, (declared) => {
+        declared.series_tags = ['all', 'mac', 'win']
+      })
+      fx.write('engine/patches/series', series.replace('chromium-linux-taken.patch linux,win', 'chromium-linux-taken.patch linux'))
+      fx.write(`${win}/series-win`, 'skip chromium-skipped-on-win.patch\ntake chromium-linux-taken.patch\nchromium chromium-win-own.patch\n')
+      const legacy = await fx.commit('the skip and take series-win')
+      const mac = await fx.change('engine/patches/chromium-mac-only.patch', 'mac, changed\n')
+      assertKeys(legacy, mac, { macos: true, linux: false, win: true })
+      const skipped = await fx.change('engine/patches/chromium-skipped-on-win.patch', 'skipped, changed\n')
+      assertKeys(mac, skipped, { macos: true, linux: false, win: false })
+      assertKeys(skipped, await fx.change('engine/patches/chromium-linux-taken.patch', 'taken, changed\n'), { macos: false, linux: true, win: true })
+    }),
+  )
+
+  test(
+    'a series-win of today refuses skip and take lines as series_win.py does, and keys nothing for Windows',
+    withFixture(async (fx) => {
+      for (const line of ['skip chromium-shared.patch', 'take chromium-linux-only.patch']) {
+        fx.write(`${win}/series-win`, `${line}\nchromium chromium-win-own.patch\n`)
+        await fx.commitOnly(`a series-win with ${line}`)
+        const refused = await fx.run(['--platform', 'win'])
+        assert.notEqual(refused.status, 0, line)
+        assert.match(refused.stderr, /series-win:1: expected a `chromium` or `layer` line/, line)
+        const mac = await fx.run(['--platform', 'macos'])
+        assert.equal(mac.status, 0, mac.stderr)
+      }
+    }),
+  )
+
+  test(
     'series multi-platform selectors, retagging, dirty --paths and invalid selectors',
     withFixture(async (fx) => {
       const base = await fx.git('rev-parse', 'HEAD')
@@ -1230,29 +1381,48 @@ describe('engine-key', { concurrency: true }, () => {
         ['linux,win', { macos: false, linux: true, win: true }],
         ['win', { macos: false, linux: false, win: true }],
         ['mac,win', { macos: true, linux: false, win: true }],
-        ['mac,linux', { macos: true, linux: true, win: true }],
+        ['mac,linux', { macos: true, linux: true, win: false }],
         ['mac,linux,win', { macos: true, linux: true, win: true }],
         ['win,linux', { macos: false, linux: true, win: true }],
       ]
-      const revs = []
+      const selSpecs = []
       for (const [selector] of selectorCases) {
-        fx.write('engine/patches/chromium-set.patch', 'set\n')
-        fx.write(
-          'engine/patches/series',
-          series.replace('chromium chromium-linux-only.patch linux\n', `chromium chromium-linux-only.patch linux\nchromium chromium-set.patch ${selector}\n`),
-        )
-        const listed = await fx.commitOnly(`list ${selector}`)
-        fx.write('engine/patches/chromium-set.patch', 'set, changed\n')
-        const edited = await fx.commitOnly(`edit ${selector}`)
-        revs.push([listed, edited])
-        await fx.git('reset', '--hard', '-q', base)
-        await fx.git('clean', '-fd', '-q')
+        const listedIdx = selSpecs.length
+        selSpecs.push({
+          from: base,
+          message: `list ${selector}`,
+          files: [
+            ['engine/patches/chromium-set.patch', 'set\n'],
+            [
+              'engine/patches/series',
+              series.replace('chromium chromium-linux-only.patch linux\n', `chromium chromium-linux-only.patch linux\nchromium chromium-set.patch ${selector}\n`),
+            ],
+          ],
+        })
+        selSpecs.push({
+          from: `:${listedIdx + 1}`,
+          message: `edit ${selector}`,
+          files: [['engine/patches/chromium-set.patch', 'set, changed\n']],
+        })
       }
-      fx.write('engine/patches/series', series.replace('chromium chromium-shared.patch\n', 'chromium chromium-shared.patch linux,win\n'))
-      const retaggedRev = await fx.commitOnly('retag shared linux,win')
-      await fx.git('reset', '--hard', '-q', base)
-      const allRevs = [base, ...revs.flat(), retaggedRev]
-      const out = await fx.batch(allRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])))
+      selSpecs.push({
+        from: base,
+        message: 'retag shared linux,win',
+        files: [['engine/patches/series', series.replace('chromium chromium-shared.patch\n', 'chromium chromium-shared.patch linux,win\n')]],
+      })
+      const badSelectors = ['windows', 'linux,', ',win', 'linux,linux', 'all,win', 'linux;win', 'Linux']
+      for (const selector of badSelectors) {
+        selSpecs.push({
+          from: base,
+          message: `bad ${selector}`,
+          files: [['engine/patches/series', series.replace('chromium chromium-linux-only.patch linux', `chromium chromium-linux-only.patch ${selector}`)]],
+        })
+      }
+      const imported = await importCommits(fx, selSpecs)
+      const selCount = selectorCases.length * 2 + 1
+      const allRevs = [base, ...imported.slice(0, selCount)]
+      const badRevs = imported.slice(selCount)
+      const out = (await Promise.all(splitChunks(allRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])), 4).map((chunk) => fx.batch(chunk)))).flat()
       const at = (idx) => ({ macos: out[idx * 3], linux: out[idx * 3 + 1], win: out[idx * 3 + 2] })
       const before = at(0)
       selectorCases.forEach(([sel, expected], i) => {
@@ -1273,16 +1443,7 @@ describe('engine-key', { concurrency: true }, () => {
       assert.notEqual(await fx.dirty('win'), '')
       assert.ok((await fx.pathspecs('macos')).includes(':(exclude)engine/patches/chromium-set.patch'))
 
-      await fx.git('reset', '--hard', '-q', base)
-      await fx.git('clean', '-fd', '-q')
-      const badSelectors = ['windows', 'linux,', ',win', 'linux,linux', 'all,win', 'linux;win', 'Linux']
-      const badRevs = []
-      for (const selector of badSelectors) {
-        fx.write('engine/patches/series', series.replace('chromium chromium-linux-only.patch linux', `chromium chromium-linux-only.patch ${selector}`))
-        badRevs.push(await fx.commitOnly(`bad ${selector}`))
-        await fx.git('reset', '--hard', '-q', base)
-      }
-      const badOut = await fx.batch(badRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])))
+      const badOut = (await Promise.all(splitChunks(badRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])), 4).map((chunk) => fx.batch(chunk)))).flat()
       for (const msg of badOut) assert.match(msg, /^error .*unknown platform/)
       const badSelCli = await fx.run(['--platform', 'macos', badRevs[0]])
       assert.equal(badSelCli.status, 1)
@@ -1383,13 +1544,15 @@ describe('engine-key', { concurrency: true }, () => {
         ...nestedSetCases.map(([unit, , , expected]) => [unit, expected]),
         ...parenUnits.map((unit) => [unit, { macos: true, linux: true, win: true }]),
       ]
-      const editRevs = []
-      for (const [unit] of checks) {
-        fx.write(`${ardia}/${unit}`, `${unit}, changed\n`)
-        editRevs.push(await fx.commitOnly(`edit ${unit}`))
-        await fx.git('reset', '--hard', '-q', setBase)
-      }
-      const out = await fx.batch([setBase, ...editRevs].flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])))
+      const editRevs = await importCommits(
+        fx,
+        checks.map(([unit]) => ({
+          from: setBase,
+          message: `edit ${unit}`,
+          files: [[`${ardia}/${unit}`, `${unit}, changed\n`]],
+        })),
+      )
+      const out = (await Promise.all(splitChunks([setBase, ...editRevs].flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])), 4).map((chunk) => fx.batch(chunk)))).flat()
       const before = { macos: out[0], linux: out[1], win: out[2] }
       checks.forEach(([unit, expected], i) => {
         const offset = (i + 1) * 3
@@ -1425,44 +1588,48 @@ describe('engine-key', { concurrency: true }, () => {
         ['a header after the interpolation', '"${stem}.h"', { macos: false, linux: true, win: true }],
         ['a generated include', '"$target_gen_dir/ac_dispatch.inc"', { macos: false, linux: true, win: true }],
       ]
-      const broadRevs = []
+      const interpSpecs = []
       for (const [name, expr] of broadCases) {
-        fx.write(`${ardia}/ac_desktop.cc`, 'desktop\n')
         const blocks = `if (is_linux || is_win) {\n  ardia_sources += [ "ac_desktop.cc" ]\n}\n\nif (is_mac) {\n  ardia_sources += [ ${expr} ]\n}\n\n`
-        fx.write(`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${blocks}source_set("ardia") {`))
-        const r0 = await fx.commitOnly(`broad ${name}`)
-        fx.write(`${ardia}/ac_desktop.cc`, 'desktop, changed\n')
-        const r1 = await fx.commitOnly(`broad desktop ${name}`)
-        fx.write(`${ardia}/ac_external_apps_linux.cc`, 'linux external apps, changed\n')
-        const r2 = await fx.commitOnly(`broad linux ${name}`)
-        broadRevs.push([r0, r1, r2])
-        await fx.git('reset', '--hard', '-q', orig)
-        await fx.git('clean', '-fd', '-q')
+        const idx0 = interpSpecs.length
+        interpSpecs.push({
+          from: orig,
+          message: `broad ${name}`,
+          files: [
+            [`${ardia}/ac_desktop.cc`, 'desktop\n'],
+            [`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${blocks}source_set("ardia") {`)],
+          ],
+        })
+        interpSpecs.push({ from: `:${idx0 + 1}`, message: `broad desktop ${name}`, files: [[`${ardia}/ac_desktop.cc`, 'desktop, changed\n']] })
+        interpSpecs.push({ from: `:${idx0 + 2}`, message: `broad linux ${name}`, files: [[`${ardia}/ac_external_apps_linux.cc`, 'linux external apps, changed\n']] })
       }
-      fx.write(`${ardia}/ac_desktop.cc`, 'desktop\n')
       const outputBlocks =
         'if (is_linux || is_win) {\n  ardia_sources += [ "ac_desktop.cc" ]\n}\n\nif (is_mac) {\n  outputs = [ "$target_gen_dir/ac_dispatch.inc", "${root_gen_dir}/ac_header.h" ]\n}\n\n'
-      fx.write(`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${outputBlocks}source_set("ardia") {`))
-      const outputsBefore = await fx.commitOnly('generated outputs under is_mac')
-      fx.write(`${ardia}/ac_desktop.cc`, 'desktop, changed\n')
-      const outputsAfter = await fx.commitOnly('edit desktop after generated outputs')
-      await fx.git('reset', '--hard', '-q', orig)
-      await fx.git('clean', '-fd', '-q')
-
-      const targetedRevs = []
+      const outIdx = interpSpecs.length
+      interpSpecs.push({
+        from: orig,
+        message: 'generated outputs under is_mac',
+        files: [
+          [`${ardia}/ac_desktop.cc`, 'desktop\n'],
+          [`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${outputBlocks}source_set("ardia") {`)],
+        ],
+      })
+      interpSpecs.push({ from: `:${outIdx + 1}`, message: 'edit desktop after generated outputs', files: [[`${ardia}/ac_desktop.cc`, 'desktop, changed\n']] })
       for (const [name, expr] of targetedCases) {
-        fx.write(`${ardia}/ac_desktop.cc`, 'desktop\n')
         const blocks = `if (is_linux || is_win) {\n  ardia_sources += [ "ac_desktop.cc" ]\n}\n\nif (is_mac) {\n  ardia_sources += [ ${expr} ]\n}\n\n`
-        fx.write(`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${blocks}source_set("ardia") {`))
-        const r0 = await fx.commitOnly(`targeted ${name}`)
-        fx.write(`${ardia}/ac_desktop.cc`, 'desktop, changed\n')
-        const r1 = await fx.commitOnly(`targeted desktop ${name}`)
-        targetedRevs.push([r0, r1])
-        await fx.git('reset', '--hard', '-q', orig)
-        await fx.git('clean', '-fd', '-q')
+        const idx0 = interpSpecs.length
+        interpSpecs.push({
+          from: orig,
+          message: `targeted ${name}`,
+          files: [
+            [`${ardia}/ac_desktop.cc`, 'desktop\n'],
+            [`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${blocks}source_set("ardia") {`)],
+          ],
+        })
+        interpSpecs.push({ from: `:${idx0 + 1}`, message: `targeted desktop ${name}`, files: [[`${ardia}/ac_desktop.cc`, 'desktop, changed\n']] })
       }
-      const allRevs = [...broadRevs.flat(), outputsBefore, outputsAfter, ...targetedRevs.flat()]
-      const out = await fx.batch(allRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])))
+      const allRevs = await importCommits(fx, interpSpecs)
+      const out = (await Promise.all(splitChunks(allRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])), 4).map((chunk) => fx.batch(chunk)))).flat()
       const at = (idx) => ({ macos: out[idx * 3], linux: out[idx * 3 + 1], win: out[idx * 3 + 2] })
       let cursor = 0
       for (const [name] of broadCases) {

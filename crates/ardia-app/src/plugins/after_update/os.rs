@@ -234,6 +234,7 @@ mod imp {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn kills_on_close(group: &Group) -> bool {
         let mut limits: job::JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         let queried = unsafe {

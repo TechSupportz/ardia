@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ardia_shell::{HostModule, Signature};
@@ -9,24 +9,16 @@ use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::fs_guard;
-use super::fs_ops::{self, Snapshot};
 use super::{PluginCtx, STOPPED, number_arg, options_arg, text_arg};
+use crate::folder_watch::FolderWatcher;
+
+pub type Snapshot = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
 
 pub const MODULE: &str = "ardia/fs";
 pub const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_LISTED: usize = 10_000;
 pub const MAX_WATCHES: usize = 32;
-pub const WATCH_EVERY: Duration = Duration::from_millis(400);
 pub const MAX_WATCHED_ENTRIES: usize = 4096;
-
-fn roots(ctx: &PluginCtx) -> fs_guard::ProtectedRoots<'_> {
-    fs_guard::ProtectedRoots {
-        storage_dir: &ctx.storage_dir,
-        plugin_dir: &ctx.dir,
-        config_dir: &ctx.config_dir,
-    }
-}
 
 fn expand_path(ctx: &PluginCtx, raw: &str) -> Result<PathBuf, String> {
     if raw.is_empty() || raw.len() > 4096 || raw.contains('\0') {
@@ -46,13 +38,7 @@ fn expand_path(ctx: &PluginCtx, raw: &str) -> Result<PathBuf, String> {
 }
 
 pub fn resolve(ctx: &PluginCtx, raw: &str) -> Result<PathBuf, String> {
-    let path = expand_path(ctx, raw)?;
-    fs_guard::path_refusal(&path, &roots(ctx))
-}
-
-fn resolve_entry(ctx: &PluginCtx, raw: &str, for_mutation: bool) -> Result<PathBuf, String> {
-    let path = expand_path(ctx, raw)?;
-    fs_guard::entry_refusal(&path, &roots(ctx), for_mutation)
+    expand_path(ctx, raw)
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> String {
@@ -116,12 +102,10 @@ fn read_file(file: std::fs::File, path: &Path, encoding: &str, cap: u64) -> Resu
     }
 }
 
-#[cfg(test)]
 pub fn read(path: &Path, encoding: &str) -> Result<Value, String> {
     read_capped(path, encoding, MAX_READ_BYTES)
 }
 
-#[cfg(test)]
 fn read_capped(path: &Path, encoding: &str, cap: u64) -> Result<Value, String> {
     use crate::fs_modes::OpenFlags as _;
     let file = std::fs::OpenOptions::new()
@@ -146,19 +130,6 @@ fn write_bytes(mut file: std::fs::File, path: &Path, bytes: &[u8]) -> Result<(),
     file.write_all(bytes).map_err(|error| io_error(path, error))
 }
 
-fn write_guarded(
-    path: &Path,
-    data: &str,
-    encoding: &str,
-    append: bool,
-    roots: &fs_guard::ProtectedRoots<'_>,
-) -> Result<(), String> {
-    let bytes = decode_write_bytes(data, encoding)?;
-    let file = fs_guard::open_write(path, roots, append)?;
-    write_bytes(file, path, &bytes)
-}
-
-#[cfg(test)]
 pub fn write(path: &Path, data: &str, encoding: &str, append: bool) -> Result<(), String> {
     let bytes = decode_write_bytes(data, encoding)?;
     let file = std::fs::OpenOptions::new()
@@ -169,6 +140,20 @@ pub fn write(path: &Path, data: &str, encoding: &str, append: bool) -> Result<()
         .open(path)
         .map_err(|error| io_error(path, error))?;
     write_bytes(file, path, &bytes)
+}
+
+fn remove_path(path: &Path, recursive: bool) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
+    if meta.is_dir() {
+        if recursive {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_dir(path)
+        }
+    } else {
+        std::fs::remove_file(path)
+    }
+    .map_err(|error| io_error(path, error))
 }
 
 pub fn list(path: &Path) -> Result<Value, String> {
@@ -192,7 +177,6 @@ pub fn list(path: &Path) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-#[cfg(test)]
 fn snapshot(path: &Path) -> Snapshot {
     let mut seen = Snapshot::new();
     let mut note = |path: PathBuf| {
@@ -226,44 +210,85 @@ pub fn changes(before: &Snapshot, after: &Snapshot) -> Vec<(PathBuf, &'static st
     out
 }
 
+#[cfg(not(target_os = "macos"))]
+fn coalesced(scan: crate::folder_watch::OnChange) -> Result<crate::folder_watch::OnChange, String> {
+    let (send, recv) =
+        std::sync::mpsc::sync_channel::<std::sync::Weak<crate::folder_watch::OnChange>>(1);
+    let scan = Arc::new(scan);
+    crate::counted::thread_under("ardia-plugin-fs-scan", crate::counted::token(), move || {
+        while let Ok(weak) = recv.recv() {
+            let Some(scan) = weak.upgrade() else { break };
+            scan(Vec::new());
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(Box::new(move |_| {
+        let _ = send.try_send(Arc::downgrade(&scan));
+    }))
+}
+
+fn watch_path(
+    path: PathBuf,
+    emit: impl Fn(PathBuf, &'static str) + Send + Sync + 'static,
+) -> Result<FolderWatcher, String> {
+    let root = path
+        .to_str()
+        .ok_or("the watch path must be UTF-8")?
+        .to_owned();
+    let baseline = Arc::new(Mutex::new(Snapshot::new()));
+    let previous = Arc::clone(&baseline);
+    let mut initial = baseline.lock();
+    let watched = path.clone();
+    let scan: crate::folder_watch::OnChange = Box::new(move |_| {
+        let changed = {
+            let mut before = previous.lock();
+            let after = snapshot(&watched);
+            let changed = changes(&before, &after);
+            *before = after;
+            changed
+        };
+        for (path, kind) in changed {
+            emit(path, kind);
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    let scan = coalesced(scan)?;
+    let watcher = FolderWatcher::with_latency(Duration::from_millis(100), scan);
+    watcher.watch(vec![root]);
+    *initial = snapshot(&path);
+    drop(initial);
+    if !watcher.watching() {
+        return Err("couldn't watch the path for changes".into());
+    }
+    Ok(watcher)
+}
+
 #[derive(Default)]
 struct Watches {
     next: AtomicU64,
-    live: Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
+    live: Mutex<BTreeMap<u64, FolderWatcher>>,
 }
 
-fn watch(
-    ctx: &Arc<PluginCtx>,
-    watches: &Arc<Watches>,
-    handle: fs_ops::WatchHandle,
-) -> Result<Value, String> {
+fn watch(ctx: &Arc<PluginCtx>, watches: &Arc<Watches>, path: PathBuf) -> Result<Value, String> {
     let mut live = watches.live.lock();
+    if !ctx.alive() {
+        return Err(STOPPED.into());
+    }
     if live.len() >= MAX_WATCHES {
         return Err(format!("a plugin watches at most {MAX_WATCHES} paths"));
     }
     let id = watches.next.fetch_add(1, Ordering::Relaxed) + 1;
-    let stop = Arc::new(AtomicBool::new(false));
-    live.insert(id, Arc::clone(&stop));
-    drop(live);
-    let started = ctx.spawn_thread("fs-watch", move |ctx| {
-        let mut before = fs_ops::snapshot_handle(&handle);
-        while !stop.load(Ordering::Acquire) && ctx.alive() {
-            std::thread::sleep(WATCH_EVERY);
-            let after = fs_ops::snapshot_handle(&handle);
-            for (changed, kind) in changes(&before, &after) {
-                ctx.emit(
-                    MODULE,
-                    "changed",
-                    &json!({ "id": id, "path": changed.to_string_lossy(), "kind": kind }),
-                );
-            }
-            before = after;
+    let ctx = Arc::downgrade(ctx);
+    let watcher = watch_path(path, move |changed, kind| {
+        if let Some(ctx) = ctx.upgrade() {
+            ctx.emit(
+                MODULE,
+                "changed",
+                &json!({ "id": id, "path": changed.to_string_lossy(), "kind": kind }),
+            );
         }
-    });
-    if !started {
-        watches.live.lock().remove(&id);
-        return Err(STOPPED.into());
-    }
+    })?;
+    live.insert(id, watcher);
     Ok(json!(id))
 }
 
@@ -272,8 +297,9 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
     {
         let watches = Arc::clone(&watches);
         ctx.teardown.on_close(Box::new(move || {
-            for (_, stop) in std::mem::take(&mut *watches.live.lock()) {
-                stop.store(true, Ordering::Release);
+            let live = std::mem::take(&mut *watches.live.lock());
+            for watcher in live.into_values() {
+                watcher.stop();
             }
         }));
     }
@@ -287,37 +313,50 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 });
             }
         };
-    let entry_call =
-        |ctx: &Arc<PluginCtx>,
-         for_mutation: bool,
-         run: fn(&PluginCtx, PathBuf, &[Value]) -> Result<Value, String>| {
-            let ctx = Arc::clone(ctx);
-            move |args: Vec<Value>, responder: ardia_shell::Responder| {
-                ctx.io(responder, move |ctx| {
-                    let path = resolve_entry(ctx, &text_arg(&args, 0, "path")?, for_mutation)?;
-                    run(ctx, path, &args)
-                });
-            }
-        };
     let watch_ctx = Arc::clone(ctx);
+    let paths_ctx = Arc::clone(ctx);
     let watch_set = Arc::clone(&watches);
     let unwatch_set = Arc::clone(&watches);
     HostModule::new(MODULE)
         .doc("Reads and writes files with your account's access.")
+        .sync_fn(
+            "paths",
+            Signature::new().returns(
+                "{ storageDir: string; pluginDir: string; homeDir: string | null; dataDir: string | null; configDir: string | null }",
+            ),
+            move |_| {
+                let data_dir = paths_ctx
+                    .storage_dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|path| path.to_string_lossy().into_owned());
+                let config_dir = Some(paths_ctx.config_dir.to_string_lossy().into_owned());
+                let home_dir = crate::plugins::folders::home_dir()
+                    .map(|path| path.to_string_lossy().into_owned());
+                paths_ctx.audit.record("fs", "paths");
+                Ok(json!({
+                    "storageDir": paths_ctx.storage_dir.to_string_lossy(),
+                    "pluginDir": paths_ctx.dir.to_string_lossy(),
+                    "homeDir": home_dir,
+                    "dataDir": data_dir,
+                    "configDir": config_dir,
+                }))
+            },
+        )
         .async_fn(
             "readText",
             Signature::new().param("path", "string").returns("string"),
             path_call(ctx, |ctx, path, _| {
-                let file = fs_guard::open_read(&path, &roots(ctx))?;
-                read_file(file, &path, "utf8", MAX_READ_BYTES)
+                ctx.audit.record("fs", &format!("read {}", path.display()));
+                read(&path, "utf8")
             }),
         )
         .async_fn(
             "readBase64",
             Signature::new().param("path", "string").returns("string"),
             path_call(ctx, |ctx, path, _| {
-                let file = fs_guard::open_read(&path, &roots(ctx))?;
-                read_file(file, &path, "base64", MAX_READ_BYTES)
+                ctx.audit.record("fs", &format!("readBase64 {}", path.display()));
+                read(&path, "base64")
             }),
         )
         .async_fn(
@@ -328,12 +367,13 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("options", "{ append?: boolean }")
                 .returns("void"),
             path_call(ctx, |ctx, path, args| {
+                ctx.audit.record("fs", &format!("write {}", path.display()));
                 let append = options_arg(args, 2)
                     .get("append")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let text = text_arg(args, 1, "text")?;
-                write_guarded(&path, &text, "utf8", append, &roots(ctx)).map(|()| Value::Null)
+                write(&path, &text, "utf8", append).map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -342,9 +382,9 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("path", "string")
                 .param("data", "string")
                 .returns("void"),
-            path_call(ctx, |ctx, path, args| {
+            path_call(ctx, |_ctx, path, args| {
                 let data = text_arg(args, 1, "data")?;
-                write_guarded(&path, &data, "base64", false, &roots(ctx)).map(|()| Value::Null)
+                write(&path, &data, "base64", false).map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -352,15 +392,13 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             Signature::new().param("path", "string").returns(
                 "{ kind: string; size: number; modified: number | null; created: number | null; readonly: boolean }",
             ),
-            entry_call(ctx, false, |ctx, path, _| {
-                fs_ops::stat_validated(&path, &roots(ctx))
-            }),
+            path_call(ctx, |_ctx, path, _| stat(&path)),
         )
         .async_fn(
             "exists",
             Signature::new().param("path", "string").returns("boolean"),
-            entry_call(ctx, false, |ctx, path, _| {
-                fs_ops::exists_validated(&path, &roots(ctx)).map(Value::Bool)
+            path_call(ctx, |_ctx, path, _| {
+                Ok(Value::Bool(std::fs::symlink_metadata(&path).is_ok()))
             }),
         )
         .async_fn(
@@ -368,9 +406,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             Signature::new()
                 .param("path", "string")
                 .returns("{ name: string; kind: string }[]"),
-            path_call(ctx, |ctx, path, _| {
-                fs_ops::list_validated(&path, &roots(ctx))
-            }),
+            path_call(ctx, |_ctx, path, _| list(&path)),
         )
         .async_fn(
             "mkdir",
@@ -378,12 +414,17 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("path", "string")
                 .param("options", "{ recursive?: boolean }")
                 .returns("void"),
-            path_call(ctx, |ctx, path, args| {
+            path_call(ctx, |_ctx, path, args| {
                 let recursive = options_arg(args, 1)
                     .get("recursive")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                fs_ops::mkdir_validated(&path, recursive, &roots(ctx)).map(|()| Value::Null)
+                let result = if recursive {
+                    std::fs::create_dir_all(&path)
+                } else {
+                    std::fs::create_dir(&path)
+                };
+                result.map_err(|error| io_error(&path, error)).map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -392,12 +433,12 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("path", "string")
                 .param("options", "{ recursive?: boolean }")
                 .returns("void"),
-            entry_call(ctx, true, |ctx, path, args| {
+            path_call(ctx, |_ctx, path, args| {
                 let recursive = options_arg(args, 1)
                     .get("recursive")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                fs_guard::remove_validated(&path, recursive, &roots(ctx)).map(|()| Value::Null)
+                remove_path(&path, recursive).map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -406,9 +447,11 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("from", "string")
                 .param("to", "string")
                 .returns("void"),
-            entry_call(ctx, true, |ctx, from, args| {
-                let to = resolve_entry(ctx, &text_arg(args, 1, "to")?, true)?;
-                fs_guard::rename_validated(&from, &to, &roots(ctx)).map(|()| Value::Null)
+            path_call(ctx, |ctx, from, args| {
+                let to = resolve(ctx, &text_arg(args, 1, "to")?)?;
+                std::fs::rename(&from, &to)
+                    .map_err(|error| io_error(&from, error))
+                    .map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -418,8 +461,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 let watches = Arc::clone(&watch_set);
                 watch_ctx.io(responder, move |ctx| {
                     let path = resolve(ctx, &text_arg(&args, 0, "path")?)?;
-                    let handle = fs_ops::open_watch(&path, &roots(ctx))?;
-                    watch(ctx, &watches, handle)
+                    watch(ctx, &watches, path)
                 });
             },
         )
@@ -428,11 +470,11 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             Signature::new().param("id", "number").returns("boolean"),
             move |args| {
                 let id = number_arg(&args, 0, "id")?;
-                let stop = unwatch_set.live.lock().remove(&id);
-                if let Some(stop) = stop.as_ref() {
-                    stop.store(true, Ordering::Release);
+                let watcher = unwatch_set.live.lock().remove(&id);
+                if let Some(watcher) = &watcher {
+                    watcher.stop();
                 }
-                Ok(Value::Bool(stop.is_some()))
+                Ok(Value::Bool(watcher.is_some()))
             },
         )
         .event(
@@ -458,40 +500,25 @@ mod tests {
             std::fs::read(dir.path().join("b.bin")).unwrap(),
             vec![0, 1, 2]
         );
-        let data = dir.path().join("data");
-        let storage = data.join("PluginStorage").join("mine");
-        let plugin = data.join("Plugins").join("mine");
-        let config = dir.path().join("config");
-        for path in [&storage, &plugin, &config] {
-            std::fs::create_dir_all(path).unwrap();
-        }
-        let guard_roots = fs_guard::ProtectedRoots {
-            storage_dir: &storage,
-            plugin_dir: &plugin,
-            config_dir: &config,
-        };
-        let guarded_bin = storage.join("guarded.bin");
-        write_guarded(&guarded_bin, "AAEC", "base64", false, &guard_roots).unwrap();
-        assert!(
-            write_guarded(&guarded_bin, "not base64!!!", "base64", false, &guard_roots).is_err()
-        );
+        let bin = dir.path().join("guarded.bin");
+        write(&bin, "AAEC", "base64", false).unwrap();
+        assert!(write(&bin, "not base64!!!", "base64", false).is_err());
         assert_eq!(
-            std::fs::read(&guarded_bin).unwrap(),
+            std::fs::read(&bin).unwrap(),
             vec![0, 1, 2],
             "invalid base64 must not truncate an existing file"
         );
         assert!(
-            write_guarded(
-                &storage.join("never.bin"),
+            write(
+                &dir.path().join("never.bin"),
                 "not base64!!!",
                 "base64",
-                false,
-                &guard_roots
+                false
             )
             .is_err()
         );
         assert!(
-            !storage.join("never.bin").exists(),
+            !dir.path().join("never.bin").exists(),
             "invalid base64 must not create a new file"
         );
         let listed = list(dir.path()).unwrap();
@@ -545,5 +572,60 @@ mod tests {
                 .iter()
                 .any(|(path, kind)| path.ends_with("x") && *kind == "removed")
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn changes_during_a_scan_queue_one_trailing_scan() {
+        let (started, scans) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        let wait = Duration::from_secs(5);
+        let changed = coalesced(Box::new(move |_| {
+            started.send(()).unwrap();
+            resume.lock().recv_timeout(wait).unwrap();
+        }))
+        .unwrap();
+        changed(Vec::new());
+        scans.recv_timeout(wait).unwrap();
+        for _ in 0..1000 {
+            changed(Vec::new());
+        }
+        release.send(()).unwrap();
+        scans.recv_timeout(wait).unwrap();
+        drop(changed);
+        release.send(()).unwrap();
+        assert_eq!(
+            scans.recv_timeout(wait),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn native_watch_reports_file_and_directory_changes_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watched");
+        std::fs::write(&file, "before").unwrap();
+        for path in [dir.path(), file.as_path()] {
+            let (send, recv) = std::sync::mpsc::channel();
+            let watcher = watch_path(path.to_owned(), move |changed, kind| {
+                let _ = send.send((changed, kind));
+            })
+            .unwrap();
+            let next = if path == file { "after again" } else { "after" };
+            std::fs::write(&file, next).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let (changed, kind) = recv
+                    .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+                    .unwrap();
+                if changed == file {
+                    assert_eq!(kind, "modified");
+                    break;
+                }
+            }
+            watcher.stop();
+            assert!(!watcher.watching());
+        }
     }
 }

@@ -1,0 +1,117 @@
+#if os(iOS)
+import ArdiaDesign
+import ArdiaShell
+import SwiftUI
+
+struct LibraryView: View {
+  let showsPicker: Bool
+  @State private var section: LibrarySection
+  @State private var path = NavigationPath()
+  @State private var confirmingDeleteDownloads = false
+  @State private var downloadsVersion = 0
+  @State private var hasFiles = false
+  @State private var width: CGFloat = 0
+
+  @Environment(LibraryStore.self) private var store
+  @Environment(\.dismiss) private var dismiss
+
+  init(initial: LibrarySection, showsPicker: Bool) {
+    _section = State(initialValue: initial)
+    self.showsPicker = showsPicker
+  }
+
+  var body: some View {
+    NavigationStack(path: $path) {
+      Group {
+        switch section {
+        case .history: HistoryList()
+        case .bookmarks: BookmarksList(parent: nil, title: nil)
+        case .readingList: ReadingListView()
+        case .downloads: DownloadsList(version: downloadsVersion)
+        }
+      }
+      .navigationTitle(section.title)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar(removing: showsPicker ? .title : nil)
+      .navigationDestination(for: BookmarkNode.self) { folder in
+        BookmarksList(parent: folder.id, title: folder.displayTitle)
+      }
+      .toolbar {
+        if showsPicker {
+          ToolbarItem(placement: .topBarLeading) {
+            LibrarySwitcher(section: $section, budget: CGFloat(LibrarySwitcherFit.toolbarBudget(windowWidth: Double(width))))
+          }
+          .sharedBackgroundVisibility(.hidden)
+        }
+        if section == .downloads {
+          ToolbarItem(placement: .primaryAction) {
+            Button("Delete All", systemImage: "trash", role: .destructive) { confirmingDeleteDownloads = true }
+              .disabled(!hasFiles)
+          }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Done") { dismiss() }
+            .fontWeight(.semibold)
+        }
+      }
+      .onPreferenceChange(LibraryHasFilesKey.self) { hasFiles = $0 }
+      .confirmationDialog("Delete All Downloads?", isPresented: $confirmingDeleteDownloads, titleVisibility: .visible) {
+        Button("Delete All", role: .destructive, action: deleteAllDownloads)
+      } message: {
+        Text("The files are removed from this iPhone.")
+      }
+    }
+    .onGeometryChange(for: CGFloat.self) { proxy in
+      proxy.size.width
+    } action: { newWidth in
+      width = newWidth
+    }
+    .presentationDetents([.large])
+  }
+
+  private func deleteAllDownloads() {
+    let source = store.source
+    Task {
+      let all = (try? await source.downloads()) ?? []
+      try? await source.removeDownloads(ids: all.map(\.id))
+      downloadsVersion += 1
+    }
+  }
+}
+
+extension LibrarySection {
+  var title: String {
+    switch self {
+    case .history: String(localized: "History")
+    case .bookmarks: String(localized: "Bookmarks")
+    case .readingList: String(localized: "Reading List")
+    case .downloads: String(localized: "Downloads")
+    }
+  }
+
+  var systemImage: String {
+    switch self {
+    case .history: "clock"
+    case .bookmarks: "book"
+    case .readingList: "eyeglasses"
+    case .downloads: "arrow.down.circle"
+    }
+  }
+}
+
+struct LibraryHasFilesKey: PreferenceKey {
+  static let defaultValue = false
+
+  static func reduce(value: inout Bool, nextValue: () -> Bool) {
+    value = value || nextValue()
+  }
+}
+
+struct LibraryListStyle: ViewModifier {
+  func body(content: Content) -> some View {
+    content
+      .listStyle(.insetGrouped)
+      .scrollDismissesKeyboard(.immediately)
+  }
+}
+#endif

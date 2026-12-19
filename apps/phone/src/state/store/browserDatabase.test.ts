@@ -49,11 +49,17 @@ function fresh() {
   return db;
 }
 
-test("the schema has Android's tables, and migrating twice is a no-op", () => {
+test("both phones use the same browser tables, and migrating twice is a no-op", () => {
   const db = fresh();
   const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").map((r) => r.name);
-  assert.deepEqual(tables, ["preferences", "tab_state", "tabs", "visits"]);
+  assert.deepEqual(tables, ["preferences", "share_add_acknowledgements", "tab_state", "tabs", "visits"]);
   assert.deepEqual(migrate(db), { from: SCHEMA_VERSION, to: SCHEMA_VERSION });
+});
+
+test("a tab's title from a page is stored cut to a sane length", () => {
+  const db = fresh();
+  writeTabs(db, [tab("A", { title: "t".repeat(500_000) })], []);
+  assert.equal(readOpenTabs(db)[0]!.title.length, 1024);
 });
 
 test("a tab keeps the pinned tile it was opened from, and a database from before that column gains it with its tabs intact", () => {

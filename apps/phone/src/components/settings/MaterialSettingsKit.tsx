@@ -31,12 +31,13 @@ type AppBarProps = {
   topInset: number;
   leftInset: number;
   rightInset: number;
+  sidebar?: boolean;
 };
 
-export function MaterialSettingsAppBar({ title, onBack, onClose, leading, trailing, mediumAppBar, collapsed, scrolled, topInset, leftInset, rightInset }: AppBarProps) {
+export function MaterialSettingsAppBar({ title, onBack, onClose, leading, trailing, mediumAppBar, collapsed, scrolled, topInset, leftInset, rightInset, sidebar = false }: AppBarProps) {
   const { scheme } = useMaterialTheme();
   return (
-    <View testID="materialTopAppBar" style={[styles.appBar, { paddingTop: topInset, paddingLeft: leftInset + 4, paddingRight: rightInset + 4, backgroundColor: materialAppBarFill(scheme, scrolled) }]}>
+    <View testID="materialTopAppBar" style={[styles.appBar, { paddingTop: topInset, paddingLeft: leftInset + 4, paddingRight: rightInset + 4, backgroundColor: sidebar && !scrolled ? scheme.surfaceContainerLow : materialAppBarFill(scheme, scrolled) }]}>
       <View style={styles.appBarRow}>
         {onBack ? (
           <MaterialIconButton testID="materialSettingsBack" icon="arrowRight" flipped label="Back" ink={scheme.onSurface} onPress={onBack} />
@@ -168,13 +169,14 @@ type RowBase = { title: string; icon?: SymbolName; tint?: string; divider?: bool
 
 const rowStyle = (supporting: unknown) => [styles.row, supporting ? styles.rowTwoLine : null];
 
-export function MaterialNavRow({ title, icon, value, detail, dot = false, valueActs = false, onPress }: RowBase & { value?: string; detail?: string; dot?: boolean; valueActs?: boolean; onPress: () => void }) {
+export function MaterialNavRow({ title, icon, value, detail, dot = false, valueActs = false, selected, onPress }: RowBase & { value?: string; detail?: string; dot?: boolean; valueActs?: boolean; selected?: boolean; onPress: () => void }) {
+  const { scheme } = useMaterialTheme();
   const ripple = useMaterialRipple();
   const supporting = value ?? detail;
   return (
-    <Pressable testID={`materialSettingsRow:${title}`} accessibilityRole="button" {...navRowAccessibility(withUpdateWords(detail ? `${title}, ${detail}` : title, dot), value, "android")} android_ripple={ripple} onPress={onPress} style={rowStyle(supporting)}>
+    <Pressable testID={`materialSettingsRow:${title}`} accessibilityRole="button" accessibilityState={selected === undefined ? undefined : { selected }} {...navRowAccessibility(withUpdateWords(detail ? `${title}, ${detail}` : title, dot), value, "android")} android_ripple={ripple} onPress={onPress} style={[rowStyle(supporting), selected ? { backgroundColor: scheme.secondaryContainer } : null]}>
       <MaterialSettingsLeading icon={icon} />
-      <ItemText title={title} supporting={supporting} supportingActs={valueActs && value !== undefined} />
+      <ItemText title={title} supporting={supporting} color={selected ? scheme.onSecondaryContainer : undefined} supportingActs={valueActs && value !== undefined} />
       {dot ? <NoticeDot /> : null}
     </Pressable>
   );

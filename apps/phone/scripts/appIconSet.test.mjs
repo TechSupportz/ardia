@@ -9,12 +9,12 @@ const phone = join(dirname(fileURLToPath(import.meta.url)), "..");
 const root = join(phone, "../..");
 const read = (path) => readFileSync(join(root, path), "utf8");
 
-const macIds = [...read("crates/ardia-app/src/app_icon_choice.rs").matchAll(/Variant \{\s+id: "([^"]+)"/g)].map((match) => match[1]);
+const macIds = [...read("crates/ardia-app/src/app_icon_choice/mod.rs").matchAll(/Variant \{\s+id: "([^"]+)"/g)].map((match) => match[1]);
 const alternates = macIds.filter((id) => id !== "default");
 const sorted = (list) => [...list].sort();
 
 const catalog = "apps/phone/ios/App/Assets.xcassets";
-const res = "apps/phone/android/app/src/main/res";
+const resDirs = ["apps/phone/android/app/src/main/res", "packages/phone/android/res-launcher"];
 
 const pngHeader = (path) => {
   const bytes = readFileSync(join(root, path));
@@ -34,7 +34,7 @@ const aliases = [...read("apps/phone/android/app/src/main/AndroidManifest.xml").
   }))
   .filter((alias) => alias.id !== undefined);
 
-test("the Mac offers seven painted icons and the same seven flat", () => {
+test("the Mac offers seven glass icons and the same seven painted", () => {
   assert.equal(macIds.length, 14);
   assert.deepEqual(macIds.slice(7), macIds.slice(0, 7).map((id) => `${id}-flat`));
 });
@@ -79,13 +79,26 @@ test("each Android alias's icon exists, with its layers", () => {
     const expected = alias.id === "default" ? "ic_launcher" : `ic_launcher_${alias.id.replaceAll("-", "_")}`;
     assert.equal(alias.icon, expected, alias.id);
     for (const icon of [alias.icon, alias.roundIcon]) {
-      const adaptive = read(`${res}/mipmap-anydpi-v26/${icon}.xml`);
+      const adaptive = read(resDirs.map((res) => `${res}/mipmap-anydpi-v26/${icon}.xml`).find((path) => existsSync(join(root, path))) ?? `${resDirs[0]}/mipmap-anydpi-v26/${icon}.xml`);
       for (const [, kind, name] of adaptive.matchAll(/android:drawable="@(drawable|color)\/([^"]+)"/g)) {
         if (kind === "color") continue;
-        const found = readdirSync(join(root, res)).some((folder) => folder.startsWith("drawable") && readdirSync(join(root, res, folder)).some((file) => file.replace(/\.[^.]+$/, "") === name));
+        const found = resDirs.some((res) => readdirSync(join(root, res)).some((folder) => folder.startsWith("drawable") && readdirSync(join(root, res, folder)).some((file) => file.replace(/\.[^.]+$/, "") === name)));
         assert.ok(found, `${icon} needs @drawable/${name}`);
       }
       assert.match(adaptive, /<monochrome /, `${icon} keeps a themed-icon layer`);
     }
   }
+});
+
+test("Settings uses identical opaque previews on both phones", () => {
+  for (const id of macIds) {
+    const picture = `apps/phone/assets/appIcons/${id}.png`;
+    assert.deepEqual(pngHeader(picture), { width: 240, height: 240, colourType: 2 }, id);
+    if (id === "default") continue;
+    const name = `AppIconPreview-${id}`;
+    assert.ok(readFileSync(join(root, picture)).equals(readFileSync(join(root, catalog, `${name}.imageset/${name}.png`))), id);
+  }
+  const primary = "apps/phone/assets/appIconPreview.png";
+  assert.deepEqual(pngHeader(primary), { width: 360, height: 360, colourType: 2 });
+  assert.ok(readFileSync(join(root, primary)).equals(readFileSync(join(root, catalog, "AppIconPreview.imageset/AppIconPreview.png"))));
 });

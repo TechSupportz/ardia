@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,13 @@ packaging = module('packaging', REPO / 'scripts/linux/package.py')
 elf_fixture = module('elf_fixture', REPO / 'scripts/linux/elf_fixture.py')
 formats = packaging.linux_formats
 
+
+def bash_shells():
+    found = {}
+    for candidate in (shutil.which('bash'), '/bin/bash'):
+        if candidate and os.path.exists(candidate):
+            found.setdefault(os.path.realpath(candidate), candidate)
+    return list(found.values())
 
 
 class RetireSeriesBaseTests(unittest.TestCase):
@@ -212,6 +220,60 @@ class TargetTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class BuildStepTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = pathlib.Path(scratch.name)
+        self.repo = root / 'repo'
+        self.build = self.repo / 'engine/patches/build'
+        self.build.mkdir(parents=True)
+        (self.repo / 'engine/patches/series').write_text('')
+        for name in ('05-build.sh', 'env.sh', 'target_config.py'):
+            shutil.copy2(BUILD / name, self.build / name)
+        (self.build / 'step-guard.sh').write_text('')
+        (self.build / 'pathguard.py').write_text('')
+        game = self.build / 'game-resource.sh'
+        game.write_text('#!/usr/bin/env bash\nexit 0\n')
+        game.chmod(0o755)
+        self.cb = root / 'chromium-build'
+        (self.cb / 'chromium_git/chromium/src').mkdir(parents=True)
+        (self.cb / 'depot_tools').mkdir()
+        autoninja = self.cb / 'depot_tools/autoninja'
+        autoninja.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
+        autoninja.chmod(0o755)
+        self.platform = 'mac' if sys.platform == 'darwin' else 'linux'
+        self.config = target.configuration(self.platform, 'arm64', {})
+
+    def autoninja_args(self, shell, **extra):
+        env = {key: value for key, value in os.environ.items() if key not in ('JOBS', 'TARGETS', 'KEEP_GOING', 'GN_OUT_CONFIGS')}
+        env.update(AC_CHROMIUM_BUILD=str(self.cb), AC_REPO=str(self.repo), AC_TARGET_OS=self.platform, AC_TARGET_CPU='arm64', **extra)
+        result = subprocess.run([shell, str(self.build / '05-build.sh'), '--apply'], env=env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, f'{shell}: {result.stderr}')
+        return result.stdout.split()
+
+    def autoninja_tail(self):
+        return ['-k', '0', '-C', f'out/{self.config["GN_OUT_CONFIGS"]}', *self.config['AC_CHROMIUM_TARGET'].split()]
+
+    def test_autoninja_takes_no_job_flag_when_jobs_is_unset(self):
+        for shell in bash_shells():
+            with self.subTest(shell=shell):
+                self.assertEqual(self.autoninja_args(shell), self.autoninja_tail())
+
+    def test_jobs_becomes_the_job_flag(self):
+        for shell in bash_shells():
+            with self.subTest(shell=shell):
+                self.assertEqual(self.autoninja_args(shell, JOBS='8'), ['-j', '8', *self.autoninja_tail()])
+
+    def test_a_step_never_expands_an_array_that_can_stay_empty_without_the_guard(self):
+        for script in sorted(BUILD.glob('*.sh')):
+            text = script.read_text()
+            for name in sorted(set(re.findall(r'^\s*(?:local\s+)?(\w+)=\(\)', text, re.M))):
+                guarded = f'${{{name}[@]+"${{{name}[@]}}"}}'
+                bare = re.findall(r'\$\{' + name + r'\[[@*]\]\}', text.replace(guarded, ''))
+                self.assertEqual(bare, [], f'{script.name}: {name}=() can stay empty, and bash older than 4.4 (macOS /bin/bash 3.2) stops with "{name}[@]: unbound variable" under set -u; expand it as {guarded}')
+
+
 class SeriesFixtureTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -291,6 +353,51 @@ cp "$here/../external.h" "$src/shared/external.h"
         (self.tree / 'value').write_text('drift\n')
         self.run_command('check', success=False)
 
+    def test_a_relative_materialize_dir_gets_the_layers_too(self):
+        self.run_command('capture-base')
+        work = self.root / 'work'
+        work.mkdir()
+        result = subprocess.run([sys.executable, str(self.here / 'series.py'), 'materialize', '--platform', 'linux',
+                                 '--cpu', 'x64', '--until', 'engine/linux', 'relative'],
+                                env=self.env, cwd=work, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((work / 'relative/shared/external.h').read_text(), 'replacement header\n')
+        self.assertEqual((work / 'relative/owned/name').read_text(), 'linux')
+        self.assertFalse((self.repo / 'relative').exists())
+
+    def test_a_materialize_dir_through_a_symlink_and_dot_dot_is_where_the_filesystem_puts_it(self):
+        self.run_command('capture-base')
+        (self.root / 'a').mkdir()
+        (self.root / 'b/subdir').mkdir(parents=True)
+        (self.root / 'a/link').symlink_to(self.root / 'b/subdir')
+        self.run_command('materialize', '--until', 'engine/linux', f'{self.root}/a/link/../out')
+        self.assertEqual((self.root / 'b/out/value').read_text(), 'linux\n')
+        self.assertEqual((self.root / 'b/out/shared/external.h').read_text(), 'replacement header\n')
+        self.assertEqual((self.root / 'b/out/owned/name').read_text(), 'linux')
+        self.assertFalse((self.root / 'a/out').exists())
+        (self.root / 'c').mkdir()
+        (self.root / 'c/link').symlink_to(self.tree / 'shared')
+        refused = self.run_command('materialize', '--until', 'engine/linux', f'{self.root}/c/link/../fresh', success=False)
+        self.assertIn('overlaps', refused.stderr)
+        self.assertFalse((self.tree / 'fresh').exists())
+        self.assertFalse((self.root / 'c/fresh').exists())
+
+    def test_a_platform_set_selects_each_platform_it_names(self):
+        (self.here / 'both.patch').write_text('--- a/other\n+++ b/other\n@@ -1 +1 @@\n-base\n+both\n')
+        (self.here / 'win.patch').write_text('--- a/third\n+++ b/third\n@@ -1 +1 @@\n-base\n+win\n')
+        (self.here / 'series').write_text('chromium mac.patch mac\nchromium linux.patch linux\nchromium both.patch mac,linux\n'
+                                          'chromium win.patch linux,win\nlayer engine/mac mac\nlayer engine/linux linux\n')
+        linux = self.run_command('files', platform='linux').stdout
+        mac = self.run_command('files', platform='mac').stdout
+        self.assertIn('chromium both.patch:', linux)
+        self.assertIn('chromium win.patch:', linux)
+        self.assertIn('chromium both.patch:', mac)
+        self.assertNotIn('chromium win.patch:', mac)
+        for selector in ('windows', 'mac,', 'all,linux', 'linux,linux'):
+            (self.here / 'series').write_text(f'chromium mac.patch mac\nchromium linux.patch linux\nchromium both.patch {selector}\n'
+                                              'chromium win.patch win\n')
+            self.assertIn('unknown platform', self.run_command('files', success=False).stderr, selector)
+
     def test_a_patch_added_after_others_that_edit_the_same_file_applies_to_a_tree_holding_them(self):
         (self.tree / 'value').write_text('a\nb\nc\nd\ne\nf\ng\n')
         for unused in ('mac.patch', 'linux.patch'):
@@ -358,12 +465,100 @@ cp "$here/../external.h" "$src/shared/external.h"
 
 
 class HeliumTests(unittest.TestCase):
-    def test_linux_skips_have_no_macos_requirements(self):
-        skips = helium.platform_skips('linux')
-        self.assertFalse(any('/macos/' in name for name in skips))
-        self.assertIn('helium/linux/rename-chrome-binary.patch', skips)
-        self.assertIn('helium/linux/change-chromium-branding.patch', skips)
-        self.assertIn('helium/macos/change-keychain-name.patch', helium.platform_skips('mac'))
+    def test_helium_chromium_skips_hold_on_every_platform_and_platform_repo_skips_on_their_own(self):
+        for repo in ('helium-macos', 'helium-linux'):
+            skips = helium.platform_skips(repo)
+            self.assertIn('helium/linux/rename-chrome-binary.patch', skips)
+            self.assertIn('helium/linux/change-chromium-branding.patch', skips)
+            self.assertIn('helium/macos/change-keychain-name.patch', skips)
+            self.assertIn('ungoogled-chromium/windows/windows-disable-encryption.patch', skips)
+        self.assertIn('helium/macos/updater/sparkle-sources.patch', helium.platform_skips('helium-macos'))
+        self.assertNotIn('helium/macos/updater/sparkle-sources.patch', helium.platform_skips('helium-linux'))
+
+    def test_every_platform_takes_the_whole_shared_series_then_its_own_repository(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            hc, linux, macos = root / 'hc', root / 'linux', root / 'macos'
+            (hc / 'patches').mkdir(parents=True)
+            (macos / 'patches').mkdir(parents=True)
+            linux.mkdir()
+            shared = ['helium/core/shared.patch', 'ungoogled-chromium/windows/windows-fix-command-ids.patch',
+                      'helium/macos/respect-swiftshader-buildflag.patch', 'helium/windows/honor-swiftshader-buildflag.patch']
+            (hc / 'patches/series').write_text('\n'.join(shared[:2] + ['# helium/linux/commented.patch', ''] + shared[2:]) + '\n')
+            (macos / 'patches/series').write_text('helium/macos/updater/sparkle-sources.patch\n')
+            def names(platform, hm, platform_repo):
+                ctx = argparse.Namespace(hc=hc, hm=hm, platform=platform, platform_repo=platform_repo)
+                return [(tag, name) for tag, name, _ in helium.helium_patches(ctx)]
+            self.assertEqual(names('mac', macos, 'helium-macos'), [('helium-chromium', name) for name in shared] + [
+                ('helium-macos', 'helium/macos/updater/sparkle-sources.patch')])
+            self.assertEqual(names('linux', linux, 'helium-linux'), [('helium-chromium', name) for name in shared])
+
+    def test_helium_sources_are_copied_without_the_omitted_downloads_and_never_over_other_files(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            hc, tree = root / 'hc', root / 'src'
+            sources = {'components/helium_services/schema.cc': 'schema', 'chrome/browser/same.cc': 'same',
+                       'third_party/ublock/BUILD.gn': 'ublock'}
+            for rel, text in sources.items():
+                (hc / 'chromium' / rel).parent.mkdir(parents=True, exist_ok=True)
+                (hc / 'chromium' / rel).write_text(text)
+            (tree / 'chrome/browser').mkdir(parents=True)
+            (tree / 'chrome/browser/same.cc').write_text('same')
+            ctx = argparse.Namespace(hc=hc, tree=tree)
+            self.assertEqual(helium.mount_helium_sources(ctx), (1, 1))
+            self.assertEqual((tree / 'components/helium_services/schema.cc').read_text(), 'schema')
+            self.assertFalse((tree / 'third_party/ublock').exists())
+            (hc / 'chromium/chrome/browser/new.cc').write_text('new')
+            (tree / 'chrome/browser/same.cc').write_text('changed')
+            with self.assertRaisesRegex(helium.StageError, 'chrome/browser/same.cc'):
+                helium.mount_helium_sources(ctx)
+            self.assertFalse((tree / 'chrome/browser/new.cc').exists())
+
+    def guard_context(self, root, sources):
+        hc, macos = root / 'hc', root / 'macos'
+        (hc / 'patches/helium/core').mkdir(parents=True)
+        (macos / 'patches').mkdir(parents=True)
+        skipped = sorted(helium.platform_skips('helium-macos'))
+        (hc / 'patches/series').write_text('\n'.join(name for name in skipped if not name.startswith('helium/macos/updater/sparkle-sources')) + '\n')
+        (macos / 'patches/series').write_text('helium/macos/updater/sparkle-sources.patch\n')
+        for name in skipped:
+            (hc / 'patches' / name).parent.mkdir(parents=True, exist_ok=True)
+            (hc / 'patches' / name).write_text('')
+        for rel, text in sources.items():
+            (hc / 'chromium' / rel).parent.mkdir(parents=True, exist_ok=True)
+            (hc / 'chromium' / rel).write_text(text)
+        return argparse.Namespace(hc=hc, hm=macos, tree=root / 'src', platform='mac', platform_repo='helium-macos',
+                                  guard_extra=[])
+
+    def skipped_feature_sources(self):
+        return {prefix + ('x.cc' if prefix.endswith(('.', '/')) else ''): 'feature\n'
+                for prefix in helium.SKIPPED_FEATURE_SOURCES}
+
+    def test_guard_refuses_a_copied_helium_source_that_touches_what_a_skip_protects(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            sources = dict(self.skipped_feature_sources(),
+                           **{'components/helium_services/schema.cc': 'const char kName[] = "Safe Storage";\n'})
+            ctx = self.guard_context(pathlib.Path(scratch), sources)
+            with mock.patch.object(helium, 'GUARD_ALLOWED', set()):
+                with self.assertRaisesRegex(helium.StageError, r'components/helium_services/schema.cc .*\[Safe Storage\]'):
+                    helium.stage_guard(ctx)
+
+    def test_skipped_features_sources_are_never_copied_and_their_skips_must_stay(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            sources = dict(self.skipped_feature_sources(),
+                           **{'chrome/browser/mac/sparkle_glue.mm': 'SUUpdater* sparkle;\n',
+                              'components/helium_services/schema.cc': 'int schema;\n'})
+            ctx = self.guard_context(pathlib.Path(scratch), sources)
+            with mock.patch.object(helium, 'GUARD_ALLOWED', set()):
+                helium.stage_guard(ctx)
+                ctx.tree.mkdir()
+                helium.mount_helium_sources(ctx)
+                self.assertTrue((ctx.tree / 'components/helium_services/schema.cc').is_file())
+                self.assertFalse((ctx.tree / 'chrome/browser/mac/sparkle_glue.mm').exists())
+                skips = {k: v for k, v in helium.SKIP.items() if k != 'helium/core/drm-consent.patch'}
+                with mock.patch.object(helium, 'SKIP', skips):
+                    with self.assertRaisesRegex(helium.StageError, 'drm-consent.patch, which is no longer skipped'):
+                        helium.stage_guard(ctx)
 
     def test_linux_icon_generation_never_calls_sips(self):
         with mock.patch.object(helium.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name if name in ('sips', 'magick') else None), mock.patch.object(helium.subprocess, 'run', return_value=argparse.Namespace(returncode=0)) as run:
@@ -398,6 +593,27 @@ class HeliumTests(unittest.TestCase):
                     with self.assertRaisesRegex(helium.StageError, 'submodule does not match'):
                         helium.stage_pins(ctx)
 
+    def test_copy_resources_expands_globs_and_rejects_empty_matches(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            res = root / 'res'
+            tree = root / 'tree'
+            (res).mkdir()
+            (res / 'stub.png').write_bytes(b'stub')
+            for rel in ('a/default_100_percent/sub/x.png', 'a/default_200_percent/sub/y.png'):
+                target = tree / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b'orig')
+            listing = root / 'resources.txt'
+            listing.write_text('stub.png a/default_*_percent/**/*.png\n')
+            ctx = argparse.Namespace(tree=tree)
+            self.assertEqual(helium.copy_resources(ctx, listing, [res]), 2)
+            self.assertEqual((tree / 'a/default_100_percent/sub/x.png').read_bytes(), b'stub')
+            self.assertEqual((tree / 'a/default_200_percent/sub/y.png').read_bytes(), b'stub')
+            listing.write_text('stub.png a/missing/*.png\n')
+            with self.assertRaisesRegex(helium.StageError, 'no matching files in the tree'):
+                helium.copy_resources(ctx, listing, [res])
+
 
 class PackagingTests(unittest.TestCase):
     def test_packaged_gpui_library_sits_beside_binary_and_runtime_files_survive(self):
@@ -416,14 +632,11 @@ class PackagingTests(unittest.TestCase):
             (output / 'libEGL.so').write_bytes(b'library')
             app_lib = root / 'libardia_app_host.so'
             app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            plugin_host = root / 'ardia-plugin-host'
-            plugin_host.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            plugin_host.chmod(0o755)
-            archive = packaging.package(output, app_lib, root / 'ardia.tar.xz', plugin_host=plugin_host)
+            archive = packaging.package(output, app_lib, root / 'ardia.tar.xz')
             with tarfile.open(archive) as packed:
                 names = packed.getnames()
                 self.assertIn('ardia/lib/ardia/libardia_app.so', names)
-                self.assertIn('ardia/lib/ardia/ardia-plugin-host', names)
+                self.assertFalse(any('ardia-plugin' in name for name in names))
                 self.assertIn('ardia/lib/ardia/libEGL.so', names)
                 self.assertFalse(any('ardia-ui' in name for name in names))
                 self.assertNotIn('--no-sandbox', packed.extractfile('ardia/bin/ardia').read().decode())
@@ -784,6 +997,7 @@ class PackagingTests(unittest.TestCase):
             self.assertTrue((pkgdir / 'usr/share/polkit-1/actions/dev.ardia.linux.policy').is_file())
             self.assertTrue((pkgdir / 'usr/bin/ardia').is_file())
             self.assertTrue((pkgdir / 'usr/lib/ardia/ardia').is_file())
+            self.assertEqual((pkgdir / 'usr/lib/ardia/package-manager').read_text(), 'pacman\n')
         if shutil.which('makepkg'):
             with tempfile.TemporaryDirectory() as scratch:
                 shutil.copy(REPO / 'scripts/linux/arch/PKGBUILD', scratch)

@@ -4,115 +4,16 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::bridge_shim::{self, BridgeConfig};
 use super::contributions::SCRIPTS_NAME;
-use super::extensions::{self, ExtensionHost, Wanted};
-use super::extensions_round::same_path;
+use super::extensions::{self, Wanted};
+use super::fake_engine::{FakeEngine, fake_id};
 use super::scripts::{ScriptSet, parse_script, parse_style};
 use super::staging::{self, Journal, Owned};
 use super::style_shim;
 use super::themes::{PluginThemes, Themes, parse_override, site_matches, web_host};
 use super::url_match::compile;
-
-pub fn fake_id(seed: &str) -> String {
-    Sha256::digest(seed.as_bytes())
-        .iter()
-        .take(16)
-        .flat_map(|byte| [byte >> 4, byte & 15])
-        .map(|nibble| char::from(b'a' + nibble))
-        .collect()
-}
-
-#[derive(Default)]
-pub struct FakeEngine {
-    pub profiles: Mutex<Vec<String>>,
-    pub installed: Mutex<BTreeMap<String, Vec<(String, String)>>>,
-    pub calls: Mutex<Vec<(String, String)>>,
-}
-
-impl FakeEngine {
-    pub fn with_profiles(profiles: &[&str]) -> Arc<FakeEngine> {
-        let engine = FakeEngine::default();
-        *engine.profiles.lock() = profiles.iter().map(|p| (*p).to_owned()).collect();
-        Arc::new(engine)
-    }
-
-    pub fn ids(&self, profile: &str) -> Vec<String> {
-        self.installed
-            .lock()
-            .get(profile)
-            .map(|list| list.iter().map(|(id, _)| id.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    pub fn total(&self) -> usize {
-        self.installed.lock().values().map(Vec::len).sum()
-    }
-
-    pub fn answer(&self, profile: &str, service: &str, args: &Value) -> Result<Value, String> {
-        self.calls
-            .lock()
-            .push((profile.to_owned(), service.to_owned()));
-        let mut installed = self.installed.lock();
-        let list = installed.entry(profile.to_owned()).or_default();
-        let text = |key: &str| {
-            args.get(key)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        match service {
-            extensions::LIST => Ok(json!({
-                "extensions": list.iter().map(|(id, path)| json!({ "id": id, "path": path, "enabled": true })).collect::<Vec<_>>()
-            })),
-            extensions::INSTALL | extensions::INSTALL_CRX => {
-                let path = text("path");
-                let id = if service == extensions::INSTALL_CRX {
-                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                    super::crx::id_from_bytes(&bytes)
-                        .unwrap_or_else(|_| fake_id(&String::from_utf8_lossy(&bytes)))
-                } else {
-                    super::crx::unpacked_id(Path::new(&path), Path::new(&path))
-                        .unwrap_or_else(|_| fake_id(&path))
-                };
-                if !list.iter().any(|(known, _)| *known == id) {
-                    list.push((id.clone(), path));
-                }
-                Ok(json!({ "id": id }))
-            }
-            extensions::RELOAD => {
-                let (_, at) = list
-                    .iter()
-                    .find(|(id, _)| *id == text("id"))
-                    .ok_or_else(|| extensions::NOT_INSTALLED.to_owned())?;
-                let expected = text("path");
-                (expected.is_empty() || same_path(at, Path::new(&expected)))
-                    .then(|| json!({}))
-                    .ok_or_else(|| extensions::MOVED_FOLDER.into())
-            }
-            extensions::UNINSTALL => {
-                let before = list.len();
-                list.retain(|(id, _)| *id != text("id"));
-                (before != list.len())
-                    .then(|| json!({}))
-                    .ok_or_else(|| "No such extension".into())
-            }
-            other => Err(format!("{other} isn't faked")),
-        }
-    }
-}
-
-impl ExtensionHost for FakeEngine {
-    fn profiles(&self) -> Vec<String> {
-        self.profiles.lock().clone()
-    }
-
-    fn call(&self, profile: &str, service: &str, args: Value) -> Result<Value, String> {
-        self.answer(profile, service, &args)
-    }
-}
 
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -339,6 +240,11 @@ fn the_synthesized_extension_covers_worlds_timing_frames_and_live_style_updates(
         .synthesize("p", "Sink", Some(&config()))
         .into_iter()
         .collect();
+    assert!(
+        files
+            .keys()
+            .all(|path| { path.split('/').all(|part| !part.starts_with('_')) })
+    );
     let manifest: Value = serde_json::from_str(&files["manifest.json"]).unwrap();
     let entries = manifest["content_scripts"].as_array().unwrap();
     assert_eq!(
@@ -365,8 +271,8 @@ fn the_synthesized_extension_covers_worlds_timing_frames_and_live_style_updates(
         manifest["background"]["service_worker"],
         bridge_shim::WORKER_FILE
     );
-    assert!(files[bridge_shim::WORKER_FILE].contains("/__ardia/background.js"));
-    assert!(files[bridge_shim::WORKER_FILE].contains("/__ardia/styles.js"));
+    assert!(files[bridge_shim::WORKER_FILE].contains("/ardia_bridge/background.js"));
+    assert!(files[bridge_shim::WORKER_FILE].contains("/ardia_bridge/styles.js"));
     assert_eq!(
         manifest["permissions"],
         json!(["scripting", "webNavigation"])
@@ -457,7 +363,7 @@ fn bundled_extensions_get_the_bridge_without_exposing_its_secret() {
         bridge_shim::WORKER_BESIDE
     );
     let worker = std::fs::read_to_string(ext.join(bridge_shim::WORKER_BESIDE)).unwrap();
-    assert!(worker.contains("/__ardia/background.js") && worker.contains("/bg.js"));
+    assert!(worker.contains("/ardia_bridge/background.js") && worker.contains("/bg.js"));
     let scripts = manifest["content_scripts"].as_array().unwrap();
     assert_eq!(scripts[0]["js"][0], bridge_shim::CONTENT_FILE);
     assert_eq!(scripts[1]["js"], json!(["m.js"]));
@@ -486,12 +392,12 @@ fn bundled_extensions_get_the_bridge_without_exposing_its_secret() {
             .unwrap();
     assert!(bridge_shim::patch_manifest(&mut v2, "p", "companion").is_err());
     assert!(bridge_shim::glob_matches(
-        "__ardia/*",
-        "__ardia/background.js"
+        "ardia_bridge/*",
+        "ardia_bridge/background.js"
     ));
     assert!(!bridge_shim::glob_matches(
         "images/*",
-        "__ardia/background.js"
+        "ardia_bridge/background.js"
     ));
 }
 
@@ -588,4 +494,136 @@ fn the_journal_drops_invalid_records_and_writes_atomically() {
     assert_eq!(journal.all().len(), 2);
     journal.save().unwrap();
     assert!(!file.with_file_name("journal.json.staging").exists());
+}
+
+#[test]
+fn a_radius_only_applies_in_the_mode_its_theme_names() {
+    let applied: Arc<Mutex<Vec<Option<ardia_theme::plugin_overlay::Overlay>>>> = Arc::default();
+    let seen = Arc::clone(&applied);
+    let themes = Themes::new(Arc::new(move |overlay| seen.lock().push(overlay)));
+    let dark_only = parse_override(&json!({ "mode": "dark", "tokens": { "radius": 3 } })).unwrap();
+    assert!(dark_only.radii.light.is_empty() && !dark_only.radii.dark.is_empty());
+    assert!(themes.set_base("p", None, "dark", Some(dark_only)));
+    assert!(
+        themes
+            .applied()
+            .unwrap()
+            .radii
+            .iter()
+            .any(|(_, radius)| *radius == 3.0)
+    );
+    assert!(themes.set_dark(false));
+    assert!(themes.applied().is_none(), "nothing leaks into light mode");
+    assert!(!themes.set_dark(false));
+    let any = parse_override(&json!({ "tokens": { "radius": 5 } })).unwrap();
+    assert!(themes.set_base("q", None, "any", Some(any)));
+    assert!(
+        themes
+            .applied()
+            .unwrap()
+            .radii
+            .iter()
+            .all(|(_, radius)| *radius <= 5.0)
+    );
+    themes.set_dark(true);
+    assert!(!themes.set_dark(true), "the same mode changes nothing");
+    assert!(
+        themes
+            .applied()
+            .unwrap()
+            .radii
+            .iter()
+            .any(|(_, radius)| *radius == 5.0)
+    );
+}
+
+#[test]
+fn a_stopped_generation_never_puts_its_theme_back() {
+    use super::themes::{PluginThemes, Themes, parse_override};
+    let themes = Themes::new(Arc::new(|_| {}));
+    let look =
+        parse_override(&json!({ "mode": "dark", "tokens": { "surface": "#0d1117" } })).unwrap();
+    themes.open("p", 1);
+    assert!(themes.set_base("p", Some(1), "look", Some(look.clone())));
+    assert!(themes.clear("p"), "disabling clears the theme");
+    assert!(!themes.set_base("p", Some(1), "look", Some(look.clone())));
+    assert_eq!(
+        themes.set_site("p", Some(1), "github.com", "gh", Some(look.clone())),
+        Ok(false)
+    );
+    assert!(!themes.replace("p", Some(1), PluginThemes::default()));
+    assert!(
+        themes.applied().is_none(),
+        "the stopped plugin's call lands late"
+    );
+
+    themes.open("p", 2);
+    assert!(!themes.set_base("p", Some(1), "look", Some(look.clone())));
+    assert!(
+        themes.applied().is_none(),
+        "a reloaded plugin's old generation is shut out"
+    );
+    assert!(themes.set_base("p", Some(2), "look", Some(look)));
+    assert!(themes.applied().is_some());
+}
+
+#[test]
+fn style_only_themes_follow_the_mode_and_validate_at_the_plugin_boundary() {
+    let spec = json!({
+        "mode":"dark", "metrics":{"rowGap":5}, "type":{"sizes":{"body":14}},
+        "motion":{"responseScale":0.8}, "spacingScale":1.1
+    });
+    let mut declaration = spec.clone();
+    declaration["id"] = json!("density");
+    declaration["name"] = json!("Density");
+    let text = json!({
+        "manifest":3, "id":"density", "name":"Density", "version":"1.0.0",
+        "capabilities":{"theme":true,"uiOverrides":true},
+        "contributes":{"themes":[declaration]}
+    })
+    .to_string();
+    let manifest = super::manifest::parse(&text).unwrap();
+    let overrides = PluginThemes::from_contributions(&manifest.contributions.themes);
+    let themes = Themes::new(Arc::new(|_| {}));
+    assert!(themes.replace("density", None, overrides));
+    assert_eq!(
+        themes.applied(),
+        Some(parse_override(&spec).unwrap().for_mode(true))
+    );
+    assert!(themes.set_dark(false));
+    assert!(themes.applied().is_none());
+    assert!(themes.set_dark(true));
+    assert!(themes.clear("density"));
+    assert!(themes.applied().is_none());
+    for invalid in [
+        json!({"spacingScale":0}),
+        json!({"motion":{"responseScale":0}}),
+        json!({"motion":{"dampingScale":10}}),
+        json!({"motion":{"unknown":1}}),
+        json!({"metrics":{"rowHeight":300}}),
+        json!({"layout":{"hide":["unknown"]}}),
+    ] {
+        assert!(parse_override(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn literal_site_themes_beat_wildcards_in_either_order() {
+    let exact = parse_override(&json!({"spacingScale":1.1})).unwrap();
+    let wildcard = parse_override(&json!({"spacingScale":0.8})).unwrap();
+    let mut themes = PluginThemes::default();
+    themes
+        .sites
+        .push(("example.org".into(), "site".into(), exact.clone()));
+    themes
+        .sites
+        .push(("*.example.org".into(), "all".into(), wildcard.clone()));
+    for _ in 0..2 {
+        assert_eq!(themes.for_host(Some("example.org"), true), vec![&exact]);
+        assert_eq!(
+            themes.for_host(Some("docs.example.org"), true),
+            vec![&wildcard]
+        );
+        themes.sites.reverse();
+    }
 }

@@ -5,6 +5,9 @@ use crate::settings::rows::Pane;
 use crate::settings::subpages::Detail;
 
 pub const EXTENSIONS_ROW: &str = "profiles.extensions";
+pub const ADDRESS_BAR_ACTION_ROW: &str = "appearance.addressBarAction";
+pub const UPDATES_ROW: &str = "general.autoUpdate";
+pub const BUNDLED_CONTENT_BLOCKER_ID: &str = "blockjmkbacgjkknlgpkjjiijinjdanf";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsDestination {
@@ -45,6 +48,20 @@ impl SettingsDestination {
         match profile {
             Some(profile) => Self::profile(profile),
             None => Self::pane(Pane::Profiles),
+        }
+    }
+
+    pub fn address_bar_action() -> Self {
+        SettingsDestination {
+            reveal: Some(ADDRESS_BAR_ACTION_ROW),
+            ..Self::pane(Pane::Appearance)
+        }
+    }
+
+    pub fn updates() -> Self {
+        SettingsDestination {
+            reveal: Some(UPDATES_ROW),
+            ..Self::pane(Pane::General)
         }
     }
 
@@ -100,6 +117,7 @@ impl SettingsDestination {
     pub fn other_engines(profile: ProfileId) -> Self {
         SettingsDestination {
             detail: Some(Detail::OtherEngines),
+            pane: Pane::General,
             ..Self::profile(profile)
         }
     }
@@ -107,8 +125,20 @@ impl SettingsDestination {
     pub fn site_search(profile: ProfileId) -> Self {
         SettingsDestination {
             detail: Some(Detail::SiteSearch),
+            pane: Pane::General,
             ..Self::profile(profile)
         }
+    }
+
+    pub fn filter_lists() -> Self {
+        SettingsDestination {
+            detail: Some(Detail::FilterLists),
+            ..Self::pane(Pane::General)
+        }
+    }
+
+    pub fn extension_options(extension_id: &str) -> Option<Self> {
+        (extension_id == BUNDLED_CONTENT_BLOCKER_ID).then(Self::filter_lists)
     }
 
     pub fn plugin(name: &str) -> Self {
@@ -120,6 +150,15 @@ impl SettingsDestination {
 
     pub fn from_section(section: &str, profile: Option<ProfileId>) -> Option<Self> {
         let lower = section.to_lowercase();
+        if let Some(page) = super::navigation::Preferences::ALL
+            .into_iter()
+            .find(|page| page.key().eq_ignore_ascii_case(section))
+        {
+            return Some(Self {
+                detail: Some(Detail::Preferences(page)),
+                ..Self::pane(page.pane())
+            });
+        }
         Some(match lower.as_str() {
             "passwords" => SettingsDestination {
                 detail: Some(Detail::Passwords),
@@ -143,18 +182,27 @@ impl SettingsDestination {
             },
             "searchengines" | "otherengines" => SettingsDestination {
                 detail: Some(Detail::OtherEngines),
+                pane: Pane::General,
                 ..Self::profiles_with(profile)
             },
             "sitesearch" => SettingsDestination {
                 detail: Some(Detail::SiteSearch),
+                pane: Pane::General,
                 ..Self::profiles_with(profile)
             },
-            "filterlists" => SettingsDestination {
-                detail: Some(Detail::FilterLists),
-                ..Self::pane(Pane::General)
-            },
+            "filterlists" => Self::filter_lists(),
             "crashdetails" => SettingsDestination {
                 detail: Some(Detail::CrashDetails),
+                ..Self::pane(Pane::General)
+            },
+            "privacy" => SettingsDestination {
+                reveal: Some("general.shareDiagnostics"),
+                ..Self::pane(Pane::General)
+            },
+            "engines" => SettingsDestination {
+                detail: Some(Detail::Preferences(
+                    super::navigation::Preferences::WebEngine,
+                )),
                 ..Self::pane(Pane::Advanced)
             },
             _ => match Pane::from_section(&lower)? {
@@ -222,6 +270,8 @@ impl SettingsDestination {
             (Some(Detail::SiteSearch), _) => "settings_opens_to_site_search",
             (Some(Detail::Plugin(_)), _) => "settings_opens_to_plugin",
             (_, Some(EXTENSIONS_ROW)) => "settings_opens_to_extensions",
+            (_, Some(ADDRESS_BAR_ACTION_ROW)) => "settings_opens_to_address_bar_action",
+            (_, Some(UPDATES_ROW)) => "settings_opens_to_updates",
             (None, _) if self.profile.is_some() => "settings_opens_to_profile",
             _ => match self.pane {
                 Pane::General => "settings_opens_to_general",
@@ -303,13 +353,29 @@ mod tests {
         );
         assert_eq!(
             SettingsDestination::from_section("engines", work),
-            Some(SettingsDestination::pane(Pane::Advanced))
+            SettingsDestination::from_section("webEngine", None)
         );
         assert_eq!(
             SettingsDestination::from_section("airtraffic", None),
             Some(SettingsDestination::pane(Pane::Automations))
         );
         assert_eq!(SettingsDestination::from_section("nowhere", None), None);
+    }
+
+    #[test]
+    fn the_bundled_content_blocker_options_open_ardia_filter_lists() {
+        assert_eq!(
+            SettingsDestination::extension_options(BUNDLED_CONTENT_BLOCKER_ID),
+            Some(SettingsDestination::filter_lists())
+        );
+        assert_eq!(
+            SettingsDestination::from_section("filterlists", None),
+            SettingsDestination::extension_options(BUNDLED_CONTENT_BLOCKER_ID)
+        );
+        assert_eq!(
+            SettingsDestination::extension_options("cjpalhdlnbpafiamejdnhcphjbkeiagm"),
+            None
+        );
     }
 
     #[test]
@@ -329,6 +395,8 @@ mod tests {
                 SettingsDestination::cards(profile.clone()).count_name(),
                 SettingsDestination::other_engines(profile).count_name(),
                 SettingsDestination::plugin("p").count_name(),
+                SettingsDestination::address_bar_action().count_name(),
+                SettingsDestination::updates().count_name(),
             ])
             .collect();
         let all = names.len();

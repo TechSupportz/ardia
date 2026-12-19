@@ -1,9 +1,10 @@
-import type { InterfaceStyleChoice, SchemeChoice } from "../../lib/appearance";
+import { AccessibilityInfo, Platform } from "react-native";
+import type { BarTint, InterfaceStyleChoice, SchemeChoice } from "../../lib/appearance";
 import { deckSteps, LAUNCH_TIMING, TRUSTED_SITES_SAMPLE, type DeckStep, type LaunchArguments } from "../../lib/launchArguments";
 import { neighbourAt } from "../../lib/pagerPhysics";
-import { demoTheme } from "../../lib/themeEditor";
+import { demoTheme, solidTheme } from "../../lib/themeEditor";
 import { sendDeckCommand } from "../browse/deckCommands";
-import { captureSnapshot, newTab, openArchive, openPage, openSpaces, openTab, showDeck, swipeOrder, switchToNeighbour, useBrowse } from "../browse/store";
+import { captureSnapshot, newTab, newTabFromPlus, openArchive, openPage, openSpaces, openTab, showDeck, swipeOrder, switchToNeighbour, useBrowse } from "../browse/store";
 import { openLibrary } from "../library/store";
 import { openPageMenu, showReader } from "../page/actions";
 import { dismissSearch, presentSearch } from "../search/store";
@@ -18,13 +19,18 @@ import { deckOrder } from "../tabs/tabsState";
 import { showToast } from "../toasts/store";
 import { pages } from "../../platform/pages";
 import { launchArguments } from "./launchFlags";
-import { isLabBuild } from "../../platform/lab";
+import { isLabBuild, labLog } from "../../platform/lab";
 import { markTiming } from "./interactionPerf";
 import { runDeckPullScript } from "../browse/deckPullScript";
-import { DEMO_PRIVATE_URLS, launchSheetClosesSearch, manyTabTitle, sampleToast } from "./launchRules";
+import { usePages } from "../pages/store";
+import { demoNowPlaying, DEMO_PRIVATE_URLS, launchSheetClosesSearch, manyTabTitle, sampleToast } from "./launchRules";
+import { takeMediaEvent } from "../media/store";
 
+
+const SOLID_SPACE = /^#[0-9a-f]{6}$/;
 
 const DEMO_WARM_BATCH = 3;
+const STALL_GAP_MS = 50;
 
 const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 
@@ -36,8 +42,16 @@ export function applyLaunchSettings() {
   if (args.collapseBar) setPreference("collapsesBottomBar", true);
   const color = args.color?.toLowerCase() ?? null;
   if (color === "custom" && !currentPreferences().customTheme) setPreference("customTheme", demoTheme());
+  if (color && SOLID_SPACE.test(color)) {
+    setPreference("customTheme", solidTheme(color));
+    setPreference("colorChoice", "custom");
+  }
   if (color && acceptsPreference("colorChoice", color)) setPreference("colorChoice", color as ColorChoice);
-  if (args.interfaceStyle && acceptsPreference("interfaceStyle", args.interfaceStyle)) setPreference("interfaceStyle", args.interfaceStyle as InterfaceStyleChoice);
+  const interfaceStyle = args.interfaceStyle && acceptsPreference("interfaceStyle", args.interfaceStyle) ? (args.interfaceStyle as InterfaceStyleChoice) : null;
+  if (interfaceStyle && (Platform.OS !== "android" || interfaceStyle === "classic")) setPreference("interfaceStyle", interfaceStyle);
+  if (interfaceStyle === "classic" && Platform.OS === "android") setPreference("materialYou", false);
+  if (args.barTint && acceptsPreference("barTint", args.barTint)) setPreference("barTint", args.barTint as BarTint);
+  if (args.tintNewTabMenu && acceptsPreference("tintsNewTabMenu", args.tintNewTabMenu)) setPreference("tintsNewTabMenu", args.tintNewTabMenu === "true");
   if (args.colorScheme && acceptsPreference("schemeChoice", args.colorScheme)) setPreference("schemeChoice", args.colorScheme as SchemeChoice);
   if (args.glassClarity && acceptsPreference("glassClarity", args.glassClarity)) setPreference("glassClarity", clampGlassClarity(Number(args.glassClarity)));
 }
@@ -48,6 +62,13 @@ export function runLaunchScenario() {
   void runLaunchHooks(args);
   if (args.deckScript) void runDeckScript(args.deckScript);
   if (isLabBuild && args.browseDeckPull !== null) void runDeckPullScript(args.browseDeckPull);
+  if (isLabBuild) reportReduceMotion();
+}
+
+function reportReduceMotion() {
+  const report = (on: boolean) => labLog(`PAGELAB look reduceMotion=${on ? 1 : 0}`);
+  void AccessibilityInfo.isReduceMotionEnabled().then(report, () => undefined);
+  AccessibilityInfo.addEventListener("reduceMotionChanged", report);
 }
 
 let demoWarming: Promise<void> | null = null;
@@ -65,7 +86,16 @@ async function warmDemoPictures() {
   }
 }
 
+function stallWhilePagesLoad(stallMs: number) {
+  setInterval(() => {
+    if (!Object.values(usePages.getState().navigation).some((page) => page?.isLoading)) return;
+    const until = Date.now() + stallMs;
+    while (Date.now() < until);
+  }, STALL_GAP_MS);
+}
+
 async function runDemoScenario(args: LaunchArguments) {
+  if (isLabBuild && args.jsStallMs !== null && args.jsStallMs > 0) stallWhilePagesLoad(args.jsStallMs);
   demoWarming = warmDemoPictures();
   if (args.browseIncognito && !setIncognito(true)) return;
   if (args.browseOpen) openPage(args.browseOpen, "typed");
@@ -74,6 +104,10 @@ async function runDemoScenario(args: LaunchArguments) {
     const open = currentTabs().open;
     const chosen = (args.browseTab !== null ? open[args.browseTab]?.id : null) ?? currentTabs().selectedId;
     if (chosen) openTab(chosen);
+  }
+  if (args.nowPlaying) {
+    const playing = demoNowPlaying(currentTabs().open, currentTabs().selectedId, Date.now());
+    if (playing) takeMediaEvent(playing);
   }
   await wait(args.browseDelayMs);
   if (args.browseToolbar) void openPageMenu();
@@ -89,7 +123,7 @@ async function runDemoScenario(args: LaunchArguments) {
   }
   if (args.browsePlus) {
     await wait(args.browseDelayMs);
-    newTab();
+    newTabFromPlus();
   }
   for (const step of args.browseSteps) {
     const id = neighbourAt(swipeOrder(), currentTabs().selectedId, step);

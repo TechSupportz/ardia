@@ -83,12 +83,14 @@ phys_footprint (`footprint` on the Mac: what iOS's memory limit counts, compress
 Mac's own memory pressure doesn't move it; RSS is kept beside it as a secondary figure, since it falls when the Mac
 compresses or swaps), with agent-device's runner, test runners and the app's extensions (widgets) listed as excluded.
 The capture host (the Mac running the simulator, or corex on Android's adb side) is sampled before and after every
-scenario: load average, swap used and memory free. A scenario's timings are marked "host under load" in summary.md
+scenario: load average, swap used and memory free. A scenario's rows are marked "LOADED: <why>" in the host column every summary.md table has
 when the 1-minute load is over --calm-load (default 1) times the host's cores, or swap grows more than 128 MB during
-it. --require-calm waits up to --calm-wait seconds (default 180) before each scenario for two samples 10 s apart
+it. Otherwise the column says "calm" when a load reading exists, or "not sampled" when neither the before nor after
+sample has a load reading, including older captures and unread samples. --require-calm waits up to --calm-wait seconds
+(default 180) before each scenario for two samples 10 s apart
 showing load under that line, at least 20% memory free and swap growing under 64 MB (a busy or unread sample starts
 the count again, so --calm-wait under 10 s always refuses), then refuses to go on. The agentos windows
-(`android-window`: typing and pinch) don't sample the host, so their notes carry no host mark either way. corex
+(`android-window`: typing and pinch) don't sample the host, so their host column says "not sampled". corex
 usually runs at 17 to 24 load on 16 cores from other work, so an Android run there needs --calm-load raised or will
 carry the mark. A physical iPhone's
 memory is agent-device's sample of the Ardia process alone, without WebKit's processes. rater-brief.md is the brief every rater gets, unchanged
@@ -199,3 +201,5 @@ When the layout moves
   "Long Read" card); its swipes are coordinates in points for a 402 x 874 iPhone 17 Pro. When a redesign moves one,
   read the screen with agentos screen (or agent-device snapshot), change the value, and say so in the run's label:
   numbers taken with different input aren't compared.
+  The typing echo boxes (TYPING_BOXES: the address field and the suggestion rows, as shares of the frame) move the
+  same way; a typing part whose field box shows an echo for under half its keystrokes is flagged in summary.md.

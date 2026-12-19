@@ -27,10 +27,24 @@ Windows engine still builds (x64 on CI's engine workflows, ARM64 on `mini`, `spe
 keeps. `scripts/windows/engine/inputs` contains the icon and `EngineApi.h` used by the Windows build and engine key.
 `ardia-sync-vectors` keeps the legacy Windows wordlist as a test fixture.
 
+## Data from the 0.2.47 app (GPUI)
+
+The GPUI app opens the folder the 0.2.47 app used, `%LOCALAPPDATA%\Ardia` (`cli/windows.rs` `default_data_dir`), with the engine
+profile in `User Data`, so profiles, tabs and `sync.json` carry over in place. The sync key does not move by itself:
+0.2.47 sealed it with DPAPI as `Sync\sync-key-<device>.dpapi` (a name of 1 to 64 letters, digits, `-` or `_`), and the
+GPUI key store (`sync_engine/keys/windows.rs` `SealedKeyStore`) names the same sealed key `Sync\sync-key-x<hex of device>.dpapi`
+(`os_secrets/sealed_folder.rs`). Both seal with the entropy `ardia-sync-key/v1/<device>` (plus `/test-instance` for a
+scratch folder). When the new name is missing, the key store opens the 0.2.47 name, copies the key to the new name and
+reads it back, and leaves the 0.2.47 file where it is. When the copy or the read-back fails, sync still gets the 0.2.47
+key and the move is not counted as done. A new name that exists but can't be opened is never replaced from the
+old one, and a scratch folder never opens a real instance's file. Turning sync off removes both names. A device name
+shaped like a new name (`x` or `h` followed only by hex digits) is not looked up under the old name, so it can't be
+mistaken for another device's file.
+
 ## Updates (GPUI)
 
 An installed GPUI build (`unins000.exe` beside `Ardia.exe`, and an `Ardia.build.json` naming this CPU's `gpui` shell)
-updates itself (`crates/ardia-app/src/windows_updates.rs`, wired into `updater.rs` as the Windows platform); a folder
+updates itself (`crates/ardia-app/src/windows_updates.rs`, wired into `updater/mod.rs` as the Windows platform); a folder
 build or a scratch data folder shows "Updates aren't set up for this build". It checks on the GPUI app's own cadence
 (`update_cadence.rs`) and on Check Now, Update or a channel switch: it reads one signed envelope,
 `windows-update-stable.feed` or `windows-update-nightly.feed`, from `releases/latest/download/`, following redirects only
@@ -44,11 +58,10 @@ hashes it again through that handle and asks Ardia to quit; the handles stay hel
 move the folder, until that quit is committed on the channel the file was verified for, when Ardia starts it as
 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 /relaunch=1`, before the profile writers drain. A quit that ends without quitting (the engine's `quitCancelled` too, which `main.cc` sends when a page
-or download keeps Chromium from closing), any other quit or a channel switch drops it. An engine whose `host.info` doesn't say `reportsQuitCancelled`
-(every Windows engine before the one that sends `quitCancelled`) gets the installer as the app hands the quit to
-Chromium instead, so nothing stays armed: if Chromium then keeps a window open, Ardia stays running and the installer
-gives up after its 30 s wait. An installer Windows refuses to start leaves a note in the update settings, and the next
-launch says so in a toast. It never starts while
+or download keeps Chromium from closing), any other quit or a channel switch drops it. Every packaged build ships the
+engine `prebuilt.json` pins, which sends `quitCancelled`, so the installer never starts before Chromium has agreed to
+quit. An installer Windows refuses to start leaves a note in the update settings, and the next launch says so in a
+toast. It never starts while
 Windows is ending the session (`SM_SHUTTINGDOWN`). `Ardia.iss` waits up to 30 s for Ardia to exit, stops without changing
 anything when it is still running, and otherwise installs and starts it again. The automatic toggle, the channel and
 the check times live in `<data dir>\update-settings.json`, written in order by a writer thread through a uniquely named
@@ -76,7 +89,19 @@ The bullets below that name the React Native app describe what it did, for an up
   feeds Chrome's own guided tours, which Ardia never shows, and its chrome://settings handlers CHECK for a tracked
   browser view in the tab's window, which a hidden page window doesn't have. The Mac turns it off too (#2289). The
   `engine settings:` self-checks change a search engine, a site permission, the theme and browsing data through
-  chrome://settings in shown, private, pop-up and hidden pages and ask the engine for the page after each.
+  chrome://settings in shown, private, pop-up and hidden pages and ask the engine for the page after each. Both
+  `AddLaunchSwitches` and `BeforeWebUIChromeMain` also disable `MemoryMeasurementInFreezingPolicy` (`launch_features.h`
+  `kFrozenTabMemoryPoll`, #9871) by default via `AddDefaultDisabledFeatures` to stop Chromium 159's 60 s idle
+  MemoryInfra global dump (matching macOS #9863 and Linux `ac_launch_switches_linux.cc`), while preserving an explicit
+  `--enable-features=MemoryMeasurementInFreezingPolicy` override.
+- Features the engine turns on at launch, in both the GPUI host's `AddLaunchSwitches` and the WebUI shell's
+  `BeforeWebUIChromeMain`: `WebContentsDiscard` (GPUI host only) and V8's concurrent Sparkplug with high-priority
+  Sparkplug, Maglev and marking threads (`launch_features.h` `kV8HighPriorityThreads`, #9679), the same four the Mac
+  (`crates/ardia-engine/src/launch.rs`, #9356) and Linux (`ac_launch_switches_linux.cc`, #9680) turn on for
+  Speedometer 3.1. Each is merged into the launcher's `--enable-features` by name (a `<Trial` or `:param` form the
+  launcher passed stays, and a relaunch never repeats one); a launcher's `--disable-features` still wins.
+  `tests/launch_features.test.mjs` keeps the three platforms' lists in step. Windows compiles no page script, so the
+  stale `page_script.js` Linux carried until #9680 has no Windows twin.
 - A browser-theme change (chrome://settings › Appearance › Reset to default, a theme installed or removed) leaves a
   hosted page window's frame alone (`chromium-win-hosted-theme-change.patch`, engine `windows-engine-20261117-9`,
   #2332). Chromium regenerates the frame on Windows for every theme change, which asks the window for a DWM frame
@@ -135,10 +160,11 @@ The bullets below that name the React Native app describe what it did, for an up
   quitting, only the unload step runs. The closed tab gives up its key when `tab.close` answers: nothing it does
   during its deadlines reaches the app, and the app may open a new tab under the same key at once.
 - The `ac_*` calls of `engine/chromium` build on Windows from the same sources: `series_win.py` makes the Windows
-  build file from the Mac one, applies `ardia-layer-win.patch` (paths from UTF-8, a Mac-only string, and Windows absolute paths, a drive letter
-  or UNC, accepted where the Mac asks for a leading `/`: extension installs, bookmark and password exports) and swaps in
-  Windows stand-ins for the two POSIX-only files (the `ardia` command's control file and the user scripts policy, both
-  off). `engineCall` loads the profile the app names and calls the export by name. `engine/` is not touched.
+  build file from the Mac one and swaps in Windows stand-ins for the POSIX-only files (the `ardia` command's control
+  calls and control file, and the user scripts policy, all off). The shared sources build as they are: paths go through
+  `ardia::PathFromUTF8` (UTF-8 on Windows, the native bytes elsewhere) and `IsAbsolute`, so a drive letter or UNC path is accepted where the Mac asks for a
+  leading `/` (extension installs, bookmark and password exports), and the card prompt string and the password
+  store's partial reads differ behind `#if BUILDFLAG(IS_WIN)`. `engineCall` loads the profile the app names and calls the export by name. `engine/` is not touched.
 - In the app (`packages/expo-windows/src/engine`): `ArdiaWebView` is a view in TypeScript. It opens its tab on mount,
   measures itself and shows the page there, turns the engine's events into page events and parks or closes the tab on
   unmount as `ArdiaTabs` asks. The domain modules (`domains/`) answer `call` as the Mac's Swift tables do, on top of
@@ -359,18 +385,19 @@ The bullets below that name the React Native app describe what it did, for an up
   Enter in the find field, so the bar ignores a submit within 250 ms of the Enter it came from (`submitRepeatsKey`).
   `find_opens` and `find_steps` in the hourly `usage_counts` count it on every platform. The engine's `find` call still
   ignores `findNext` (#1425), so reopening the bar on the same words moves one match on.
-- Peek opens as on the Mac. The engine host keeps a DevTools session of its own on each page and puts the Peek part of
-  ArdiaCore's page script into an isolated world of every web frame (`page_links.cc`): the page can't see the script
-  or its binding. It is registered for each new document (`Page.addScriptToEvaluateOnNewDocument` in that world, with
-  the binding scoped to it), so it is in place before a page that just woke from sleep or came by a cross-process
-  navigation takes input (engine `windows-engine-20261117-9`, #2198; the `engine links:` self-checks). A click on a link with the Peek key (`webView.setPeekModifier`), the Split key
+- Peek opens as on the Mac. At document start, `WinPageAgent` installs the link script in an isolated world in every
+  HTTP, HTTPS and file frame. Only the outermost main frame runs the theme sampler. The page can't see the script or
+  its binding. Frames sharing the primary main frame's process talk to the watched tab's `PageLinks` over associated
+  Mojo interfaces without opening DevTools; cross-process iframes are not bound to `PageLinksHost` yet, preserving the
+  prior DevTools session's trust boundary. The host sends the current settings when the script is ready and syncs live
+  same-process frames on tab adoption, renderer startup, prerender activation and back/forward cache restore.
+  A click on a link with the Peek key (`webView.setPeekModifier`), the Split key
   (`setSplitLinkModifier`), or a plain click to another site on a tab that peeks those (`setPeekOtherSiteTabs`), is
   cancelled and reported; the host checks it against the last real left mouse-up over that page and sends the Mac's
   `openWindow` (`peek` or `split`), or falls back as the Mac does. A tab the page opens itself carries `fromClick` only
   when the link script saw the user's own plain click on a `target=_blank` link to that address in the last two
   seconds, so a script's `window.open()` or `anchor.click()` never becomes a Peek, even during a user activation
   (ArdiaCore's page script also counts a `window.open()` during an activation; Windows doesn't).
-  Cross-site iframes run in their own process and their own DevTools target, so links in them don't peek yet.
   The Peek card's background is a surface painted beneath the Peek's page, so a Peek's page (`temporary`) keeps a
   cover that encloses it whole; anything over part of it still cuts it. A Peek belongs to its tab (#1361): while
   another tab shows, its card stays mounted and unseen, its page is hidden, and `PageCoverGate` (a plain pass-through
@@ -453,20 +480,12 @@ The bullets below that name the React Native app describe what it did, for an up
   with it, launches it with the self-check (which then loads a page through the engine) and runs the tour's pages
   part. The release is a draft, so only the repository's own runs can fetch it; a fork's pull request skips those
   steps. A new engine build is a new release and a new `prebuilt.json`, whose `source` is the commit it was built from
-  and `key` that commit's Windows engine key (`engine/engine-key.sh --platform win <source>`).
+  and `key` that commit's Windows engine key (`engine/engine-key.sh --platform win <source>`), as keyed with this
+  checkout's `engine/engine-key.test-paths`: a new test path moves `key` and keeps the release, as a prebuilt table's
+  built-key field does.
 - A tab opened with no address shows a committed `about:blank` until its first load, which replaces that entry, so
   the first real page reports `canGoBack: false` and Back never leads to a blank page (the Mac's "ahead blank" rule).
   `downloadNavigation`'s `committedUrl` is the tab's last committed page, empty while it has only that opening page.
-- `//ardia/win:probe` is a library that stands in for the app: a plain window that opens tabs, switches, navigates
-  and asks the engine for history, bookmarks and the downloads folder, logging every reply and event. It also loads
-  a page into a tab opened blank and goes Back, exports bookmarks to a Windows path, installs extensions from
-  drive-letter and UNC paths that don't exist (the error must not be "an absolute path required"), asks for
-  extension load health and a search suggestion, and with
-  `ARDIA_PROBE_DOWNLOAD_URL` loads a download into a blank tab and a tab with a page. With `ARDIA_PROBE_COOKIE_URL`
-  (a page that sets a cookie on `?set` and shows its cookies in its title) it sets a cookie in a normal and a private
-  tab, opens a second private tab while the first is open, releases both and reads the cookie from a new private tab
-  and a normal one; with `ARDIA_PROBE_SLOW_DOWNLOAD_URL` it ends a private session while a download in it is running.
-  It proves an engine build with no app.
 - Private windows work as on the Mac. Each private window has its own name (`incognito:<window>@<profile>`); every
   private window of a profile that is open at the same time shares that profile's one off-the-record profile, so
   they share cookies and sign-ins. `profiles.release` (the host verb `profile.release`, sent when a private window
@@ -519,7 +538,9 @@ A test instance needs all of:
 
 Windows builds are not signed yet, and the alpha publishes the exact installer CI built and tested, so no build flag
 can tell a published build from a tested one. The marker does instead: CI's tour step writes it into a copy of the
-assembled build before `tour-webui.ps1` runs it, `assemble-webui.ps1` writes it only with `-TestBuild` and refuses it
+assembled build before `tour-webui.ps1` runs it, `smoke-gpui.ps1` runs its packaged feature checks on a marked
+hard-link copy (`New-GpuiTestCopy`) so the engine opens `ARDIA_REMOTE_DEBUGGING_PORT` while the shippable folder
+stays unmarked, `assemble-webui.ps1` writes it only with `-TestBuild` and refuses it
 with `-Shippable`, `make-installer.ps1` refuses a folder that holds it and `installer-check.ps1` fails when an install
 carries it. So a build installed from the alpha, or updated to by the
 app, ignores test keys. A VM script that tests an installed build with test keys writes the marker into the install
@@ -595,9 +616,9 @@ The Mac's numbers are the targets for Windows, measured from the first engine bu
 
 ## The Linux patches Windows takes (#4107)
 
-`series.py` still refuses a platform set (`linux,win`), and teaching it one moves every key, the Mac's included, so
-`series-win` names each patch with a `take` line instead: Windows applies that `linux` line at its own place in the
-shared series, as a `linux,win` line will. A `take` line changes nothing for the Mac or Linux. The Linux engine key
+Each of these patches' lines in `engine/patches/series` is `linux,win`: Windows applies it at its own place in the
+shared series (`series-win` named them with `take` lines until `series.py` read platform sets, 2026-12-07). A
+`linux,win` line changes nothing for the Mac. The Linux engine key
 does move, for the launch-config split, the widened and gated patches and the changed Linux layer sources
 (`c6e339147f82` on main, `eb14e4729781` here), so Linux needs a new engine; the macOS key is byte for byte
 `origin/main`'s. On the Windows tree (MSI, 2026-11-24) all 24 apply with `git apply`, no
@@ -606,14 +627,13 @@ fuzz, and `chromium-win-ardia-layer-calls-mac-only`, `-external-protocol-dialog`
 `mac` line `chromium-safe-storage-one-key-for-every-data-dir`). The 35 Chromium files they touch pass `clang-cl
 -fsyntax-only` with their targets' flags.
 
-Nothing changes for the React Native Windows shell. A taken hook is a null pointer (or a `false` flag) until the
-desktop host sets it, which only the WebUI shell will. Guards that would change behavior on their own stay
-`IS_LINUX`, so Windows compiles stock code there:
+Shared hooks start as null pointers or `false` flags until a host sets them. The normal Windows host registers
+the page agent's browser interface for watched tabs. Other hooks and guards vary by patch.
 
 | Patch | On Windows |
 | --- | --- |
 | `-private-links`, `-navigation-hold-hook`, `-devtools-open-tab`, `-pip-in-window`, `-web-store-uninstall`, `-media-player-pip`, `-geolocation`, `-document-close` (its GN deps) | guards widened to `IS_LINUX \|\| IS_WIN` (`is_linux \|\| is_win`); null hooks, so stock until set |
-| `-page-agent` | the browser-side binder and `ISOLATED_WORLD_ID_ARDIA_PAGE` widened; the renderer agent (`//ardia/linux:page_agent`) stays Linux until Windows builds it |
+| `-page-agent` | `//ardia/win:page_agent` uses the shared browser-side binder and `ISOLATED_WORLD_ID_ARDIA_PAGE` for links and theme sampling |
 | `-shell-above-input`, `-companion-browsers`, `-window-minimum-size`, `-page-prompts`, `-page-status`, `-wheel-zoom`, `-unhandled-key`, `-action-popup-hook`, `-thin-scroll-bars` | no guards: null hooks |
 | `-background-windows` | taken without its launch-config half, now `chromium-linux-launch-config.patch` (`linux`); its `--ardia-background` check stays Linux |
 | `-auto-pip` | hooks taken; the feature switches it adds in `BasicStartupComplete` stay Linux |

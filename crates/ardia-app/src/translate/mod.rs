@@ -575,6 +575,7 @@ struct PageDrain {
     target: String,
     progress: Rc<RefCell<Progress>>,
     on_progress: Option<Box<dyn Fn(usize, usize)>>,
+    screen: bool,
 }
 
 impl PageDrain {
@@ -600,6 +601,7 @@ impl DrainPort for PageDrain {
                     json!(self.token),
                     json!(drain::PACK_PASSAGES),
                     json!(max_chars),
+                    json!(self.screen),
                 ],
             )
         });
@@ -997,7 +999,7 @@ impl AppCoordinator {
             .tab(tab.as_str())
             .map(|t| t.url.clone());
         let translator = self.translator();
-        if !url.is_some_and(|url| translator.available() && !translatable_host(&url).is_empty()) {
+        if !url.is_some_and(|url| !translatable_host(&url).is_empty() && translator.available()) {
             self.set_translate_state(tab, TranslateState::default());
             return;
         }
@@ -1246,6 +1248,7 @@ impl AppCoordinator {
             target: target.to_owned(),
             progress: watch.progress,
             on_progress: Some(reporter),
+            screen: true,
         });
         drain::drain_passages(port).await
     }
@@ -1274,6 +1277,7 @@ impl AppCoordinator {
                 target,
                 progress: Rc::new(RefCell::new(Progress::default())),
                 on_progress: None,
+                screen: false,
             });
             if drain::drain_passages(port).await == Ok(true) {
                 continue;

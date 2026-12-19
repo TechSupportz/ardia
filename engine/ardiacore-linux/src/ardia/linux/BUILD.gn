@@ -32,6 +32,7 @@ action("page_script") {
 
 mojom("page_mojom") {
   sources = [ "mojom/page.mojom" ]
+  deps = [ "//third_party/blink/public/mojom/tokens" ]
 }
 
 source_set("page_agent") {
@@ -44,6 +45,7 @@ source_set("page_agent") {
     ":page_messages",
     ":page_mojom",
     ":page_script",
+    "//ardia/desktop/renderer",
     "//base",
     "//chrome/common",
     "//content/public/renderer",
@@ -124,7 +126,10 @@ source_set("page_messages") {
     "ac_linux_page_messages.h",
     "ac_linux_page_operations.h",
   ]
-  deps = [ "//base" ]
+  deps = [
+    "//ardia/desktop:policies",
+    "//base",
+  ]
 }
 
 source_set("linux") {
@@ -135,6 +140,10 @@ source_set("linux") {
     "ac_linux_app_host.cc",
     "ac_linux_app_host.h",
     "ac_linux_app_launch_policy.h",
+    "ac_linux_component_extension_policy.h",
+    "ac_linux_main_world_evaluation.cc",
+    "ac_linux_main_world_evaluation.h",
+    "ac_linux_main_world_evaluation_script.h",
     "ac_linux_auto_pip.h",
     "ac_linux_autofill_prompts.cc",
     "ac_linux_autofill_trigger.cc",
@@ -401,6 +410,7 @@ source_set("linux") {
     "//ardia/desktop",
     "//base",
     "//base:i18n",
+    "//chrome/app:command_ids",
     "//chrome/browser",
     "//chrome/browser:browser_process",
     "//chrome/browser/ardia",
@@ -448,6 +458,7 @@ source_set("linux") {
     "//components/content_settings/core/browser",
     "//components/content_settings/core/common",
     "//components/crash/core/common:crash_key",
+    "//components/crx_file",
     "//components/dbus",
     "//components/download/public/common:public",
     "//components/favicon/content",
@@ -471,6 +482,7 @@ source_set("linux") {
     "//components/performance_manager",
     "//components/permissions",
     "//components/policy/core/common:common_constants",
+    "//components/policy/core/common",
     "//components/prefs",
     "//components/device_reauth",
     "//components/qr_code_generator:bitmap_generator",

@@ -38,6 +38,8 @@ public final class PageViewModule: Module {
 
     Constant("obscuresInsets") { true }
 
+    Constant("softScrollEdges") { if #available(iOS 26.0, *) { return true }; return false }
+
     Constant("reportsDrawn") { true }
 
     Constant("reportsHosted") { true }
@@ -113,6 +115,10 @@ public final class PageViewModule: Module {
       try MainActor.assumeIsolated { try PhonePages.shared.require(pageID).stopLoading() }
     }.runOnQueue(.main)
 
+    AsyncFunction("visitDespiteCertificate") { (pageID: String, token: String) -> Bool in
+      try MainActor.assumeIsolated { try PhonePages.shared.require(pageID).visitDespiteCertificate(token: token) }
+    }.runOnQueue(.main)
+
     AsyncFunction("goBack") { (pageID: String) -> Bool in
       try MainActor.assumeIsolated {
         let page = try PhonePages.shared.require(pageID)
@@ -161,11 +167,9 @@ public final class PageViewModule: Module {
       }
     }.runOnQueue(.main)
 
-    AsyncFunction("setPageZoom") { (pageID: String, zoom: Double) -> Double in
+    AsyncFunction("setPageZoom") { (pageID: String, zoom: Double, url: String?, generation: Int?) -> Double? in
       try MainActor.assumeIsolated {
-        let page = try PhonePages.shared.require(pageID)
-        page.setPageZoom(zoom)
-        return page.pageZoom
+        try PhonePages.shared.require(pageID).setPageZoom(zoom, expectedURL: url, expectedGeneration: generation)
       }
     }.runOnQueue(.main)
 
@@ -478,9 +482,9 @@ public final class PageViewModule: Module {
         view.isPrivate = isPrivate == true
       }
 
-      Prop("parked") { (view: PageView, parked: Bool?) in
-        view.parked = parked == true
-      }
+      Prop("parked") { (view: PageView, parked: Bool?) in view.parked = parked == true }
+
+      Prop("primed") { (view: PageView, primed: Bool?) in view.primed = primed == true }
 
       Prop("savedState") { (view: PageView, savedState: String?) in
         view.savedState = savedState
@@ -502,6 +506,10 @@ public final class PageViewModule: Module {
         }
       }
 
+      Prop("fittedBottomInset") { (view: PageView, inset: Double?) in
+        view.setFittedBottomInset(max(CGFloat(inset ?? 0), 0))
+      }
+
       Prop("topClearance") { (view: PageView, clearance: Double?) in
         view.topClearance = max(CGFloat(clearance ?? 0), 0)
       }
@@ -519,7 +527,7 @@ public final class PageViewModule: Module {
       }
 
       Prop("swipeNavigation") { (view: PageView, mode: String?) in
-        view.swipeNavigation = mode.flatMap(PageGestures.Swipe.init(rawValue:)) ?? .anywhere
+        view.swipeNavigation = mode.flatMap(PageGestures.Swipe.init(rawValue:)) ?? .edges
       }
 
       Prop("closesOnSwipeBack") { (view: PageView, closes: Bool?) in

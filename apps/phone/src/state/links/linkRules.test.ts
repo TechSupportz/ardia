@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ALL_COVERS, coversToClose, heldAfterOnboarding, keptLinks, linkAction, opensLaunchTray, replayed, restoredLinks, type IncomingLink, type LinkState } from "./linkRules.ts";
+import { ALL_COVERS, coversToClose, heldAfterOnboarding, keptLinks, linkAction, opensLaunchTray, queueHeldLink, replayed, restoredLinks, type IncomingLink, type LinkState } from "./linkRules.ts";
 
 const kinds: Record<string, "open" | "private" | "archived"> = { t1: "open", p1: "private", a1: "archived" };
 const browsing: LinkState = { onboarding: false, syncEnabled: true, canSearchByVoice: false, sharesAsShare: false, tabKind: (id) => kinds[id] ?? null };
@@ -30,8 +30,9 @@ test("a link held through onboarding or kept across a failed start is no longer 
 test("every kind of link survives being kept across a failed start", () => {
   const everyKind: { [Kind in IncomingLink["kind"]]: Extract<IncomingLink, { kind: Kind }> } = {
     open: { kind: "open", url: "https://example.com/", source: "web" },
-    search: { kind: "search", query: "otters" },
-    voiceSearch: { kind: "voiceSearch" },
+    add: { kind: "add", url: "https://example.com/", title: "Example", key: "k1", space: "work", source: "share" },
+    search: { kind: "search", query: "otters", source: "intent" },
+    voiceSearch: { kind: "voiceSearch", source: "extension" },
     incognito: { kind: "incognito" },
     tab: { kind: "tab", id: "t1" },
     macTabs: { kind: "macTabs" },
@@ -42,16 +43,55 @@ test("every kind of link survives being kept across a failed start", () => {
   assert.deepEqual(restoredLinks(keptLinks(links)), links);
 });
 
-test("search, voice search and incognito open the tray, with the query filled when given", () => {
-  assert.deepEqual(linkAction({ kind: "search", query: "otters " }, browsing), { kind: "searchNow", query: "otters" });
-  assert.deepEqual(linkAction({ kind: "search", query: null }, browsing), { kind: "tray", query: "", incognito: false });
-  assert.deepEqual(linkAction({ kind: "voiceSearch" }, browsing), { kind: "tray", query: "", incognito: false });
-  assert.deepEqual(linkAction({ kind: "incognito" }, browsing), { kind: "tray", query: "", incognito: true });
+test("Ardia's own widgets, shortcuts and intents search, listen and go incognito right away", () => {
+  for (const source of ["extension", "shortcut", "intent"]) {
+    assert.deepEqual(linkAction({ kind: "search", query: "otters ", source }, browsing), { kind: "searchNow", query: "otters" });
+    assert.deepEqual(linkAction({ kind: "search", query: null, source }, browsing), { kind: "tray", query: "" });
+    assert.deepEqual(linkAction({ kind: "voiceSearch", source }, { ...browsing, canSearchByVoice: true }), { kind: "voice" });
+    assert.deepEqual(linkAction({ kind: "incognito", source }, browsing), { kind: "tray", query: "", incognito: true });
+  }
+  assert.deepEqual(linkAction({ kind: "voiceSearch", source: "shortcut" }, browsing), { kind: "tray", query: "" });
+  assert.deepEqual(linkAction({ kind: "voiceSearch", source: "shortcut" }, { ...browsing, onboarding: true, canSearchByVoice: true }), { kind: "hold" });
 });
 
-test("voice search opens the voice screen once the phone can recognise speech", () => {
-  assert.deepEqual(linkAction({ kind: "voiceSearch" }, { ...browsing, canSearchByVoice: true }), { kind: "voice" });
-  assert.deepEqual(linkAction({ kind: "voiceSearch" }, { ...browsing, onboarding: true, canSearchByVoice: true }), { kind: "hold" });
+test("text someone shared to Ardia is searched right away, as they asked", () => {
+  assert.deepEqual(linkAction({ kind: "search", query: "otters", source: "share" }, browsing), { kind: "searchNow", query: "otters" });
+});
+
+test("an ardia link from a web page or another app never starts the microphone, runs a search or switches to incognito", () => {
+  const canListen = { ...browsing, canSearchByVoice: true, incognito: true };
+  for (const source of ["system", "web", "held", "handoff", "share-forged", undefined]) {
+    assert.deepEqual(linkAction({ kind: "voiceSearch", source }, canListen), { kind: "tray", query: "" });
+    assert.deepEqual(linkAction({ kind: "search", query: "buy now", source }, canListen), { kind: "tray", query: "buy now" });
+    assert.deepEqual(linkAction({ kind: "incognito", source }, canListen), { kind: "tray", query: "" });
+  }
+});
+
+test("replay keeps verified shortcut provenance without giving it to unsigned links", () => {
+  const onboarding = { ...browsing, onboarding: true, incognito: true };
+  for (const source of ["shortcut", "system", "held"] as const) {
+    const link = { kind: "incognito", source } as const;
+    assert.deepEqual(linkAction(link, onboarding), { kind: "hold" });
+    const [restored] = restoredLinks(keptLinks([link]));
+    const action = linkAction(replayed(restored!), { ...onboarding, onboarding: false });
+    assert.deepEqual(action, source === "shortcut" ? { kind: "tray", query: "", incognito: true } : { kind: "tray", query: "" });
+  }
+  for (const id of ["t1", "a1", "p1"]) {
+    assert.deepEqual(linkAction({ kind: "tab", id, source: "system" }, { ...browsing, incognito: true }), { kind: "none" });
+  }
+});
+
+test("a query is cut to a sane length and loses control characters before it reaches the search engine", () => {
+  const long = linkAction({ kind: "search", query: "a".repeat(10_000), source: "intent" }, browsing);
+  assert.deepEqual(long, { kind: "searchNow", query: "a".repeat(2048) });
+  assert.deepEqual(linkAction({ kind: "search", query: "red\npandas", source: "intent" }, browsing), { kind: "searchNow", query: "red pandas" });
+});
+
+test("an over-long or malformed address, tab or download id is ignored", () => {
+  assert.deepEqual(linkAction({ kind: "open", url: `https://example.com/${"a".repeat(40_000)}`, source: "web" }, browsing), { kind: "none" });
+  assert.deepEqual(linkAction({ kind: "open", url: "https://example.com/\r\nx", source: "web" }, browsing), { kind: "none" });
+  assert.deepEqual(linkAction({ kind: "tab", id: "t".repeat(500) }, browsing), { kind: "none" });
+  assert.deepEqual(linkAction({ kind: "downloadFile", id: "" }, browsing), { kind: "none" });
 });
 
 test("a tab link switches to that tab when it is still open", () => {
@@ -82,6 +122,15 @@ test("while onboarding is up a link waits, except the inbox, and only the last o
   assert.deepEqual(heldAfterOnboarding([]), []);
 });
 
+test("during onboarding a deliberate second Share Open of the first page replaces the intervening page", () => {
+  const first: IncomingLink = { kind: "open", url: "https://example.com/first", source: "share" };
+  const second: IncomingLink = { kind: "open", url: "https://example.com/second", source: "share" };
+  const latest = { ...first };
+  const held = heldAfterOnboarding([first, second, latest].reduce<IncomingLink[]>(queueHeldLink, []));
+  assert.equal(held.length, 1);
+  assert.equal(held[0], latest);
+});
+
 test("a link waiting at the end of onboarding is what shows, not the launch tray", () => {
   assert.equal(opensLaunchTray(true, []), true);
   assert.equal(opensLaunchTray(false, []), false);
@@ -102,8 +151,8 @@ test("a link never lands behind History, Bookmarks or Downloads: a page, a tab, 
     linkAction({ kind: "open", url: "https://example.com" }, browsing),
     linkAction({ kind: "tab", id: "t1" }, browsing),
     linkAction({ kind: "search", query: null }, browsing),
-    linkAction({ kind: "search", query: "otters" }, browsing),
-    linkAction({ kind: "voiceSearch" }, { ...browsing, canSearchByVoice: true }),
+    linkAction({ kind: "search", query: "otters", source: "intent" }, browsing),
+    linkAction({ kind: "voiceSearch", source: "extension" }, { ...browsing, canSearchByVoice: true }),
   ];
   for (const action of closing) assert.ok(coversToClose(action).includes("library"), action.kind);
   assert.ok(!coversToClose(linkAction({ kind: "open", url: "https://example.com" }, { ...browsing, onboarding: true })).includes("library"));
@@ -112,15 +161,15 @@ test("a link never lands behind History, Bookmarks or Downloads: a page, a tab, 
 test("an empty search link keeps the tray it reopens, voice keeps its screen, and links that do nothing close nothing", () => {
   assert.ok(!coversToClose(linkAction({ kind: "search", query: null }, browsing)).includes("tray"));
   assert.ok(coversToClose(linkAction({ kind: "search", query: null }, browsing)).includes("voice"));
-  assert.ok(coversToClose(linkAction({ kind: "search", query: "otters" }, browsing)).includes("tray"));
-  assert.ok(!coversToClose(linkAction({ kind: "voiceSearch" }, { ...browsing, canSearchByVoice: true })).includes("voice"));
+  assert.ok(coversToClose(linkAction({ kind: "search", query: "otters", source: "intent" }, browsing)).includes("tray"));
+  assert.ok(!coversToClose(linkAction({ kind: "voiceSearch", source: "extension" }, { ...browsing, canSearchByVoice: true })).includes("voice"));
   assert.deepEqual(coversToClose(linkAction({ kind: "tab", id: "gone" }, browsing)), []);
   assert.deepEqual(coversToClose(linkAction({ kind: "macTabs" }, { ...browsing, onboarding: true })), []);
   assert.deepEqual(coversToClose(linkAction({ kind: "inbox" }, browsing)), []);
 });
 
-test("words from a link search at once, a page shared on iPhone keeps the share origin, and a tab link restores an archived tab but never opens a private one", () => {
-  assert.deepEqual(linkAction({ kind: "search", query: "   " }, browsing), { kind: "tray", query: "", incognito: false });
+test("a blank search link opens an empty tray, a page shared on iPhone keeps the share origin, and a tab link restores an archived tab but never opens a private one", () => {
+  assert.deepEqual(linkAction({ kind: "search", query: "   " }, browsing), { kind: "tray", query: "" });
   assert.deepEqual(linkAction({ kind: "open", url: "https://example.com/", source: "share" }, { ...browsing, sharesAsShare: true }), { kind: "openUrl", url: "https://example.com/", origin: "share", fromAnotherApp: true });
   assert.deepEqual(linkAction({ kind: "open", url: "https://example.com/", source: "share" }, browsing), { kind: "openUrl", url: "https://example.com/", origin: "link", fromAnotherApp: true });
   assert.deepEqual(linkAction({ kind: "tab", id: "a1" }, browsing), { kind: "restoreTab", id: "a1" });
@@ -128,7 +177,7 @@ test("words from a link search at once, a page shared on iPhone keeps the share 
 });
 
 test("a voice link keeps the tray under the voice screen, so Cancel lands on it", () => {
-  const covers = coversToClose(linkAction({ kind: "voiceSearch" }, { ...browsing, canSearchByVoice: true }));
+  const covers = coversToClose(linkAction({ kind: "voiceSearch", source: "extension" }, { ...browsing, canSearchByVoice: true }));
   assert.ok(!covers.includes("tray") && !covers.includes("voice"));
   assert.deepEqual(coversToClose({ kind: "searchNow", query: "otters" }), ALL_COVERS);
 });
@@ -151,4 +200,18 @@ test("links kept across launches come back as they were, at most ten, newest kep
   assert.deepEqual(restoredLinks("{"), []);
   const many = Array.from({ length: 14 }, (_, i) => ({ kind: "open", url: `https://example.com/${i}`, source: "web" }));
   assert.deepEqual(restoredLinks(keptLinks(many as never)).map((link) => (link as { url: string }).url), many.slice(4).map((link) => link.url));
+});
+
+test("onboarding replays every distinct Share Add in FIFO order and keeps the last ordinary link", () => {
+  const one = { kind: "add", url: "https://example.com/one", title: "One", key: "one", source: "share" } as const;
+  const two = { kind: "add", url: "https://example.com/two", title: "Two", key: "two", space: "work", source: "share" } as const;
+  const oneMore = { ...one, key: "one-more" };
+  const early = { kind: "open", url: "https://example.com/early" } as const;
+  const last = { kind: "open", url: "https://example.com/last" } as const;
+  const incoming = [one, early, two, one, oneMore, last];
+  for (const link of incoming) assert.deepEqual(linkAction(link, { ...browsing, onboarding: true }), { kind: "hold" });
+  const delivered = heldAfterOnboarding(incoming.reduce<IncomingLink[]>(queueHeldLink, []));
+  assert.deepEqual(delivered, [one, two, oneMore, last]);
+  assert.deepEqual(delivered.map((link) => linkAction(replayed(link), browsing).kind), ["addTab", "addTab", "addTab", "openUrl"]);
+  assert.equal(opensLaunchTray(true, [one, two]), false);
 });

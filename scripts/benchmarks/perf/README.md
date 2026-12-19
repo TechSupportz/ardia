@@ -4,6 +4,23 @@ How to measure Ardia and gate a release on it. Every script prints its flags wit
 documents the same flags, so you don't need to read the rest of a script to run it. Results from past
 comparisons: [0.2.19 → 0.2.20](0.2.19-to-0.2.20.md), [0.2.22 → 0.2.23](0.2.22-to-0.2.23.md), [0.2.23 → 0.2.24](0.2.23-to-0.2.24.md), [0.2.24 → 0.2.25](0.2.24-to-0.2.25.md), [0.2.25 → 0.2.26](0.2.25-to-0.2.26.md), [0.2.26 → 0.2.27](0.2.26-to-0.2.27.md).
 
+## Core Browser Vitals
+
+Run from the repository root on a quiet machine. Each browser gets a fresh profile per round, copied from its own prepared profile. Ardia launches in background mode. Use a dedicated desktop for rivals as they may activate. Linux needs a graphical session (Xvfb works in a container) and uses xdotool for native X11 window timing.
+
+```sh
+node scripts/benchmarks/desktop/vitals.mjs --dry-run
+node scripts/benchmarks/desktop/vitals.mjs --out target/vitals
+node scripts/benchmarks/desktop/vitals.mjs --browser ardia-control=/path/to/Control.app --browser ardia-next=/path/to/Candidate.app
+node scripts/benchmarks/desktop/vitals.mjs --mode release --suite /path/to/Speedometer
+```
+
+Dev runs three rotated rounds. Each round measures launch, page and window actions, scrolling, memory and one quiet 20-tab interval (20 s settle, 30 s idle). Release adds installed rivals. Pass a local Speedometer 3.1 checkout with `--suite` in release or `--include-web --suite` in dev. The existing macOS `xbench.mjs run --fast` keeps the older fixture and uses one 20-tab idle interval. Use separate output directories for fast and full runs.
+
+Read `vitals.md` for medians and paired changes relative to the first browser, and `vitals.json` for raw samples. Each 95% interval resamples paired round deltas 2,000 times. Incomplete pairs, a single pair or an interval spanning zero yield NOISE. An invalid close retains its footprint and counts for diagnosis, contributes nothing to the close median and causes exit 2. A valid close requires the original visible page in a single window.
+
+Scroll gaps use animation callbacks at the page's measured cadence. Command bar timing measures focus transfer plus two page frames. Unavailable metrics show a dash. The fixture records which local mock ad and analytics scripts executed with each browser's default blockers. Compare memory and wakeups on the same platform. Linux uses PSS and scheduler switches as a wakeups proxy. If sandboxing blocks PSS, the affected checkpoint uses VmRSS across browsers and rounds. Shared pages can then count more than once. Missing process memory excludes that snapshot from scoring. macOS uses physical footprint and rusage and can report billed power with `--power`.
+
 ## Files
 
 Current desktop benchmarks live in `scripts/benchmarks/desktop/`. The table also documents retired React Native tools for reproducing historical results. Their source is in the legacy desktop snapshot.
@@ -12,7 +29,7 @@ Current desktop benchmarks live in `scripts/benchmarks/desktop/`. The table also
 |---|---|---|
 | `native-bench.mjs` | native | Launch, idle CPU and wakeups, memory, tab and window latency, throttling, on a Release app in hidden instances. Its header maps every section and output row to the function that measures it. |
 | `byte-ledger.mjs` | native | IP bytes sent and received by a fresh hidden GPUI instance during desktop startup or startup with one HTTPS page. See [Desktop network bytes](#desktop-network-bytes). |
-| `native-summary.mjs`, `gate-verdict.mjs`, `gate.sh` | native | The rows native-bench prints, the release gate's pooled verdict over its rounds, and the script that runs the whole gate under one perflab lock (below). |
+| `native-summary.mjs`, `gate-verdict.mjs`, `stable-gate.sh` | native | The rows native-bench prints, the release gate's pooled verdict over its rounds, and the script that runs the whole GPUI stable gate under one perflab lock (below; the React Native era's `gate.sh` is on `release/legacy-desktop`). |
 | `bench-sweep.mjs` | native, JS | Stops the app instances a gate's jobs launched with `open` (outside every process group, so no signal to a bench reaches them), found only by `ARDIA_DATA_DIR` or `HOME` in their environment naming a path inside the gate's own folders, never by executable or pid. The owner's Ardia never matches. |
 | `template-cache.mjs`, `template-state.mjs`, `ubo-cache.mjs` | native, cross-browser | The data folder every run copies: what a finished one must hold (uBO's saved engine, the startup components), and the cache that keeps it between rounds and gates, keyed by the app's build and code, uBO's version, the bench bundle and the page port. |
 | `acperf.swift` | native | Process probes (rusage, phys_footprint, window on screen, quit) and `postkeys` (real key events posted to one pid with `CGEventPostToPid`), built on demand with swiftc. |
@@ -134,6 +151,16 @@ The previous stable release is the control and the new release candidate is the 
 row is the same or better. Only stable releases are gated, and only against stable: a nightly is never a control, so
 the control stays `dist/<previous stable>/export/Ardia.app` however many nightlies shipped in between.
 
+The GPUI app's stable gate is one command, `scripts/benchmarks/desktop/stable-gate.sh <candidate .app, .dmg or .zip>`
+(`--help` lists its options and exit codes; `.claude/skills/release/SKILL.md` › 4b). Under one perflab lock it
+downloads the newest published stable below the candidate as the control (or takes `--previous`/`--control`), prepares
+ad-hoc signed copies of both, runs `--rounds` (default 2) interleaved rounds of `native-bench --prepared --only
+launch,session,windows --launch-runs 6 --runs 2` and reads them with `gate-verdict.mjs`. It refuses a nightly on either
+side and a candidate that isn't the GPUI app. A React Native control (0.2.50, the first GPUI stable's) still needs its
+own bench bundle (step 2, `--control-bundle`); a GPUI control takes none. The steps below are how the React Native
+era's `gate.sh` ran the same gate; it, `smoke.sh` and `ratchet.mjs` now live on `release/legacy-desktop`, and steps 2,
+3 and the template cache still describe what native-bench does under `stable-gate.sh`.
+
 1. **Build the candidate with `scripts/release.sh <v> --rc`.** That gives you `dist/<v>-rc/export/Ardia.app`.
    A local Release build is a different app: it's unstripped (about 18 MB against 8.9 MB) and has no secure
    timestamp or notarization ticket, so its launch numbers don't stand for what ships.
@@ -155,11 +182,11 @@ the control stays `dist/<previous stable>/export/Ardia.app` however many nightli
    by run, putting the control first on even runs, so both see the same machine. Don't run the apps as two
    separate jobs. The 0.2.22 gate ran 0.2.21 and the RC 15 minutes apart and chased a launch "regression" that
    was only drift. For js-bench, alternate `run --runs 1 --append 1` between the two labels, in a fresh `--out`.
-4. **Hold one lock for all of it.** `gate.sh` (below) runs the whole gate as one command under `locked perflab`, so
+4. **Hold one lock for all of it.** `stable-gate.sh` (and `gate.sh` before it) runs the whole gate as one command under `locked perflab`, so
    no other agent's timing shares the Mac, nothing is left holding the lock after a ^C or a timeout, and it stops at
    once when the lock is busy past `GATE_LOCK_WAIT` seconds (default 3600). `--only prepare` builds the
    bench bundle, copies and signs both apps and makes both template data folders. None of that is a timing, so inside
-   the lock it runs beside `smoke.sh` and `ratchet.mjs` (`.claude/skills/release/SKILL.md` › 4). The timed rounds then
+   the lock `gate.sh` ran it beside `smoke.sh` and `ratchet.mjs`; `stable-gate.sh` runs it alone. The timed rounds then
    run the prepared copies with `--prepared`.
    - Templates are cached in `dist/<v>/bench/templates/` (`<out>/.templates/` for an app outside `dist`), keyed by
      the app's version, build and code signature hash, its bundled uBO, the bench bundle and the page port
@@ -247,12 +274,11 @@ the control stays `dist/<previous stable>/export/Ardia.app` however many nightli
      `prepared.json`), copy them to the bench Mac and run the rounds with `--prepared`.
 
 ```sh
-scripts/release.sh 0.2.49 --rc
-apps/browser/scripts/perf/gate.sh 0.2.49 0.2.48 --out <your scratch dir>/gate   # exit: the verdict, or the step that failed
-scripts/agent/unregister-builds
+scripts/release.sh 0.2.52 --rc
+scripts/benchmarks/desktop/stable-gate.sh dist/0.2.52-rc/export/Ardia.app --out <your scratch dir>/sg   # exit: the verdict, or the step that failed
 ```
 
-`gate.sh --help` lists what it runs: `smoke.sh`, `ratchet.mjs run --own` and `native-bench --only prepare` side by
+On `release/legacy-desktop`, `gate.sh --help` lists what it runs: `smoke.sh`, `ratchet.mjs run --own` and `native-bench --only prepare` side by
 side, then two rounds (`native-bench --prepared --only launch,session,windows --launch-runs 6 --runs 2`, each in a new
 `mktemp -d` folder), then `gate-verdict.mjs` on both. On a pass it keeps the candidate's bench bundle as
 `dist/<v>/bench/main.jsbundle` (step 2: the next gate's `--control-bundle`, its default) before you delete the out dir.
@@ -263,8 +289,10 @@ those is the lock's own 75-77, so a failed step is never retried or reported as 
 its process group stops every job it started (INT, then TERM, then KILL), then stops the app instances its jobs launched, and the lock stays held until all of them have exited. Jobs run with
 `TMPDIR` set to a scratch folder of the run's own (`/tmp/ac-gate.XXXXXX`, which also holds the ratchet's report in
 `ac-ratchet/`), and the benches keep their data in `<out>/prep` and each round's folder, so every instance they launch
-has `ARDIA_DATA_DIR` or `HOME` inside one of those. `bench-sweep.mjs` stops exactly those: it reads each process's
-environment just before each SIGTERM and SIGKILL and never matches on executable or pid. When some still run, the
+has `ARDIA_DATA_DIR` or `HOME` inside one of those. `bench-sweep.mjs` checks those markers again before each SIGTERM
+and SIGKILL. It reads the environment from `/proc` on Linux and via `python3` and `KERN_PROCARGS2` on macOS.
+Both preserve spaces in folder names. A process can disappear between checks. If the macOS helper fails or the
+entire scan yields no readable environments, `bench-sweep.mjs` reports the error and exits 1. When some still run, the
 gate exits 71, whatever the verdict. Each run's bookkeeping folder, `<out>/.run.XXXXXX` (the worker's pid, each job's
 group marker, the marker folders), is removed at the end unless cleanup failed, and a second gate on the same `--out`
 touches nothing of a running one before it holds the lock. A round also records each side's build identity and the
@@ -326,7 +354,7 @@ times, swipes between the two profiles 6 times on the sidebar and opens 4 new wi
 | launch → window shown with its content | as in the stable gate (acmark) |
 | tab switch → shown | `activate_tab` → the page visible and 2 frames drawn, median of 8 |
 | idle wakeups 1 tab, browser | the browser process's wakeups/s over the 20 s idle window |
-| profile swipe → main-thread turn p99 | the main thread's run-loop turns that start inside the 700 ms after each of the 6 swipes (acmark `AC_BENCH_TURNS`, dumped on SIGUSR1), read as a p99 over the 252 frames 60 Hz would draw in those windows: the 3rd slowest turn. A hidden window never presents a frame, so the profiler's frame times stay empty in a bench instance; each frame's work runs inside a turn, so its turns stand for its frames. The denominator is the nominal frame count, not the turn count, because an app that also turns over idly (an idle redraw loop) adds many tiny turns that would pull a plain p99 down and make the build that removes them look worse. A round where a swipe didn't switch the profile is invalid |
+| profile swipe → main-thread turn p99 | Main-thread turns starting within 700 ms of each successful swipe. The gate takes the slowest 1% rank rounded up over the smaller of the measured turn count and the expected frame count at the detected display rate. This limits dilution from idle turns. Six complete windows with enough turns use rank 3 at 60 Hz and rank 6 at 120 Hz. The summary also shows p99 over every measured turn. A missed profile switch invalidates the round. |
 | new window → on screen | `open_url` routed into a new window → the window on screen, median of 4 |
 
 Two more rows come from an `energy` run per side, with a visible window (launched with `open -g` and no background
@@ -489,8 +517,8 @@ again shows up here at once: `switchTabs.subNotified` grows by the row count per
 
 ### In the release gate
 
-Step 4b of the release skill: `ratchet.mjs run --own --app dist/<v>-rc/export/Ardia.app` must print `ratchet: ok` before
-publishing. Counts need no perflab lock (they aren't timings), but run it on a Mac that isn't busy with someone's timing
+On `release/legacy-desktop`, for a React Native release: `ratchet.mjs run --own --app dist/<v>-rc/export/Ardia.app`
+must print `ratchet: ok` before publishing (the GPUI app runs no JavaScript, so `main` has no ratchet step). Counts need no perflab lock (they aren't timings), but run it on a Mac that isn't busy with someone's timing
 run. After a release that cut counts, `ratchet.mjs lower` and commit.
 
 ### Node instruction counts
@@ -643,6 +671,7 @@ flick, real scroll events with phases and momentum.
 | Row | Measures |
 |---|---|
 | frames delivered | Display-link ticks in the window; the screen asked for window / refresh interval of them |
+| dropped | Missed display-link intervals, calculated from each gap and the measured refresh period. A gap of three periods contributes two. |
 | ticks over 8.33 ms / over 16.7 ms | Ticks that came more than 8.33 (16.7) + 2 ms after the one before: a 120 Hz (60 Hz) frame the main thread did not deliver. On a 60 Hz screen every tick is over 8.33: read that column only when the rate row says 120. |
 | refresh intervals skipped (results.json) | Σ round(gap / refresh) − 1 over the window's gaps |
 | worst frame | The longest gap between two ticks |
@@ -908,7 +937,12 @@ mostly a coincidence: the 0.2.48 rise came from the sign-in carry's whole-jar `N
 run on the main thread right after the same tab changes that schedule a save.
 
 `app_freeze` (sharing on, and only for a freeze whose consent epoch at its start is still current): `freeze_thread`,
-`freeze_duration` (400ms_1s … over_30s), `freeze_ms`, `input_wait_ms`, `gc_ms`, `gc_count`, `heap_mb_floor`,
+`freeze_duration` (400ms_1s … over_30s), `freeze_ms`, `freeze_ongoing` (true on the report the watchdog sends while
+the main thread is still stuck 10 s in, persisted and flushed at once so a hang that is force quit still arrives on the
+next launch; at most 2 a session, apart from the 5 below; false on the report sent when a freeze ends, which a freeze
+that was reported live still sends if it does end, so count `freeze_ongoing` = false for finished freezes, as the
+dashboard's freeze count, freeze length and daily freezes do; its Freezes card keeps both, to show where a hang that
+never ended was stuck), `input_wait_ms`, `gc_ms`, `gc_count`, `heap_mb_floor`,
 `activity`, `js_activity` (main-thread freezes: the JS-only job alongside), `tabs_floor`, `windows`, `sync_on`, `layout`, `action_in_flight` (the journeys' pending new tab, switch,
 navigation or launch), `memory_pressure`, `thermal`, `on_battery`, `uptime`, `signature` (`sig_` and the FNV-1a, in hex, of the top three frames
 from our own images), `samples`, `freeze_frames`/`freeze_images` in the crash reports' shape, and `freeze_system_cache` (the

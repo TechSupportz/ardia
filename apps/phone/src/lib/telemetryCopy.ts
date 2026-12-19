@@ -56,7 +56,7 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["color_choice"],
       },
       {
-        text: "With each launch, where this phone lets you change it, which of Ardia’s app icons you chose in Appearance, such as Plum or Plum, Minimal",
+        text: "With each launch, where this phone lets you change it, which of Ardia’s app icons you chose in Appearance, such as Plum or Plum, Paint",
         fields: ["setting_app_icon"],
       },
       {
@@ -120,12 +120,43 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["perf_search_open", "open_ms", "perf_search_suggest", "local_ms", "remote_ms"],
       },
       {
-        text: "At most once a day, for the last day you used Ardia before today: how many tabs you opened, searches you made, pages you pinned to your Mac, tabs you sent to another device, pages whose page process ended, links from other apps Ardia gave up on because they took too long, and pages that reloaded by themselves when the phone came back online, failure screens taken down over a page whose load was never reported, how often the tab switcher opened before a page’s picture was ready, how often a tap on the tabs button had to copy the page right then because its picture wasn’t up to date, how often you opened a card while the tab switcher was still settling, how often you searched your tabs, how often you picked a space from its menu, how many tabs you moved to another space, how many pages you printed, how many you translated, how often a pinned site took you back to its tab after the page had moved on, how often + opened search on a new tab and how often you opened one of your space’s pinned sites from the tiles above it, how often you showed the tab switcher as a grid, how often you opened the tab switcher by swiping up on the bottom bar instead of tapping its tabs button, how often a back swipe closed a tab or a forward swipe reopened one, how often Back on a link another app had just opened closed its tab and put Ardia in the background, how often Archive or History took more than 0.4 seconds to show its list, how often Settings had to be built as it opened instead of waiting ready, on Android, how often you scrolled far enough in them to show older days, how often you swiped a long address in the search field to read the rest of it, how often you swiped up on the bottom bar and let go early so the page came back, how often you switched tabs by swiping the bottom bar sideways, whether the one-time hint about that swipe was shown on Android, how often the page stalled for more than a twentieth of a second while it shrank into the tab switcher, how often the bottom bar folded away as a page scrolled, and how often you opened a menu or a confirmation, counted apart for the phone’s own menus and the ones Ardia draws, never while browsing privately. Counts only, never which",
+        text: "At most once a day, for the last day you used Ardia before today: how many tabs you opened, searches you made, pages you pinned to your Mac, tabs you sent to another device, pages whose page process ended, links from other apps Ardia gave up on because they took too long, and pages that reloaded by themselves when the phone came back online, failure screens taken down over a page whose load was never reported, how often the tab switcher opened before a page’s picture was ready, how often a tap on the tabs button had to copy the page right then because its picture wasn’t up to date, how often you opened a card while the tab switcher was still settling, how often you searched your tabs, how often you swiped to change spaces, how often you picked a space from its menu, how many tabs you moved to another space, how many pages you printed, how many you translated, how often a pinned site took you back to its tab after the page had moved on, how often + opened search on a new tab and how often you opened one of your space’s pinned sites from the tiles above it, how often you showed the tab switcher as a grid, how often you opened the tab switcher by swiping up on the bottom bar instead of tapping its tabs button, how often a back swipe closed a tab or a forward swipe reopened one, how often Back on a link another app had just opened closed its tab and put Ardia in the background, how often Archive or History took more than 0.4 seconds to show its list, how often Settings had to be built as it opened instead of waiting ready, on Android, how often you scrolled far enough in them to show older days, how often you swiped a long address in the search field to read the rest of it, how often you swiped up on the bottom bar and let go early so the page came back, how often you switched tabs by swiping the bottom bar sideways, whether the one-time hint about that swipe was shown on Android, how often the page stalled for more than a twentieth of a second while it shrank into the tab switcher, how often the bottom bar folded away as a page scrolled, and how often you opened a menu or a confirmation, counted apart for the phone’s own menus and the ones Ardia draws, never while browsing privately. Counts only, never which",
         fields: ["usage_counts", "tabs_opened", "searches", "pins_to_mac", "tabs_sent", "page_processes_gone", "links_given_up", "pages_reloaded_online", "failure_screens_unstuck", "find_opened_system", "find_opened_bar", "find_closed_bar", "spaces_swiped", "tray_hidden_rows_opened", "deck_pictures_late", "deck_pictures_at_press", "deck_opens_while_landing", "bar_taps_unanswered", "tray_back_swiped", "search_tabs_opened", "spaces_picked", "tabs_moved_to_space", "pages_printed", "pages_translated", "pinned_tabs_refound", "site_permissions_revoked", "card_opens_waited", "native_menus_opened", "drawn_menus_opened", "library_opened", "deck_grid_shown", "landscape_shown", "duo_layout_shown", "list_sheets_late", "settings_opened_cold", "list_pages_added", "search_reveals_late", "address_field_scrolled", "deck_bar_swipes", "tabs_swiped_closed", "tabs_swiped_reopened", "tabs_returned_to_app", "page_menu_tapped_away", "new_tab_search_opened", "new_tab_pins_opened", "deck_incognito_switches", "deck_bar_swipes_returned", "tabs_bar_swiped", "tab_swipe_hints_shown", "deck_pulls_hitched", "bottom_bar_collapses"],
+      },
+      {
+        text: "Once per launch with sharing on: counts of moves into private storage, database schema updates, copies set aside, fresh databases opened after corruption, databases left untouched because a newer Ardia wrote them, and databases that could not be opened. Counts only, without file names or paths. Private browsing and demo sessions are excluded",
+        fields: ["database_open", "location_migrations", "schema_migrations", "quarantines", "recovered", "newer", "unreadable"],
+      },
+      {
+        text: "In the same daily counts, how many system links Ardia declined after receiving them, and how many unsigned Ardia links it received. Counts only, without addresses or search text. Private browsing and demo sessions are excluded",
+        fields: ["system_links_rejected", "system_links_untrusted"],
+      },
+      {
+        text: "In the same daily counts on iPhone: how many Share to Mac sends sync published, how often a send needed a retry, how many sends expired, and how many reached a delivery error that Ardia could report. Counts only, without links, titles, device names, Space names, or other text. Private browsing and demo mode are excluded",
+        fields: ["share_sends_delivered", "share_sends_retried", "share_sends_expired", "share_sends_failed"],
+        os: "ios",
+      },
+      {
+        text: "In the same daily counts, on iPhone, how many pages Ardia added through Add to iPhone or opened through Open in Ardia from the share sheet. Private browsing and demo sessions are excluded. Counts only, without addresses or titles",
+        fields: ["share_adds_ingested", "share_opens_ingested"],
+        os: "ios",
+      },
+      {
+        text: "In the same daily counts: how often Undo restored tabs after Close All, and how often Undo moved a tab back to its previous space. Counts only, never which tabs or spaces, and never while browsing privately",
+        fields: ["close_all_undone", "move_to_space_undone"],
+      },
+      {
+        text: "In the same daily counts, how often a touch finished the zoom early after you opened a tab from the tab switcher. A count only, without the tab, page or touch location. Private browsing is excluded",
+        fields: ["deck_opens_finished_by_touch"],
       },
       {
         text: "In the same daily counts, how often you connected Google Drive sync, how often Ardia lost access, and how many records exceeded the sync size limit",
         fields: ["sync_drive_connected", "sync_drive_access_lost", "sync_drive_oversized_records"],
+      },
+      {
+        text: "In the same daily counts on Android: how often an accessibility action invoked a touch-and-hold menu on a gesture control. A count only, never which control, its label or the page, and never while browsing privately",
+        fields: ["accessibility_longpress_actions"],
+        os: "android",
       },
       {
         text: "With the same daily counts: whether pages in Ardia are set up to use passkeys on this phone, which on Android means its Android System WebView lets Ardia hand a page’s passkey request on. It doesn’t say whether your password manager accepts it. Yes or no only, never which site or which passkey",
@@ -190,6 +221,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["history_rereads"],
       },
       {
+        text: "In the same daily counts: how often the History list could not load results. A count only, never what you visited or searched for, and never while browsing privately",
+        fields: ["history_load_failures"],
+      },
+      {
         text: "In the same daily counts, on Android with Material You: how often the tab switcher offered its Archive suggestion again when you came back from your Incognito tabs. Counts only",
         fields: ["archive_card_reoffers"],
       },
@@ -246,6 +281,15 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["page_swipes_overlapped"],
       },
       {
+        text: "In the same daily counts, on iPhone: how often you chained a swipe back or forward on a page while the last swipe was still settling or its preview was still visible, never while browsing privately. Counts only, never which page or direction",
+        fields: ["page_swipes_chained"],
+        os: "ios",
+      },
+      {
+        text: "In the same daily counts, on Android: how often a sideways drag on a page was left to the system because it started in a system back gesture strip, never while browsing privately. Counts only, never which page, where you touched or which direction you swiped",
+        fields: ["page_swipes_system_back_yielded"],
+      },
+      {
         text: "In the same daily counts, on Android: how often a system screenshot’s Capture more scrolled a page for a longer picture, and whether that ended with every part drawn, was cut short, or couldn’t draw the page, never while browsing privately. Counts only, never which page or what it showed",
         fields: ["scroll_capture_started", "scroll_capture_ended_complete", "scroll_capture_ended_cancelled", "scroll_capture_failed"],
       },
@@ -270,6 +314,16 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["pull_refresh_timeouts"],
       },
       {
+        text: "In the same daily counts, on iPhone: how often a pull to refresh ended after two seconds because no reload started. Counts only, never which page, and never while browsing privately",
+        fields: ["pull_refresh_start_timeouts"],
+        os: "ios",
+      },
+      {
+        text: "In the same daily counts, on iPhone: how often a page entered full screen for an element. Counts only, never which page or element, and never while browsing privately",
+        fields: ["page_element_fullscreen_entered"],
+        os: "ios",
+      },
+      {
         text: "In the same daily counts, on iPhone: how often you left Ardia while a web video was in Picture in Picture or full screen, and how often it was still playing 5 seconds later with Ardia in the background. Counts only, never which video or page, and never while browsing privately",
         fields: ["web_videos_floated", "web_videos_kept_playing"],
         os: "ios",
@@ -278,6 +332,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         text: "In the same daily counts, on Android: how often a web video went into Picture in Picture, how often it floated by itself as you left Ardia or Android didn’t float it, and how often expanding its window brought you back to its tab. Counts only, never which video or page, and never while browsing privately",
         fields: ["web_videos_floated", "auto_pip_started", "auto_pip_refused", "pip_returned_to_tab"],
         os: "android",
+      },
+      {
+        text: "In the same daily counts: how often full-screen video gestures became available, how many brightness, volume, seek or double-tap skip gestures you completed, and how often you used Ardia’s full-screen video controls. Counts only, never which video or page, playback positions, brightness or volume levels, and never while browsing privately",
+        fields: ["video_assistant_opened", "video_assistant_gestures", "video_assistant_controls"],
       },
       {
         text: "In the same daily counts: how often the mini player appeared for a tab playing off screen (once each time something starts playing), and how often you tapped it to go back to the tab, closed it or used its buttons. Counts only, never which video, song or page, and never while browsing privately",
@@ -330,6 +388,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["bar_matches_page_turned_on", "bar_matches_page_turned_off"],
       },
       {
+        text: "In the same daily counts: how often you changed Bar Tint (Whole Bar, New Tab Button or None), turned Tint New Tab Menu on or off in Settings › Appearance, or changed the older Tint New Tab Button toggle before upgrading. Counts only, never while browsing privately",
+        fields: ["bar_tint_whole_bar", "bar_tint_new_tab_button", "bar_tint_none", "tint_new_tab_menu_turned_on", "tint_new_tab_menu_turned_off", "tint_new_tab_button_turned_on", "tint_new_tab_button_turned_off"],
+      },
+      {
         text: "In the same daily counts, on Android: how often you turned the Material You design on or off in Settings, how often you closed the find bar, and with Material You on, how often you closed a tab with its card’s close button, went back with the system’s back swipe, opened Archive from the bottom bar, opened the page menu from the address bar, and pulled Search or the page menu up to full screen. Counts only, never which page, and never while browsing privately",
         fields: ["find_closed_bar", "card_close_tapped", "material_back_swiped", "archive_bar_opened", "site_settings_sheet_opened", "search_sheet_expanded", "site_settings_sheet_expanded", "material_you_turned_on", "material_you_turned_off"],
       },
@@ -368,6 +430,19 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       {
         text: "In the same daily counts: how often you opened a finished download from its notification and how often you cancelled a running download from outside Ardia, never for a private download. Counts only, never which file or site",
         fields: ["download_notifications_opened", "download_notification_cancels"],
+      },
+      {
+        text: "In the same daily counts: how often you tapped Try Again on a page that couldn’t load, never while browsing privately. A count only, never which page",
+        fields: ["pages_retried"],
+      },
+      {
+        text: "In the same daily counts: how often you reordered a tab in the tab grid and how often you swiped a tile away to close it. Counts only, never which tab, page or order, and never while browsing privately",
+        fields: ["grid_tabs_reordered", "grid_tabs_swiped_closed"],
+      },
+      {
+        text: "In the same daily counts, on iPhone: how often you chose Visit Website after a certificate warning, and how often you confirmed or dismissed a download prompt. Counts only, never which site, file or name, and never while browsing privately",
+        fields: ["certificate_warnings_bypassed", "download_prompts_accepted", "download_prompts_dismissed"],
+        os: "ios",
       },
     ],
   },

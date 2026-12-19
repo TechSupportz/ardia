@@ -31,6 +31,10 @@ class AppDelegate: ExpoAppDelegate, ExpoReactNativeFactoryProvider {
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
+  override func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+    VideoOrientationLock.mask ?? super.application(application, supportedInterfaceOrientationsFor: window)
+  }
+
   func application(
     _ application: UIApplication,
     configurationForConnecting connectingSceneSession: UISceneSession,

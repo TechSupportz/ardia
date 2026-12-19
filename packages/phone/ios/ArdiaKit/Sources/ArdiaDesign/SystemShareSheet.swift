@@ -1,328 +1,196 @@
-#if canImport(UIKit)
-  import Foundation
-  import Observation
-  import SwiftUI
+import Foundation
+import Observation
 
-  @MainActor
-  @Observable
-  public final class ShareSheetModel {
-    public enum Phase: Equatable {
-      case loading
-      case ready
-      case done(String, succeeded: Bool)
-    }
-
-    public private(set) var phase: Phase = .loading
-    public private(set) var page = SharedPage(url: nil, title: "", text: nil)
-    public private(set) var snapshot: SystemSnapshot = .empty
-    public private(set) var completions = 0
-    public private(set) var failures = 0
-
-    @ObservationIgnored private let store: SystemStore?
-    @ObservationIgnored private let open: (URL) -> Bool
-    @ObservationIgnored private let finish: () -> Void
-    @ObservationIgnored public let cancel: () -> Void
-
-    static let confirmationDelay: Duration = .seconds(1.4)
-
-    public init(store: SystemStore?, open: @escaping (URL) -> Bool, finish: @escaping () -> Void, cancel: @escaping () -> Void) {
-      self.store = store
-      self.open = open
-      self.finish = finish
-      self.cancel = cancel
-    }
-
-    public func load(from context: NSExtensionContext?) async {
-      snapshot = store?.loadSnapshot() ?? .empty
-      page = await SharedPage.read(from: context)
-      phase = .ready
-    }
-
-    public func preview(page: SharedPage, snapshot: SystemSnapshot) {
-      self.page = page
-      self.snapshot = snapshot
-      phase = .ready
-    }
-
-    public var hasContent: Bool { page.url != nil || page.text != nil }
-
-    public var sendTargets: [SystemDevice] {
-      guard snapshot.isSyncEnabled, page.url != nil else { return [] }
-      return snapshot.sendTargets
-    }
-
-    public func openInArdia() {
-      if let url = page.url {
-        hand(SystemLink.open(url).url, fallback: SystemInboxItem(action: .open, url: url.absoluteString, title: page.title))
-      } else if let text = page.text {
-        hand(SystemLink.search(query: text).url, fallback: nil)
-      }
-    }
-
-    public func send(to device: SystemDevice) {
-      guard let url = page.url else { return }
-      let item = SystemInboxItem(action: .send(to: device), url: url.absoluteString, title: page.displayTitle)
-      guard store?.enqueue(item) == true else {
-        confirm(String(localized: "Couldn’t send this page. Open Ardia and try again."), succeeded: false)
-        return
-      }
-      confirm(String(localized: "Sends to \(device.name) the next time Ardia syncs."))
-    }
-
-    private func hand(_ link: URL, fallback: SystemInboxItem?) {
-      if open(link) {
-        finish()
-        return
-      }
-      if let fallback, store?.enqueue(fallback) == true {
-        confirm(String(localized: "Opens the next time you open Ardia."))
-      } else {
-        confirm(String(localized: "Couldn’t open Ardia. Open it from the Home Screen to see this page."), succeeded: false)
-      }
-    }
-
-    private func confirm(_ message: String, succeeded: Bool = true) {
-      phase = .done(message, succeeded: succeeded)
-      if succeeded { completions += 1 } else { failures += 1 }
-      Task { [finish] in
-        try? await Task.sleep(for: Self.confirmationDelay)
-        finish()
-      }
-    }
+@MainActor
+@Observable
+public final class ShareSheetModel {
+  public enum Phase: Equatable {
+    case loading
+    case ready
   }
 
+  public enum Status: Equatable {
+    case notPaired
+    case macOffline
+    case noNetwork
+  }
 
-  public struct ShareSheetView: View {
-    @Bindable var model: ShareSheetModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.dynamicTypeSize) private var typeSize
+  public enum Row: Hashable {
+    case space(String)
+    case mac(String)
+    case phone
+    case open
+  }
 
-    public init(model: ShareSheetModel) {
-      self.model = model
+  public private(set) var phase: Phase = .loading
+  public private(set) var item = SharedItem.loading
+  public private(set) var snapshot = SystemSnapshot.empty
+  public private(set) var recents = ShareRecents()
+  public private(set) var macs: [SystemMac] = []
+  public private(set) var done: Row?
+  public private(set) var isSending = false
+  public private(set) var completions = 0
+  public private(set) var failures = 0
+  public private(set) var couldNotSave = false
+  public private(set) var isOffline = false
+  public private(set) var opensLater = false
+  public private(set) var macId: String? {
+    didSet {
+      if macId != oldValue { query = "" }
     }
+  }
+  public var query = ""
 
-    @State private var isPresented = false
+  @ObservationIgnored private let store: SystemStore?
+  @ObservationIgnored private let open: ShareOpenHandoff.Open
+  @ObservationIgnored private let finish: () -> Void
+  @ObservationIgnored private let cancelRequest: () -> Void
+  @ObservationIgnored private let now: @Sendable () -> Date
 
-    public var body: some View {
-      ZStack(alignment: .bottom) {
-        SharePalette.scrim
-          .opacity(isPresented ? 1 : 0)
-          .ignoresSafeArea()
-          .onTapGesture(perform: model.cancel)
-          .accessibilityHidden(true)
-        if isPresented {
-          card
-            .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+  public static let dismissDelay: Duration = .milliseconds(600)
+
+  public init(
+    store: SystemStore?,
+    open: @escaping ShareOpenHandoff.Open,
+    finish: @escaping () -> Void,
+    cancel: @escaping () -> Void,
+    now: @escaping @Sendable () -> Date = { .now }
+  ) {
+    self.store = store
+    self.open = open
+    self.finish = finish
+    self.cancelRequest = cancel
+    self.now = now
+  }
+
+  public func load(_ request: sending ShareInput.Request) async {
+    let store = store
+    let loaded = await Self.readStore(store)
+    let item = await ShareInput.read(request)
+    show(item, snapshot: loaded.0, recents: loaded.1)
+  }
+
+  @concurrent
+  private static func readStore(_ store: SystemStore?) async -> (SystemSnapshot, ShareRecents) {
+    (store?.loadSnapshot() ?? .empty, store?.loadShareRecents() ?? ShareRecents())
+  }
+
+  public func show(_ item: SharedItem, snapshot: SystemSnapshot, recents: ShareRecents = ShareRecents()) {
+    self.item = item
+    self.snapshot = snapshot
+    self.recents = recents
+    macs = ShareTargets.macs(in: snapshot)
+    macId = ShareTargets.preferredMac(in: macs, recents: recents)?.id
+    phase = .ready
+  }
+
+  public func setOffline(_ offline: Bool) {
+    isOffline = offline
+  }
+
+  public var mac: SystemMac? { macs.first { $0.id == macId } }
+
+  public var spaces: [SystemSpace] {
+    guard let mac else { return [] }
+    return ShareTargets.spaces(for: mac, in: snapshot, recents: recents)
+  }
+
+  public var visibleSpaces: [SystemSpace] { ShareTargets.filter(spaces, query: query) }
+
+  public var isSearchable: Bool { spaces.count > ShareTargets.searchThreshold }
+
+  public var phoneSpaces: [SystemSpace] { snapshot.isSyncEnabled ? snapshot.spaces ?? [] : [] }
+
+  public var status: Status? {
+    guard item.url != nil else { return nil }
+    if macs.isEmpty { return .notPaired }
+    if isOffline { return .noNetwork }
+    if let mac, ShareTargets.isOffline(mac, now: now()) { return .macOffline }
+    return nil
+  }
+
+  public var isFinished: Bool { done != nil }
+
+  public var canInteract: Bool { !isFinished && !isSending }
+
+  public func selectMac(_ id: String?) {
+    guard canInteract else { return }
+    macId = id
+  }
+
+  public func cancel() {
+    guard canInteract else { return }
+    cancelRequest()
+  }
+
+  public func choose(_ url: URL) {
+    item = item.choosing(url)
+  }
+
+  public func send(to space: SystemSpace?, wakeOutbox: () -> Void = OutboxSignal.post) async {
+    guard canInteract, let url = item.url, let mac else { return }
+    let spaceId = space?.id ?? spaces.first?.id
+    let row: Row = space.map { .space($0.id) } ?? .mac(mac.id)
+    let sent = SystemInboxItem(action: .send(to: mac.device), url: url.absoluteString, title: item.title, spaceId: spaceId)
+    isSending = true
+    defer { isSending = false }
+    switch await store?.enqueueShareSendOnWorker(sent, now: now) {
+    case .queued, .pending: wakeOutbox()
+    case .duplicate: break
+    case .failed, nil: return fail()
+    }
+    complete(row)
+  }
+
+  public func addToPhone(_ space: SystemSpace?) {
+    guard canInteract, let url = item.url else { return }
+    let added = SystemInboxItem(action: .add, url: url.absoluteString, title: item.title, created: now(), spaceId: space?.id)
+    guard store?.enqueue(added) == true else { return fail() }
+    complete(.phone)
+  }
+
+  public func openInArdia() {
+    guard canInteract else { return }
+    if let url = item.url {
+      let opened = SystemInboxItem(action: .open, url: url.absoluteString, title: item.title, created: now())
+      done = .open
+      ShareOpenHandoff.open(opened, store: store, using: open) { [weak self] result in
+        guard let self else { return }
+        switch result {
+        case .opened: finish()
+        case .queued:
+          opensLater = true
+          complete(.open)
+        case .failed:
+          done = nil
+          fail()
         }
       }
-      .animation(Motion.snappy, value: model.phase)
-      .sensoryFeedback(.success, trigger: model.completions)
-      .sensoryFeedback(.error, trigger: model.failures)
-      .onAppear {
-        withAnimation(reduceMotion ? Motion.reducedMotion : Motion.smooth) { isPresented = true }
-      }
-    }
-
-    private var card: some View {
-      ViewThatFits(in: .vertical) {
-        content
-        ScrollView { content }
-          .scrollBounceBehavior(.basedOnSize)
-      }
-      .frame(maxWidth: .infinity)
-      .background {
-        UnevenRoundedRectangle(topLeadingRadius: Radius.sheet, topTrailingRadius: Radius.sheet, style: .continuous)
-          .fill(model.snapshot.look.surface)
-          .ignoresSafeArea(edges: .bottom)
-      }
-      .padding(.top, Spacing.section * 2)
-    }
-
-    private var content: some View {
-      VStack(alignment: .leading, spacing: Spacing.medium) {
-        header
-        switch model.phase {
-        case .loading:
-          ProgressView()
-            .frame(maxWidth: .infinity, minHeight: 120)
-        case .ready:
-          if model.hasContent { actions } else { nothingToShare }
-        case .done(let message, let succeeded):
-          confirmation(message, succeeded: succeeded)
-            .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
-        }
-      }
-      .padding(.horizontal, Spacing.page)
-      .padding(.vertical, Spacing.medium)
-      .frame(maxWidth: .infinity, alignment: .topLeading)
-    }
-
-    private var header: some View {
-      HStack(alignment: .top, spacing: Spacing.small) {
-        let layout = typeSize.isAccessibilitySize
-          ? AnyLayout(VStackLayout(alignment: .leading, spacing: Spacing.tight))
-          : AnyLayout(HStackLayout(alignment: .center, spacing: Spacing.small))
-        layout {
-          ArdiaLogoMark()
-            .frame(width: 40, height: 32)
-          VStack(alignment: .leading, spacing: 2) {
-            Text(model.page.displayTitle.isEmpty ? String(localized: "Ardia") : model.page.displayTitle)
-              .font(.headline)
-              .foregroundStyle(BrowsePalette.foregroundPrimary)
-              .lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
-            if let host = model.page.url.flatMap({ SystemTab(title: "", url: $0.absoluteString).host }) {
-              Text(host)
-                .font(.subheadline)
-                .foregroundStyle(BrowsePalette.foregroundSecondary)
-                .lineLimit(1)
-            }
-          }
-        }
-        Spacer(minLength: 0)
-        Button(action: model.cancel) {
-          Image(systemName: "xmark")
-            .font(.system(size: 14, weight: .bold))
-            .foregroundStyle(BrowsePalette.foregroundSecondary)
-            .frame(width: 30, height: 30)
-        }
-        .buttonStyle(LiquidGlassButtonStyle(outline: .circle))
-        .accessibilityLabel("Close")
-      }
-    }
-
-    private var actions: some View {
-      VStack(alignment: .leading, spacing: Spacing.medium) {
-        ShareActionGroup {
-          ShareActionRow(
-            title: model.page.url == nil ? Text("Search in Ardia") : Text("Open in Ardia"),
-            subtitle: nil,
-            symbol: model.page.url == nil ? "magnifyingglass" : "arrow.up.forward.app",
-            action: model.openInArdia
-          )
-        }
-        if !model.sendTargets.isEmpty {
-          VStack(alignment: .leading, spacing: Spacing.tight) {
-            (model.sendTargets.allSatisfy { $0.kind == .mac } ? Text("Send to Your Mac") : Text("Send to Your Devices"))
-              .font(.footnote.weight(.semibold))
-              .foregroundStyle(BrowsePalette.foregroundSecondary)
-              .padding(.leading, Spacing.page)
-            ShareActionGroup {
-              ForEach(Array(model.sendTargets.enumerated()), id: \.element.id) { index, device in
-                if index > 0 { Divider().padding(.leading, ShareActionRow.dividerInset) }
-                ShareActionRow(title: Text(verbatim: device.name), subtitle: nil, symbol: device.symbol) {
-                  model.send(to: device)
-                }
-              }
-            }
-          }
-        } else if model.page.url != nil, !model.snapshot.isSyncEnabled {
-          Text("To send pages to your Mac, turn on Sync With Your Mac in Ardia’s Settings.")
-            .font(.footnote)
-            .foregroundStyle(BrowsePalette.foregroundSecondary)
-            .padding(.horizontal, Spacing.page)
+    } else if case .search(let query) = item.content {
+      done = .open
+      open(SystemInputLimits.sharedSearch(query).signedURL) { [weak self] succeeded in
+        guard let self else { return }
+        if succeeded { finish() }
+        else {
+          done = nil
+          fail()
         }
       }
     }
+  }
 
-    private var nothingToShare: some View {
-      Text("There’s no web page or text to share with Ardia.")
-        .font(.body)
-        .foregroundStyle(BrowsePalette.foregroundSecondary)
-        .frame(maxWidth: .infinity, minHeight: 120)
-    }
-
-    private func confirmation(_ message: String, succeeded: Bool) -> some View {
-      VStack(spacing: Spacing.small) {
-        Image(systemName: succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-          .font(.system(size: 44, weight: .semibold))
-          .foregroundStyle(succeeded ? Palette.success : BrowsePalette.findError)
-          .symbolEffect(.bounce, value: model.completions)
-        Text(message)
-          .font(.headline)
-          .multilineTextAlignment(.center)
-          .foregroundStyle(BrowsePalette.foregroundPrimary)
-      }
-      .frame(maxWidth: .infinity, minHeight: 160)
+  private func complete(_ row: Row) {
+    couldNotSave = false
+    done = row
+    completions += 1
+    Task { [finish] in
+      try? await Task.sleep(for: Self.dismissDelay)
+      finish()
     }
   }
 
-  enum SharePalette {
-    static let group = Color.adaptive(light: .white, dark: Color(hex: 0x2C2C2E))
-    static let scrim = Color.black.opacity(0.32)
-    static let tile = Palette.formAccent
+  private func fail() {
+    couldNotSave = true
+    failures += 1
   }
-
-  struct ShareActionGroup<Content: View>: View {
-    @ViewBuilder var content: Content
-
-    var body: some View {
-      VStack(spacing: 0) { content }
-        .background(SharePalette.group, in: .rect(cornerRadius: Radius.card, style: .continuous))
-    }
-  }
-
-  struct ShareActionRow: View {
-    static let dividerInset = Spacing.page + 30 + Spacing.small
-    static let largestTile: CGFloat = 44
-
-    let title: Text
-    let subtitle: Text?
-    let symbol: String
-    let action: () -> Void
-
-    @ScaledMetric(relativeTo: .body) private var tileSide: CGFloat = 30
-
-    var body: some View {
-      Button(action: action) {
-        HStack(spacing: Spacing.small) {
-          Image(systemName: symbol)
-            .font(.system(size: min(tileSide, Self.largestTile) / 2, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: min(tileSide, Self.largestTile), height: min(tileSide, Self.largestTile))
-            .background(SharePalette.tile, in: .rect(cornerRadius: Radius.concentric(Radius.card, inset: Spacing.page), style: .continuous))
-          VStack(alignment: .leading, spacing: 1) {
-            title
-              .font(.body)
-              .foregroundStyle(BrowsePalette.foregroundPrimary)
-            if let subtitle {
-              subtitle
-                .font(.footnote)
-                .foregroundStyle(BrowsePalette.foregroundSecondary)
-            }
-          }
-          Spacer(minLength: 0)
-        }
-        .padding(.horizontal, Spacing.page)
-        .padding(.vertical, Spacing.small)
-        .frame(minHeight: 56)
-        .contentShape(.rect)
-      }
-      .buttonStyle(ShareRowButtonStyle())
-    }
-  }
-
-  struct ShareRowButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-      configuration.label
-        .background(configuration.isPressed ? SystemPalette.rowPressed : .clear)
-    }
-  }
-
-  #Preview("Page") {
-    let model = ShareSheetModel(store: nil, open: { _ in false }, finish: {}, cancel: {})
-    model.preview(
-      page: SharedPage(url: URL(string: "https://en.wikipedia.org/wiki/Lisbon"), title: "Lisbon - Wikipedia", text: nil),
-      snapshot: .preview
-    )
-    return ShareSheetView(model: model)
-  }
-
-  #Preview("Sync Off") {
-    let model = ShareSheetModel(store: nil, open: { _ in false }, finish: {}, cancel: {})
-    model.preview(
-      page: SharedPage(url: URL(string: "https://www.swift.org/"), title: "Swift.org", text: nil),
-      snapshot: .empty
-    )
-    return ShareSheetView(model: model)
-  }
-#endif
+}

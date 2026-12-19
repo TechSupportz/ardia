@@ -3,10 +3,8 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from support import ROOT, REPO, LINUX
 
-ROOT = Path(__file__).resolve().parents[1]
-LINUX = ROOT / 'src/ardia/linux'
-REPO = ROOT.parents[1]
 PATCHES = ROOT.parent / 'patches'
 PATCH = PATCHES / 'chromium-linux-window-minimum-size.patch'
 BROWSER_VIEW = 'chrome/browser/ui/views/frame/browser_view.cc'
@@ -83,11 +81,11 @@ class SmallWindowTests(unittest.TestCase):
         self.assertIn('  if (!is_utility()) {\n    for (const char* capability : ardia::linux_window::kSmallWindowCapabilities) capabilities.Append(capability);\n  }', self.host)
         self.assertIn('kSmallWindowCapabilities[] = {"ArdiaShell.smallWindows"}', (LINUX / 'ac_linux_window_lifecycle.h').read_text())
 
-    def test_the_minimum_size_patch_is_linux_only_and_last_in_the_series(self):
+    def test_the_minimum_size_patch_is_for_linux_and_windows_and_last_in_the_series(self):
         steps = [line.split() for line in (PATCHES / 'series').read_text().splitlines() if line.startswith('chromium ')]
         names = [step[1] for step in steps]
         at = names.index('chromium-linux-window-minimum-size.patch')
-        self.assertEqual(steps[at], ['chromium', 'chromium-linux-window-minimum-size.patch', 'linux'])
+        self.assertEqual(steps[at], ['chromium', 'chromium-linux-window-minimum-size.patch', 'linux,win'])
         self.assertGreater(at, names.index('chromium-linux-shell-above-input.patch'))
         self.assertGreater(at, names.index('chromium-linux-unhandled-key.patch'))
         self.assertEqual(names.count('chromium-linux-window-minimum-size.patch'), 1)

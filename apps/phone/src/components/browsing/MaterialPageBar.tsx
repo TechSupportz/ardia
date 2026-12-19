@@ -1,5 +1,6 @@
-import { StyleSheet, View } from "react-native";
+import { StyleSheet, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { boundedBottomBarSide } from "../../lib/bottomBarSpan";
 import { MaterialBottomBar, type MaterialPageBarProps } from "../ui/MaterialBottomBar";
 import { useMaterialTheme } from "../ui/materialTheme";
 import { materialBottomBar } from "../ui/materialTokens";
@@ -13,8 +14,10 @@ export function MaterialPageBar(props: MaterialPageBarProps) {
 
 export function MaterialBarBand({ safeSide, ...bar }: MaterialPageBarProps & { safeSide: number }) {
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+  const side = boundedBottomBarSide(width, { left: safeSide, right: safeSide }, materialBottomBar.edge);
   return (
-    <View pointerEvents="box-none" style={[styles.band, { bottom: insets.bottom, paddingHorizontal: safeSide + materialBottomBar.edge }]}>
+    <View pointerEvents="box-none" style={[styles.band, { bottom: insets.bottom, paddingHorizontal: side }]}>
       <MaterialPageBar {...bar} />
     </View>
   );

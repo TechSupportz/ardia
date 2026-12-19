@@ -1,4 +1,4 @@
-use super::{FrameSource, MacWindowState, frame_drawable, gesture_present, native_views};
+use super::{FrameSource, MacWindowState, gesture_present, layout_writes, native_views};
 use crate::renderer::{DeferredPresent, DeferredPresentReady};
 use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
@@ -56,6 +56,19 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
 
     pub(super) fn holds_layouts(&self) -> bool {
         !self.pending.is_empty() || self.carried.is_some()
+    }
+
+    pub(super) fn holds_layout(&self, mut matches: impl FnMut(&L) -> bool) -> bool {
+        self.carried.iter().any(&mut matches)
+            || self.pending.iter().any(|(_, layout)| matches(layout))
+    }
+
+    pub(super) fn invalidate_geometry(&mut self) {
+        while let Some((present, layout)) = self.pending.pop_front() {
+            drop(present);
+            self.carry(layout);
+            self.superseded += 1;
+        }
     }
 
     pub(super) fn release_stale(&mut self) {
@@ -143,6 +156,15 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
     }
 }
 
+impl DeferredPresents<DeferredPresent, native_views::Layout> {
+    pub(super) fn oldest_input(&self) -> Option<crate::PendingInput> {
+        self.carried
+            .iter()
+            .chain(self.pending.iter().map(|(_, layout)| layout))
+            .find_map(|layout| layout.deferred_input.and_then(|deferred| deferred.input))
+    }
+}
+
 pub(super) struct DeferredPresentDelivery {
     source: DispatchRetained<DispatchSource>,
 }
@@ -191,19 +213,29 @@ extern "C" fn present_ready_frame(context: *mut c_void) {
 }
 
 fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
+    if layout_writes::in_layout_or_display_callback() {
+        super::after_window_callbacks(window_state, present_ready);
+        return;
+    }
     let mut lock = window_state.lock();
-    let Some((present, layout)) = lock.deferred_presents.take_ready() else {
+    let Some((present, mut layout)) = lock.deferred_presents.take_ready() else {
         return;
     };
-    let gesture_started = layout.gesture_started;
+    if let Some(crate::DeferredInput {
+        input: Some(input),
+        frame,
+    }) = layout.deferred_input
+        && let FrameSource::Metal(frames) = &lock.frame_source
+        && let Some(log) = &*frames.latency_log()
+    {
+        log.watch_input(present.drawable(), input, frame);
+    }
+    let deferred_gesture = layout.deferred_gesture.take();
     let presented_with_transaction = lock.renderer.presents_with_transaction();
     lock.renderer.set_presents_with_transaction(true);
     drop(lock);
-    frame_drawable::in_transaction(|| {
-        present.present();
-        native_views::apply_layout(window_state, layout);
-    });
-    frame_drawable::flush_transaction();
+    present.present();
+    native_views::apply_layout(window_state, layout);
     let (metal_frames, in_gesture, wake_non_gesture) = {
         let mut lock = window_state.lock();
         let metal_frames = match &lock.frame_source {
@@ -220,43 +252,32 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
             && lock.unpresented_frames > 0
             && !lock.closed.load(std::sync::atomic::Ordering::Acquire)
             && !lock.keeps_drawables_parked();
-        let executor = wake_non_gesture.then(|| {
+        if wake_non_gesture {
             lock.unpresented_frames = 1;
-            lock.foreground_executor.clone()
-        });
-        if executor.is_none()
-            && !in_gesture
-            && !lock.in_frame_callback
-            && lock.deferred_presents.is_empty()
-        {
+        } else if !in_gesture && !lock.in_frame_callback && lock.deferred_presents.is_empty() {
             lock.flush_pending_traffic_light();
         }
-        (metal_frames, in_gesture, executor)
+        (metal_frames, in_gesture, wake_non_gesture)
     };
-    if let (Some(metal_frames), Some(started)) = (&metal_frames, gesture_started) {
-        metal_frames.record_deferred_gesture_present(started);
+    if let (Some(metal_frames), Some(frame)) = (&metal_frames, deferred_gesture) {
+        metal_frames.record_deferred_gesture_present(frame);
     }
     if in_gesture && let Some(metal_frames) = &metal_frames {
         gesture_present::present_if_due(window_state, metal_frames);
-    } else if let Some(executor) = wake_non_gesture {
-        let weak = Rc::downgrade(window_state);
-        executor
-            .spawn(async move {
-                if let Some(window_state) = weak.upgrade() {
-                    let mut lock = window_state.lock();
-                    if let Some(mut callback) = lock.request_frame_callback.take() {
-                        drop(lock);
-                        callback(gpui::RequestFrameOptions {
-                            require_presentation: true,
-                            signal_source: gpui::FrameRequestSource::NativeCallback,
-                            ..Default::default()
-                        });
-                        window_state.lock().request_frame_callback = Some(callback);
-                        native_views::check_pointer_after_frame(&window_state);
-                    }
-                }
-            })
-            .detach();
+    } else if wake_non_gesture {
+        super::after_window_callbacks(window_state, |state| {
+            let mut lock = state.lock();
+            if let Some(mut callback) = lock.request_frame_callback.take() {
+                drop(lock);
+                callback(gpui::RequestFrameOptions {
+                    require_presentation: true,
+                    signal_source: gpui::FrameRequestSource::NativeCallback,
+                    ..Default::default()
+                });
+                state.lock().request_frame_callback = Some(callback);
+                native_views::check_pointer_after_frame(state);
+            }
+        });
     }
     native_views::check_pointer_after_frame(window_state);
 }
@@ -321,6 +342,24 @@ mod tests {
             })
             .collect();
         (frames, readies, presented)
+    }
+
+    #[test]
+    fn resize_supersedes_even_a_ready_drawable_but_preserves_pending_requests() {
+        let (frames, readies, _) = frames(2);
+        let mut queue = DeferredPresents::default();
+        for frame in frames {
+            let number = frame.number;
+            queue.push(frame, Placements(vec![number]));
+        }
+        readies[0].set(true);
+        queue.invalidate_geometry();
+        readies[1].set(true);
+        assert!(queue.take_ready().is_none());
+        assert_eq!(
+            queue.supersede_all(Placements(vec![3])),
+            Placements(vec![1, 2, 3])
+        );
     }
 
     #[test]

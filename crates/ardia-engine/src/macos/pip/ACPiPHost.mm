@@ -20,6 +20,7 @@ constexpr NSTimeInterval kRequestEntryWait = 1.0;
 
 os_unfair_lock gConsentEpochLock = OS_UNFAIR_LOCK_INIT;
 NSString *gConsentEpoch = @"";
+BOOL gAutoPictureInPicture = YES;
 
 NSString *ConsentEpoch() {
   os_unfair_lock_lock(&gConsentEpochLock);
@@ -42,6 +43,13 @@ BOOL WindowSeen(NSWindow *window) {
   if (!window || !window.visible || window.miniaturized) return NO;
   if (ardia_host::Background()) return YES;
   return (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+}
+
+BOOL KeyWindowIsOrBelongsTo(NSWindow *window) {
+  if (!window) return NO;
+  for (NSWindow *key = NSApp.keyWindow; key; key = key.parentWindow ?: key.sheetParent)
+    if (key == window) return YES;
+  return NO;
 }
 
 void WatchSight();
@@ -113,8 +121,15 @@ extern "C" void ardia_bridge_set_consent_epoch(const char *epoch) {
 
 @implementation ACPiPSource {
   BOOL _hostShown;
+  __weak NSWindow *_shownWindow;
+  __weak NSWindow *_keyBeforeHide;
   BOOL _reported;
   BOOL _mountWaitOver;
+  BOOL _openedByUser;
+  BOOL _appAsked;
+  BOOL _appAskedOnShownTab;
+  BOOL _toldChromeShown;
+  BOOL _hiddenWithAutoOn;
   NSUInteger _sightTurn;
   NSUInteger _mountTurn;
   NSMutableOrderedSet<NSString *> *_mediaFrames;
@@ -178,13 +193,32 @@ extern "C" void ardia_bridge_set_consent_epoch(const char *epoch) {
 }
 
 - (void)setHostShown:(BOOL)shown {
+  if (shown) {
+    _keyBeforeHide = nil;
+  } else if (_hostShown && !_inPictureInPicture && NSApp.isActive && NSApp.keyWindow == _shownWindow) {
+    _keyBeforeHide = _shownWindow;
+  }
   _hostShown = shown;
   WatchSight();
-  [self reconsiderSight];
+  [self reconsiderSightForHost:YES];
+}
+
+- (void)keepBrowserKeyOnEntry:(NSWindow *)pip {
+  NSWindow *browser = _keyBeforeHide;
+  _keyBeforeHide = nil;
+  if (!browser || !NSApp.isActive || NSApp.keyWindow != pip || NSApp.modalWindow || ardia_host::Background()) return;
+  if (!browser.visible || browser.miniaturized || browser.attachedSheet || ardia_pip::PressHeldOverPictureInPicture()) return;
+  NSEvent *event = NSApp.currentEvent;
+  if (event.window == pip && (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp)) return;
+  [browser makeKeyWindow];
 }
 
 - (BOOL)seenNow {
   return _hostShown && WindowSeen(self.tab.view.window);
+}
+
+- (BOOL)backOnTab {
+  return self.seenNow && !ardia_pip_user_in_another_app() && !ardia_pip::SightWaitsForFocus() && KeyWindowIsOrBelongsTo(self.tab.view.window);
 }
 
 - (BOOL)heldUntilBack {
@@ -192,14 +226,30 @@ extern "C" void ardia_bridge_set_consent_epoch(const char *epoch) {
 }
 
 - (void)holdAutoPictureInPictureAfterEnd:(BOOL)appAsked {
-  if (!_hold.ended(appAsked, self.seenNow)) return;
+  if (!_hold.ended(appAsked, _seenByUser)) return;
   ardia_pip::NoteGesture(@"pip held until back: closed while the user was away");
   [self emit:@"autoPictureInPictureKept" payload:[ACPiPStamp.begin onto:@{@"reason" : @"closedWhileAway"}]];
 }
 
 - (void)setInPictureInPicture:(BOOL)active {
   if (active != _inPictureInPicture) _pictureInPictureSession++;
+  if (active && !_inPictureInPicture) _openedByUser = self.seenNow || _appAsked || !_hiddenWithAutoOn;
+  if (active) [self noteAppAsked:NO];
+  if (!active || _requestStamp) _keyBeforeHide = nil;
   _inPictureInPicture = active;
+}
+
+- (void)noteAppAsked:(BOOL)asked {
+  _appAsked = asked;
+  _appAskedOnShownTab = asked && _toldChromeShown;
+}
+
+- (void)tellChromeShown:(BOOL)shown {
+  _hiddenWithAutoOn = !shown && gAutoPictureInPicture;
+  if (_hiddenWithAutoOn && _appAskedOnShownTab) _requestStamp = nil;
+  if (shown || _appAskedOnShownTab) [self noteAppAsked:NO];
+  _toldChromeShown = shown;
+  [self.tab noteShownByHost:shown];
 }
 
 - (void)awaitMount:(NSUInteger)checks {
@@ -210,20 +260,30 @@ extern "C" void ardia_bridge_set_consent_epoch(const char *epoch) {
     if (!source || source->_mountTurn != turn || !source->_hostShown) return;
     if (source.tab.view.window || checks <= 1) {
       source->_mountWaitOver = YES;
-      return [source reconsiderSight];
+      return [source reconsiderSightForHost:YES];
     }
     [source awaitMount:checks - 1];
   });
 }
 
 - (void)reconsiderSight {
+  [self reconsiderSightForHost:NO];
+}
+
+- (void)reconsiderSightForHost:(BOOL)hostChanged {
   ArdiaCoreTab *tab = self.tab;
   if (!tab) return;
+  if (_hostShown && tab.view.window) _shownWindow = tab.view.window;
+  if (_keyBeforeHide) {
+    NSWindow *key = NSApp.keyWindow;
+    if (!NSApp.isActive || (key && key != _keyBeforeHide && !ACPiPIsChromeFramelessWindow(key))) _keyBeforeHide = nil;
+  }
   if (!_hostShown || tab.view.window) _mountWaitOver = NO;
   if (_hostShown && !tab.view.window && !_mountWaitOver) return [self awaitMount:kMountChecks];
+  if (!hostChanged && ardia_pip::SightWaitsForFocus()) return;
   const BOOL seen = self.seenNow;
   const bool wasHeld = _hold.held;
-  if (!_hold.tellsChrome(seen && !ardia_pip_user_in_another_app())) {
+  if (!_hold.tellsChrome(self.backOnTab)) {
     _seenByUser = seen;
     return;
   }
@@ -236,22 +296,24 @@ extern "C" void ardia_bridge_set_consent_epoch(const char *epoch) {
   _seenByUser = seen;
   const NSUInteger turn = ++_sightTurn;
   if (seen) {
-    [tab noteShownByHost:YES];
-    if (_inPictureInPicture) {
+    [self tellChromeShown:YES];
+    if (_inPictureInPicture && _openedByUser) {
+      ardia_pip::NoteGesture(@"pip kept open: the user opened it");
+    } else if (_inPictureInPicture) {
       ardia_pip::NoteGesture(@"pip exit requested: the user sees the tab again");
       [tab exitPictureInPicture];
     }
     return;
   }
   if (tab.audible || !_hostShown) {
-    [tab noteShownByHost:NO];
+    [self tellChromeShown:NO];
     return;
   }
   __weak ACPiPSource *weakSelf = self;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kQuietHideDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     ACPiPSource *source = weakSelf;
     if (!source || source->_sightTurn != turn || source->_seenByUser || source->_hold.held) return;
-    [source.tab noteShownByHost:NO];
+    [source tellChromeShown:NO];
   });
 }
 
@@ -271,7 +333,7 @@ void WatchSight() {
   for (NSNotificationName name in @[
          NSWindowDidChangeOcclusionStateNotification, NSWindowDidMiniaturizeNotification, NSWindowDidDeminiaturizeNotification,
          NSApplicationDidHideNotification, NSApplicationDidUnhideNotification, NSApplicationDidBecomeActiveNotification,
-         NSApplicationDidResignActiveNotification
+         NSApplicationDidResignActiveNotification, NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification
        ])
     [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *) {
       ReconsiderAll();
@@ -310,6 +372,8 @@ void Install() {
   [ArdiaPiPController installPlacementHooks];
 }
 
+void NoteAutoPictureInPicture(BOOL enabled) { gAutoPictureInPicture = enabled; }
+
 void NoteHostShown(ArdiaCoreTab *tab, BOOL shown) {
   if (!tab) return;
   [[ACPiPSource forTab:tab] setHostShown:shown];
@@ -324,8 +388,9 @@ void TabChangedPictureInPicture(ArdiaCoreTab *tab, NSDictionary *state) {
   if (!source) return;
   const BOOL active = [state[@"active"] boolValue];
   const BOOL document = [state[@"kind"] isEqual:@"document"];
-  if (!active && !document && source.inPictureInPicture) [source holdAutoPictureInPictureAfterEnd:[state[@"closedBy"] isEqual:@"app"]];
+  if (!active && source.inPictureInPicture) [source holdAutoPictureInPictureAfterEnd:[state[@"closedBy"] isEqual:@"app"]];
   [source setInPictureInPicture:active];
+  source.showsDocument = active && document;
   NoteGesture(@"pip %@ kind=%@ by=%@ auto=%d appActive=%d seenByUser=%d", active ? @"opened" : @"closed", document ? @"document" : @"video",
               active ? @"-" : state[@"closedBy"] ?: @"unknown", [state[@"auto"] boolValue], NSApp.isActive, source.seenByUser);
   ACPiPStamp *stamp = source.requestStamp ?: ACPiPStamp.begin;
@@ -344,7 +409,9 @@ void TabChangedPictureInPicture(ArdiaCoreTab *tab, NSDictionary *state) {
 
 ACPiPStamp *BeginPictureInPictureRequest(ArdiaCoreTab *tab) {
   ACPiPStamp *stamp = ACPiPStamp.begin;
-  [ACPiPSource forTab:tab].requestStamp = stamp;
+  ACPiPSource *source = [ACPiPSource forTab:tab];
+  source.requestStamp = stamp;
+  [source noteAppAsked:YES];
   return stamp;
 }
 
@@ -354,14 +421,18 @@ void EndPictureInPictureRequest(ArdiaCoreTab *tab, ACPiPStamp *stamp, BOOL await
     ACPiPSource *source = weakSource;
     if (source && source.requestStamp == stamp) source.requestStamp = nil;
   };
-  if (!awaitingEntry) return forget();
+  if (!awaitingEntry) {
+    ACPiPSource *source = weakSource;
+    if (source.requestStamp == stamp) [source noteAppAsked:NO];
+    return forget();
+  }
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kRequestEntryWait * NSEC_PER_SEC)), dispatch_get_main_queue(), forget);
 }
 
-BOOL TabRequestedActivationFor(ArdiaCoreTab *tab, BOOL *fromOtherApp) {
+BOOL TabRequestedActivationFor(ArdiaCoreTab *tab, BOOL chromePictureInPicture, BOOL *fromOtherApp) {
   *fromOtherApp = NO;
   ACPiPSource *source = [ACPiPSource existingForTab:tab];
-  return source ? TabRequestedActivation(source, fromOtherApp) : NO;
+  return source ? TabRequestedActivation(source, chromePictureInPicture, fromOtherApp) : NO;
 }
 
 }

@@ -6,6 +6,7 @@ import Testing
 @MainActor
 @Suite struct SyncHardeningTests {
   static let scope = SyncEndToEndTests.scope
+  @TaskLocal private static var isManualSync = false
 
   struct Joined {
     let sandbox: Sandbox
@@ -25,7 +26,11 @@ import Testing
     return service
   }
 
-  func joined(timeout: TimeInterval = 20, schedule: SyncCoordination.Schedule? = nil) async throws -> Joined {
+  func joined(
+    timeout: TimeInterval = 20,
+    schedule: SyncCoordination.Schedule? = nil,
+    sleepBeforeForegroundCycle: (@MainActor (Duration) async throws -> Void)? = nil
+  ) async throws -> Joined {
     let sandbox = try Sandbox()
     let entropy = RecoveryPhrase.generateEntropy()
     let mac = try await SyncEndToEndTests().seededMac(sandbox, entropy: entropy)
@@ -33,6 +38,7 @@ import Testing
     source.tabs = [LocalTabRecord(url: "https://phone.example/", title: "Phone", lastActive: .now, profileSyncId: nil)]
     let clock = TestClock()
     let service = makeService(sandbox, source: source, clock: clock, timeout: timeout, schedule: schedule)
+    if let sleepBeforeForegroundCycle { service.sleepBeforeForegroundCycle = sleepBeforeForegroundCycle }
     let result = await service.connect(phrase: RecoveryPhrase.words(for: entropy).joined(separator: " "), folder: sandbox.root)
     try #require(result == .connected)
     await service.syncNow()
@@ -579,6 +585,277 @@ import Testing
     await j.service.syncNow()
     #expect(j.source.removed.filter { $0.urls.contains(url) }.map(\.profile) == [SyncEndToEndTests.profile, nil])
     await j.service.stopSyncing()
+  }
+
+  @Test func aBusyDatabaseSkipsThePassWithoutStallingAndTheNextPassPublishes() async throws {
+    let j = try await joined()
+    defer { j.sandbox.remove() }
+    let retryDelay = Gate()
+    defer { retryDelay.open() }
+    j.service.sleepBeforeBusyRetry = { _ in await retryDelay.wait() }
+    j.source.tabs = [LocalTabRecord(url: "https://busy.example/", title: "Busy", lastActive: j.clock.now, profileSyncId: nil)]
+    let seqs = j.mac.logs(Self.scope, device: j.device).map(\.seq)
+    j.source.busy = true
+    j.service.localDidChange()
+    await j.service.syncNow()
+    #expect(j.service.phase == .updated)
+    #expect(j.mac.logs(Self.scope, device: j.device).map(\.seq) == seqs)
+    let retry = try #require(j.service.busyRetryTask)
+    guard await Checkpoint.reached("the busy retry delay", { retryDelay.arrived == 1 }) else { return }
+    j.service.localDidChange()
+    #expect(j.service.busyRetryTask == retry)
+    j.source.busy = false
+    retryDelay.open()
+    await retry.value
+    #expect(j.service.phase == .updated)
+    try await j.mac.sync([Self.scope])
+    let published = try #require(try await j.mac.store(Self.scope)["tabs:\(j.device)"] as? [String: Any])
+    #expect((published["tabs"] as? [[String: String]])?.map { $0["u"] } == ["https://busy.example/"])
+    await j.service.stopSyncing()
+  }
+
+  @Test func persistentBusyReadsExhaustThreeAutomaticRetries() async throws {
+    let j = try await joined()
+    defer { j.sandbox.remove() }
+    let delays = (0..<4).map { _ in Gate() }
+    defer { delays.forEach { $0.open() } }
+    var requested: [Duration] = []
+    j.service.sleepBeforeBusyRetry = { delay in
+      let gate = delays[min(requested.count, delays.count - 1)]
+      requested.append(delay)
+      await gate.wait()
+    }
+    let seqs = j.mac.logs(Self.scope, device: j.device).map(\.seq)
+    j.source.busy = true
+    await j.service.syncNow()
+    for delay in delays.prefix(3) {
+      let retry = try #require(j.service.busyRetryTask)
+      guard await Checkpoint.reached("the busy retry delay", { delay.arrived == 1 }) else { return }
+      delay.open()
+      await retry.value
+    }
+    #expect(requested == Array(repeating: .seconds(2), count: 3))
+    #expect(j.service.busyRetryTask == nil)
+    #expect(j.service.phase == .updated)
+    #expect(j.mac.logs(Self.scope, device: j.device).map(\.seq) == seqs)
+    await j.service.stopSyncing()
+  }
+
+  @Test func cancellingABackgroundCycleDuringABusyReadDoesNotScheduleARetry() async throws {
+    let j = try await joined()
+    defer { j.sandbox.remove() }
+    let read = Gate()
+    defer { read.open() }
+    j.source.beforeReturningRead = {
+      await read.wait()
+      throw LocalBrowsingBusy()
+    }
+
+    let pass = Task { await j.service.backgroundCycle() }
+    guard await Checkpoint.reached("the background database read", { read.arrived == 1 }) else { return }
+    j.service.cancelCoordination()
+    pass.cancel()
+    read.open()
+    _ = await pass.value
+
+    #expect(j.service.busyRetryTask == nil)
+    #expect(j.service.phase == .updated)
+    await j.service.stopSyncing()
+  }
+
+  @Test(arguments: [false, true])
+  func resignActiveFlushesAfterCancellingTheForegroundRead(cancelFlush: Bool) async throws {
+    let tick = Gate()
+    let j = try await joined(sleepBeforeForegroundCycle: { _ in await tick.wait() })
+    let read = Gate()
+    defer {
+      tick.open()
+      read.open()
+      j.sandbox.remove()
+    }
+    let initialReads = j.source.reads
+    j.service.appBecameActive()
+    try #require(await Checkpoint.reached("the activation read") { j.source.reads > initialReads })
+    await j.service.untilIdle()
+
+    j.source.beforeReturningRead = {
+      await read.wait()
+      if Task.isCancelled { throw LocalBrowsingBusy() }
+    }
+    tick.open()
+    try #require(await Checkpoint.reached("the foreground database read") { read.arrived == 1 })
+    let reads = j.source.reads
+    j.source.tabs = [LocalTabRecord(url: "https://flush.example/", title: "Flush", lastActive: j.clock.now, profileSyncId: nil)]
+    j.service.localDidChange()
+    let flush = try #require(j.service.appWillResignActive())
+    try #require(await Checkpoint.reached("the background flush waiting for the foreground read") { j.service.cycleWaiterCount == 1 })
+    if cancelFlush { flush.cancel() }
+    read.open()
+    await flush.value
+
+    #expect(j.service.busyRetryTask == nil)
+    #expect((j.source.reads > reads) == !cancelFlush)
+    #expect(j.mac.logs(Self.scope, device: j.device).contains { $0.json.contains("flush.example") } == !cancelFlush)
+    await j.service.stopSyncing()
+  }
+
+  @Test func expiredFlushDoesNotRepeatTheActivationRead() async throws {
+    let tick = Gate()
+    let j = try await joined(sleepBeforeForegroundCycle: { _ in await tick.wait() })
+    let read = Gate()
+    defer {
+      tick.open()
+      read.open()
+      j.sandbox.remove()
+    }
+    j.source.beforeReturningRead = { await read.wait() }
+    let initialReads = j.source.reads
+    j.service.appBecameActive()
+    try #require(await Checkpoint.reached("the activation read") { read.arrived == 1 })
+
+    j.service.localDidChange()
+    let flush = try #require(j.service.appWillResignActive())
+    try #require(await Checkpoint.reached("the flush waiting for the activation read") { j.service.cycleWaiterCount == 1 })
+    j.service.cancelCoordination()
+    flush.cancel()
+    read.open()
+    await flush.value
+    await j.service.untilIdle()
+
+    #expect(j.source.reads == initialReads + 1)
+    await j.service.stopSyncing()
+  }
+
+  @Test func liveWaitersShareOneReplacementForACancelledRead() async throws {
+    let j = try await joined()
+    let read = Gate()
+    let replacement = Gate()
+    defer {
+      read.open()
+      replacement.open()
+      j.sandbox.remove()
+    }
+    let initialReads = j.source.reads
+    j.source.beforeReturningRead = {
+      if read.arrived == 0 {
+        await read.wait()
+      } else if replacement.arrived == 0 {
+        await replacement.wait()
+      }
+    }
+    let owner = Task { await j.service.backgroundCycle() }
+    try #require(await Checkpoint.reached("the original read") { read.arrived == 1 })
+
+    j.source.tabs = [LocalTabRecord(url: "https://replacement.example/", title: "Replacement", lastActive: j.clock.now, profileSyncId: nil)]
+    let waiters = (0..<2).map { _ in
+      Task {
+        await j.service.syncNow()
+        return j.mac.logs(Self.scope, device: j.device).contains { $0.json.contains("replacement.example") }
+      }
+    }
+    try #require(await Checkpoint.reached("both waiters on the original read") { j.service.cycleWaiterCount == 2 })
+    owner.cancel()
+    read.open()
+    _ = await owner.value
+    try #require(await Checkpoint.reached("the replacement read and its waiter") {
+      replacement.arrived == 1 && j.service.cycleWaiterCount == 1
+    })
+    replacement.open()
+
+    for waiter in waiters { #expect(await waiter.value) }
+    #expect(j.source.reads == initialReads + 2)
+    await j.service.stopSyncing()
+  }
+
+  @Test func syncNowWaitsForTheNewFolderAfterAnOldFolderReadFinishes() async throws {
+    let j = try await joined()
+    let second = try Sandbox()
+    let checking = Gate()
+    let oldRead = Gate()
+    let newRead = Gate()
+    defer {
+      checking.open()
+      oldRead.open()
+      newRead.open()
+      j.sandbox.remove()
+      second.remove()
+    }
+    try FileManager.default.removeItem(at: second.folder)
+    try FileManager.default.copyItem(at: j.sandbox.folder, to: second.folder)
+    j.service.holdFolderCheck = { await checking.wait() }
+    var manualSyncOwnsNewRead = false
+    j.source.beforeReturningRead = {
+      if oldRead.arrived == 0 {
+        await oldRead.wait()
+      } else {
+        manualSyncOwnsNewRead = Self.isManualSync
+        await newRead.wait()
+      }
+    }
+
+    j.service.appBecameActive()
+    try #require(await Checkpoint.reached("the old folder read") { oldRead.arrived == 1 })
+    let changing = Task { await j.service.changeFolder(second.root) }
+    try #require(await Checkpoint.reached("the new folder check") { checking.arrived == 1 })
+    var started = false
+    var returned = false
+    let syncing = Task {
+      await Self.$isManualSync.withValue(true) {
+        started = true
+        await j.service.syncNow()
+      }
+      returned = true
+    }
+    try #require(await Checkpoint.reached("syncNow during the folder check") { started })
+    oldRead.open()
+    await j.service.untilIdle()
+    checking.open()
+    try #require(await changing.value == .connected)
+    try #require(await Checkpoint.reached("syncNow at the new folder read") {
+      newRead.arrived == 1 && (returned || manualSyncOwnsNewRead || j.service.cycleWaiterCount == 1)
+    })
+    #expect(!returned)
+    newRead.open()
+    try #require(await Checkpoint.reached("syncNow after the new folder read") { returned })
+    await syncing.value
+    #expect(j.service.phase == .updated)
+    await j.service.stopSyncing()
+  }
+
+  @Test func stopSyncingDropsAReadThatWasSuspendedBeforeItCouldPublish() async throws {
+    let j = try await joined()
+    defer { j.sandbox.remove() }
+    let read = Gate()
+    let revoking = Gate()
+    defer {
+      read.open()
+      revoking.open()
+    }
+    j.source.tabs = [LocalTabRecord(url: "https://stale.example/", title: "Stale", lastActive: j.clock.now, profileSyncId: nil)]
+    j.source.beforeReturningRead = { await read.wait() }
+    j.service.loginsRevoker = { _ in
+      await revoking.wait()
+      return true
+    }
+    var starts = 0
+    j.service.cycleStarted = { starts += 1 }
+    let before = j.mac.logs(Self.scope, device: j.device).map(\.seq)
+
+    let pass = Task { await j.service.syncNow() }
+    guard await Checkpoint.reached("the suspended database read", { read.arrived == 1 }) else { return }
+    let stop = Task { await j.service.stopSyncing() }
+    guard await Checkpoint.reached("the login revocation", { revoking.arrived == 1 }) else { return }
+    read.open()
+    await j.service.untilIdle()
+    #expect(starts == 0)
+    #expect(j.mac.logs(Self.scope, device: j.device).map(\.seq) == before)
+
+    revoking.open()
+    #expect(await stop.value)
+    await pass.value
+    #expect(starts == 0)
+    #expect(j.service.phase == .off)
+    #expect(j.service.snapshot == .empty)
   }
 
   @Test func aSourceThatIsNotReadyPublishesNothingUntilItIs() async throws {

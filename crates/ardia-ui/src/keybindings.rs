@@ -40,7 +40,15 @@ const RESERVED_OVER_A_FULL_SCREEN_PAGE: &[&str] = &["std:toggleFullScreen:"];
 
 pub const SAFE_MODE_COMMAND: &str = "chromeSafeMode";
 pub const PAGE_ESCAPE_COMMAND: &str = "chromePageEscape";
-pub const SAFE_MODE_KEYS: &str = "ctrl-alt-shift-s";
+pub const SAFE_MODE_KEYS: &str = safe_mode_keys_on(Platform::current());
+
+pub const fn safe_mode_keys_on(platform: Platform) -> &'static str {
+    if platform.is_mac() {
+        "cmd-alt-shift-r"
+    } else {
+        "ctrl-alt-shift-r"
+    }
+}
 
 const RESERVED: &[&str] = &[
     SAFE_MODE_COMMAND,
@@ -87,6 +95,8 @@ pub const MENU_RESERVED: &[&str] = &[
     "toggleDevTools",
 ];
 
+const UNDO_HISTORY: &[&str] = &["std:undo:", "std:redo:"];
+
 const LEFT_TO_THE_PLATFORM: &[&str] = &[
     "std:undo:",
     "std:redo:",
@@ -126,7 +136,7 @@ pub const MOUSE_MODIFIER_FLAGS: [(&str, u64); 4] = [
 ];
 const MOUSE_MODIFIER_MASK: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
 
-fn mouse_chord(stored: &[String]) -> Option<(i64, u64)> {
+pub(crate) fn mouse_chord(stored: &[String]) -> Option<(i64, u64)> {
     let button = stored.first().and_then(|key| {
         MOUSE_BUTTON_KEYS
             .iter()
@@ -171,15 +181,8 @@ impl MouseShortcutTable {
     }
 
     pub fn of(state: &BrowserState) -> Self {
-        use ardia_state::ctrl_tab_keys::{SWITCHER_BACKWARD, SWITCHER_FORWARD};
-
         Self::new(state.settings.mouse_shortcuts.iter(), |id| {
-            matches!(id, SWITCHER_FORWARD | SWITCHER_BACKWARD)
-                || profile_shortcut_index(state, id).is_some()
-                || (id != "tabSwitcher"
-                    && ardia_state::commands::COMMANDS
-                        .iter()
-                        .any(|spec| spec.command.id() == id))
+            crate::settings::shortcut_rows::has_default(state, id).is_some()
         })
     }
 
@@ -390,7 +393,7 @@ pub fn platform_shift_layer(cx: &App) -> ShiftLayer {
 pub fn shift_layer(cx: &App) -> ShiftLayer {
     cx.try_global::<ActiveShiftLayer>().map_or_else(
         || {
-            if Platform::current().is_mac() {
+            if crate::platform::current(cx).is_mac() {
                 default_shift_layer(Platform::Mac)
             } else {
                 platform_shift_layer(cx)
@@ -460,10 +463,6 @@ pub fn resolve_bindings_on<'a>(
     ShortcutMap::resolve_on(sources, &overrides, layer)
 }
 
-pub fn is_reserved(id: &str) -> bool {
-    is_reserved_on(Platform::current(), id)
-}
-
 pub fn is_reserved_on(platform: Platform, id: &str) -> bool {
     let base = id.split_once(':').map_or(id, |(base, _)| base);
     if RESERVED.contains(&id) || RESERVED.contains(&base) {
@@ -481,7 +480,9 @@ pub fn handled_by_platform(id: &str) -> bool {
 }
 
 fn handled_by_platform_on(platform: Platform, id: &str) -> bool {
-    LEFT_TO_THE_PLATFORM.contains(&id) || (id == Command::Quit.id() && platform.is_mac())
+    let ardia_runs_undo = !platform.is_mac() && UNDO_HISTORY.contains(&id);
+    (LEFT_TO_THE_PLATFORM.contains(&id) && !ardia_runs_undo)
+        || (id == Command::Quit.id() && platform.is_mac())
 }
 
 pub fn action_for(id: &str) -> Box<dyn Action> {
@@ -654,33 +655,29 @@ fn scoped(name: &str, page_full_screen: bool) -> Option<Rc<KeyBindingContextPred
 }
 
 pub fn fixed_bindings() -> Vec<KeyBinding> {
-    let mut list = text_input::bindings();
-    list.push(KeyBinding::new(
-        SAFE_MODE_KEYS,
-        RunReservedCommand::new(SAFE_MODE_COMMAND),
-        Some(BROWSER_CONTEXT),
-    ));
-    list.push(KeyBinding::new("escape", Dismiss, Some(BROWSER_CONTEXT)));
-    list.push(KeyBinding::new("escape", Dismiss, Some(LITTLE_CONTEXT)));
-    list.push(KeyBinding::new("escape", Dismiss, Some(APP_CONTEXT)));
-    list.extend(SWITCHER_KEYS.iter().map(|keys| {
+    fixed_bindings_for(Platform::current())
+}
+
+pub fn fixed_bindings_for(platform: Platform) -> Vec<KeyBinding> {
+    let mut list = text_input::bindings_for(platform);
+    let safe = safe_mode_keys_on(platform);
+    let find = if platform.is_mac() { "cmd-f" } else { "ctrl-f" };
+    let key_id = SharedString::new_static(crate::sidebar::tab_switcher::KEY_ID);
+    list.extend([
         KeyBinding::new(
-            keys,
-            RunReservedCommand {
-                id: SharedString::new_static(crate::sidebar::tab_switcher::KEY_ID),
-            },
-            Some(SWITCHER_CONTEXT),
-        )
-    }));
-    list.push(KeyBinding::new(
-        if cfg!(target_os = "macos") {
-            "cmd-f"
-        } else {
-            "ctrl-f"
-        },
-        RunCommand::new("findInPage"),
-        Some(SETTINGS_CONTEXT),
-    ));
+            safe,
+            RunReservedCommand::new(SAFE_MODE_COMMAND),
+            Some(BROWSER_CONTEXT),
+        ),
+        KeyBinding::new("escape", Dismiss, Some(BROWSER_CONTEXT)),
+        KeyBinding::new("escape", Dismiss, Some(LITTLE_CONTEXT)),
+        KeyBinding::new("escape", Dismiss, Some(APP_CONTEXT)),
+        KeyBinding::new(find, RunCommand::new("findInPage"), Some(SETTINGS_CONTEXT)),
+    ]);
+    for k in SWITCHER_KEYS {
+        let act = RunReservedCommand { id: key_id.clone() };
+        list.push(KeyBinding::new(k, act, Some(SWITCHER_CONTEXT)));
+    }
     list
 }
 
@@ -690,36 +687,41 @@ fn is_ours(binding: &KeyBinding) -> bool {
 }
 
 #[derive(Default)]
-struct BoundKeys {
-    signature: Option<u64>,
-}
+struct BoundKeys(Option<(Platform, u64)>);
 
 impl Global for BoundKeys {}
 
-fn install(sources: &[ShortcutSource], map: &ShortcutMap, signature: u64, cx: &mut App) {
-    let mut bindings = fixed_bindings();
-    bindings.extend(command_bindings(sources, map, cx));
-    bindings.extend(profile_window_bindings(sources, map, cx));
-    let kept: Vec<KeyBinding> = cx
+fn install_on(
+    platform: Platform,
+    sources: &[ShortcutSource],
+    map: &ShortcutMap,
+    sig: u64,
+    cx: &mut App,
+) {
+    let mut bindings = fixed_bindings_for(platform);
+    bindings.extend(command_bindings_on(platform, sources, map, cx));
+    bindings.extend(profile_window_bindings_on(platform, sources, map, cx));
+    let kept: Vec<_> = cx
         .key_bindings()
         .borrow()
         .bindings()
-        .filter(|binding| !is_ours(binding))
+        .filter(|b| !is_ours(b))
         .cloned()
         .collect();
     cx.clear_key_bindings();
     cx.bind_keys(kept);
     cx.bind_keys(bindings);
-    cx.set_global(BoundKeys {
-        signature: Some(signature),
-    });
+    cx.set_global(BoundKeys(Some((platform, sig))));
 }
 
 pub fn bind_defaults(cx: &mut App) {
-    let platform = Platform::current();
+    bind_for(crate::platform::current(cx), cx);
+}
+
+pub fn bind_for(platform: Platform, cx: &mut App) {
     let sources = default_sources(platform, &[]);
-    let map = resolve_bindings(&sources, std::iter::empty());
-    install(&sources, &map, 0, cx);
+    let map = resolve_bindings_on(&sources, std::iter::empty(), &default_shift_layer(platform));
+    install_on(platform, &sources, &map, 0, cx);
 }
 
 pub fn signature(state: &BrowserState) -> u64 {
@@ -742,18 +744,18 @@ pub fn signature_on(state: &BrowserState, layer: &ShiftLayer) -> u64 {
 }
 
 pub fn sync(state: &BrowserState, cx: &mut App) -> bool {
+    let platform = crate::platform::current(cx);
     let layer = shift_layer(cx);
     let signature = signature_on(state, &layer);
     if cx
         .try_global::<BoundKeys>()
-        .is_some_and(|bound| bound.signature == Some(signature))
+        .is_some_and(|b| b.0 == Some((platform, signature)))
     {
         return false;
     }
-    let platform = Platform::current();
     let sources = default_sources(platform, &state.profile_order);
     let map = resolve_bindings_on(&sources, &state.settings.shortcuts, &layer);
-    install(&sources, &map, signature, cx);
+    install_on(platform, &sources, &map, signature, cx);
     true
 }
 
@@ -793,7 +795,7 @@ pub fn page_command_for_keys_on(
     if !little_ardia
         && keys
             .iter()
-            .any(|pressed| pressed.eq_ignore_ascii_case(SAFE_MODE_KEYS))
+            .any(|pressed| pressed.eq_ignore_ascii_case(safe_mode_keys_on(platform)))
     {
         return Some(SAFE_MODE_COMMAND.to_owned());
     }
@@ -802,9 +804,9 @@ pub fn page_command_for_keys_on(
     page_command_on(platform, &sources, &map, keys, little_ardia, reach)
 }
 
-fn bound_in_window(id: &str, little_ardia: bool) -> bool {
+fn bound_in_window(platform: Platform, id: &str, little_ardia: bool) -> bool {
     if little_ardia {
-        return crate::little_ardia::handles_command(id)
+        return crate::little_ardia::handles_command_on(platform, id)
             && contexts_for(id)
                 .iter()
                 .any(|context| matches!(*context, APP_CONTEXT | LITTLE_CONTEXT));
@@ -859,7 +861,7 @@ fn page_command_on(
         .filter(|source| {
             !handled_by_platform_on(platform, &source.id)
                 && (reach == PageKeyReach::Unhandled || is_reserved_on(platform, &source.id))
-                && bound_in_window(&source.id, little_ardia)
+                && bound_in_window(platform, &source.id, little_ardia)
         })
         .collect();
     with_shifted_symbols(keys, map.layer())
@@ -881,13 +883,13 @@ fn page_command_on(
 }
 
 pub fn hint(state: &BrowserState, id: &str) -> Option<String> {
-    with_hint_map(state, |map, platform| {
+    with_hint_map(state, |map, platform, _| {
         map.primary(id).map(|shortcut| shortcut.format(platform))
     })
 }
 
 pub fn profile_window_hint(state: &BrowserState, profile: &str) -> Option<Option<String>> {
-    with_hint_map(state, |map, platform| {
+    with_hint_map(state, |map, platform, _| {
         profile_window_alternate(map, profile)
             .map(|alternate| alternate.map(|shortcut| shortcut.format(platform)))
     })
@@ -913,7 +915,8 @@ pub fn profile_window_alternate(map: &ShortcutMap, profile: &str) -> Option<Opti
     }
 }
 
-fn profile_window_bindings(
+fn profile_window_bindings_on(
+    platform: Platform,
     sources: &[ShortcutSource],
     map: &ShortcutMap,
     cx: &App,
@@ -925,13 +928,13 @@ fn profile_window_bindings(
         .filter_map(|source| source.id.strip_prefix(switch.as_str()))
         .filter_map(|profile| {
             let alternate = profile_window_alternate(map, profile)??;
-            let keys = keystroke(&alternate)?;
+            let keys = keystroke_on(platform, &alternate)?;
             let id = format!("{}:{profile}", Command::NewWindow.id());
             let context = contexts_for(&id).first()?;
             let (_, predicate) = predicates.iter().find(|(known, _)| known == context)?;
             KeyBinding::load(
                 &keys,
-                action_for(&id),
+                action_for_on(platform, &id),
                 Some(Rc::clone(predicate)),
                 false,
                 None,
@@ -942,19 +945,17 @@ fn profile_window_bindings(
         .collect()
 }
 
-fn with_hint_map<R>(state: &BrowserState, read: impl FnOnce(&ShortcutMap, Platform) -> R) -> R {
+pub(crate) fn with_hint_map<R>(
+    state: &BrowserState,
+    read: impl FnOnce(&ShortcutMap, Platform, u64) -> R,
+) -> R {
     thread_local! {
         static RESOLVED: std::cell::RefCell<Option<(u64, ShortcutMap)>> =
             const { std::cell::RefCell::new(None) };
     }
     let platform = Platform::current();
     let layer = hint_layer(platform);
-    let key = {
-        let mut hasher = DefaultHasher::new();
-        hint_key(state, platform).hash(&mut hasher);
-        layer.hash(&mut hasher);
-        hasher.finish()
-    };
+    let key = hint_key(state, platform, &layer);
     let resolve = || {
         let sources = default_sources(platform, &state.profile_order);
         resolve_bindings_on(&sources, &state.settings.shortcuts, &layer)
@@ -964,15 +965,16 @@ fn with_hint_map<R>(state: &BrowserState, read: impl FnOnce(&ShortcutMap, Platfo
             *resolved = Some((key, resolve()));
         }
         match resolved.as_ref() {
-            Some((_, map)) => read(map, platform),
-            None => read(&resolve(), platform),
+            Some((_, map)) => read(map, platform, key),
+            None => read(&resolve(), platform, key),
         }
     })
 }
 
-fn hint_key(state: &BrowserState, platform: Platform) -> u64 {
+fn hint_key(state: &BrowserState, platform: Platform, layer: &ShiftLayer) -> u64 {
     let mut hasher = DefaultHasher::new();
     platform.hash(&mut hasher);
+    layer.hash(&mut hasher);
     for (command, keys) in &state.settings.shortcuts {
         command.hash(&mut hasher);
         keys.hash(&mut hasher);
@@ -1021,6 +1023,12 @@ mod tests {
         };
         for (keys, id) in [
             ("ctrl-j", "downloads"),
+            ("ctrl-h", "showHistory"),
+            ("ctrl-u", "viewSource"),
+            ("ctrl-shift-delete", "clearBrowsingData"),
+            ("ctrl-shift-o", "manageBookmarks"),
+            ("f3", "findNext"),
+            ("shift-f3", "findPrevious"),
             ("f6", "focusCommandBar"),
             ("ctrl-f", "findInPage"),
             ("ctrl-t", "newTab"),
@@ -1032,7 +1040,19 @@ mod tests {
             );
         }
         assert_eq!(command("ctrl-j", PageKeyReach::Reserved), None);
-        for keys in ["ctrl-c", "ctrl-v", "ctrl-a", "ctrl-z"] {
+        for (keys, id) in [("ctrl-z", "std:undo:"), ("ctrl-shift-z", "std:redo:")] {
+            assert_eq!(
+                command(keys, PageKeyReach::Unhandled).as_deref(),
+                Some(id),
+                "{keys} the page had nothing to undo with reaches tab history"
+            );
+            assert_eq!(
+                command(keys, PageKeyReach::Reserved),
+                None,
+                "{keys} reaches the page first"
+            );
+        }
+        for keys in ["ctrl-c", "ctrl-v", "ctrl-a"] {
             assert_eq!(
                 command(keys, PageKeyReach::Unhandled),
                 None,
@@ -1072,6 +1092,7 @@ mod tests {
             reserved_command_on(Platform::Linux, &sources, &map, &keys, false)
         };
         for (keys, id) in [
+            ("ctrl-shift-a", "searchTabs"),
             ("ctrl-t", "newTab"),
             ("ctrl-w", "closeTab"),
             ("ctrl-shift-t", "reopenClosedTab"),
@@ -1154,7 +1175,7 @@ mod tests {
                 for keys in keystrokes_on(Platform::Linux, shortcut, &us) {
                     if let Some(id) = in_little(&keys) {
                         assert!(
-                            crate::little_ardia::handles_command(&id),
+                            crate::little_ardia::handles_command_on(Platform::Linux, &id),
                             "{keys} ran {id}, which Little Ardia's handler ignores"
                         );
                         assert!(
@@ -1320,6 +1341,22 @@ mod tests {
         assert_eq!(table.command(4, 1 << 17), Some("nextProfile"));
     }
 
+    #[test]
+    fn a_select_tab_variant_can_take_a_side_button() {
+        let mut state = BrowserState::default();
+        std::sync::Arc::make_mut(&mut state.settings)
+            .mouse_shortcuts
+            .extend([
+                ("selectTab:3".into(), vec!["mouse:4".into()]),
+                ("selectTab:9".into(), vec!["mouse:5".into()]),
+                ("selectTab".into(), vec!["mouse:middle".into()]),
+            ]);
+        let table = MouseShortcutTable::of(&state);
+        assert_eq!(table.command(2, 0), None);
+        assert_eq!(table.command(3, 0), Some("selectTab:3"));
+        assert_eq!(table.command(4, 0), None);
+    }
+
     use ardia_state::shortcuts::Modifiers;
 
     #[test]
@@ -1402,10 +1439,10 @@ mod tests {
 
     #[test]
     fn browser_chrome_shortcuts_are_reserved_from_the_page() {
-        assert!(is_reserved("newTab"));
-        assert!(is_reserved("selectTab:3"));
-        assert!(is_reserved("switchProfile:p-1"));
-        assert!(!is_reserved("back"));
+        assert!(is_reserved_on(Platform::current(), "newTab"));
+        assert!(is_reserved_on(Platform::current(), "selectTab:3"));
+        assert!(is_reserved_on(Platform::current(), "switchProfile:p-1"));
+        assert!(!is_reserved_on(Platform::current(), "back"));
         assert!(!is_reserved_on(Platform::Mac, "toggleSidebar"));
         assert!(handled_by_platform("std:copy:"));
         assert!(!handled_by_platform("std:closeWindow:"));
@@ -1484,6 +1521,7 @@ mod tests {
                 .map(|id| id.to_string())
         };
         for (keys, id) in [
+            ("ctrl-shift-a", "searchTabs"),
             ("ctrl-t", "newTab"),
             ("ctrl-w", "closeTab"),
             ("ctrl-shift-t", "reopenClosedTab"),
@@ -1495,7 +1533,21 @@ mod tests {
             assert_eq!(command(keys, &browser).as_deref(), Some(id), "{keys}");
         }
         for keys in [
-            "ctrl-c", "ctrl-v", "ctrl-a", "ctrl-f", "ctrl-z", "t", "escape",
+            "ctrl-c",
+            "ctrl-v",
+            "ctrl-a",
+            "ctrl-f",
+            "ctrl-z",
+            "t",
+            "escape",
+            "ctrl-u",
+            "ctrl-h",
+            "ctrl-g",
+            "ctrl-shift-g",
+            "ctrl-shift-o",
+            "ctrl-shift-delete",
+            "f3",
+            "shift-f3",
         ] {
             assert_eq!(command(keys, &browser), None, "{keys} stays with the page");
         }
@@ -1518,6 +1570,124 @@ mod tests {
             None,
             "a window with no browser context takes nothing from a page"
         );
+    }
+
+    #[gpui::test]
+    fn desktop_undo_keys_reach_ardia_after_a_focused_text_field_passes_them_on(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mac_sources = default_sources(Platform::Mac, &[]);
+        let mac_map = resolve_bindings(&mac_sources, std::iter::empty());
+        let mac_undo = cx.read(|cx| command_bindings_on(Platform::Mac, &mac_sources, &mac_map, cx));
+        assert!(
+            !mac_undo.iter().any(|binding| {
+                binding
+                    .action()
+                    .as_any()
+                    .downcast_ref::<RunCommand>()
+                    .is_some_and(|run| UNDO_HISTORY.contains(&run.id.as_ref()))
+            }),
+            "the Mac Edit menu owns Undo and Redo"
+        );
+        for platform in [Platform::Windows, Platform::Linux] {
+            assert!(!handled_by_platform_on(platform, "std:undo:"));
+            assert!(!handled_by_platform_on(platform, "std:redo:"));
+            assert!(handled_by_platform_on(platform, "std:copy:"));
+            let sources = default_sources(platform, &[]);
+            let map = resolve_bindings(&sources, std::iter::empty());
+            cx.update(|cx| {
+                cx.clear_key_bindings();
+                cx.bind_keys(command_bindings_on(platform, &sources, &map, cx));
+                cx.bind_keys([
+                    KeyBinding::new("ctrl-z", text_input::Undo, Some(text_input::CONTEXT)),
+                    KeyBinding::new("ctrl-shift-z", text_input::Redo, Some(text_input::CONTEXT)),
+                ]);
+            });
+            let window = gpui::KeyContext::parse(&format!("{APP_CONTEXT} {BROWSER_CONTEXT}"))
+                .expect("window context");
+            let field = gpui::KeyContext::parse(text_input::CONTEXT).expect("field context");
+            let little = gpui::KeyContext::parse(&format!("{APP_CONTEXT} {LITTLE_CONTEXT}"))
+                .expect("little context");
+            let actions = |keys: &'static str, contexts: Vec<gpui::KeyContext>| {
+                let keystroke = gpui::Keystroke::parse(keys).expect("keys");
+                cx.read(move |cx| {
+                    let (bindings, _) = cx
+                        .key_bindings()
+                        .borrow()
+                        .bindings_for_input(std::slice::from_ref(&keystroke), &contexts);
+                    bindings
+                        .iter()
+                        .map(|binding| {
+                            let action = binding.action();
+                            match action.as_any().downcast_ref::<RunCommand>() {
+                                Some(run) => run.id.to_string(),
+                                None if action
+                                    .as_any()
+                                    .downcast_ref::<RunReservedCommand>()
+                                    .is_some() =>
+                                {
+                                    "reserved".to_owned()
+                                }
+                                None => action.name().to_owned(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
+            for (keys, id, field_action) in [
+                ("ctrl-z", "std:undo:", text_input::Undo.name()),
+                ("ctrl-shift-z", "std:redo:", text_input::Redo.name()),
+            ] {
+                assert_eq!(
+                    actions(keys, vec![window.clone()]),
+                    vec![id.to_owned()],
+                    "{keys} runs {id} on {platform:?} when no text field has focus"
+                );
+                assert_eq!(
+                    page_command_on(
+                        platform,
+                        &sources,
+                        &map,
+                        &[keys.to_owned()],
+                        true,
+                        PageKeyReach::Unhandled
+                    )
+                    .as_deref(),
+                    Some(id),
+                    "{keys} reaches Little Ardia when the page declines it on {platform:?}"
+                );
+                assert_eq!(
+                    actions(keys, vec![little.clone()]),
+                    vec![id.to_owned()],
+                    "{keys} runs {id} in Little Ardia on {platform:?}"
+                );
+                assert_eq!(
+                    actions(keys, vec![window.clone(), field.clone()]),
+                    vec![field_action.to_owned(), id.to_owned()],
+                    "a focused text field undoes its own typing first on {platform:?}"
+                );
+            }
+            assert_eq!(
+                map.primary("reopenClosedTab")
+                    .and_then(|shortcut| keystroke_on(platform, shortcut))
+                    .as_deref(),
+                Some("ctrl-shift-t")
+            );
+            for keys in ["ctrl-z", "ctrl-shift-z"] {
+                assert_eq!(
+                    page_command_on(
+                        platform,
+                        &sources,
+                        &map,
+                        &[keys.to_owned()],
+                        false,
+                        PageKeyReach::Reserved,
+                    ),
+                    None,
+                    "{keys} reaches a focused page first on {platform:?}"
+                );
+            }
+        }
     }
 
     #[gpui::test]
@@ -1548,6 +1718,10 @@ mod tests {
                 ("newTab", "ctrl-t", "Ctrl+T"),
                 ("openSettings", "ctrl-,", "Ctrl+,"),
                 ("focusCommandBar", "ctrl-l", "Ctrl+L"),
+                ("copyUrl", "ctrl-shift-c", "Ctrl+Shift+C"),
+                ("reload", "ctrl-r", "Ctrl+R"),
+                ("closeTab", "ctrl-w", "Ctrl+W"),
+                ("openFile", "ctrl-o", "Ctrl+O"),
                 ("newWindow", "ctrl-n", "Ctrl+N"),
                 ("std:quit:", "ctrl-shift-q", "Ctrl+Shift+Q"),
             ] {

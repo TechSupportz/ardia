@@ -1,5 +1,5 @@
 {
-  "inputs": "119b703183c8cff92f0d2ef6a0326a79054b64a71ea61c8b30fe7ded51cd1e62",
+  "inputs": "e72275695b0b77bfd74bc31e3f1f4cd5ab80987ebea584788b268d6aec26ed41",
   "packages": [
     {
       "name": "@babel/runtime",
@@ -88,12 +88,6 @@
     {
       "name": "expo-constants",
       "version": "58.0.16",
-      "license": "MIT",
-      "url": "https://github.com/expo/expo"
-    },
-    {
-      "name": "expo-haptics",
-      "version": "58.0.8",
       "license": "MIT",
       "url": "https://github.com/expo/expo"
     },

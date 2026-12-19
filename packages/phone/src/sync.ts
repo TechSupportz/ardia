@@ -86,6 +86,7 @@ export type SyncedView = {
   syncedAt: number | null;
   selectedProfileId: string | null;
   shownProfileId?: string | null;
+  selectionSequence?: number;
   cacheRead?: boolean;
   pendingPins?: { profileSyncId: string; url: string }[];
   receivers: SyncedDevice[];
@@ -101,9 +102,14 @@ export type SyncEvent =
   | { name: "sync.status"; status: SyncStatus }
   | { name: "sync.view"; view: SyncedView }
   | { name: "sync.incoming"; tabs: ReceivedTab[] }
-  | { name: "sync.inbox"; count: number };
+  | { name: "sync.inbox"; count: number }
+  | { name: "sync.shareFailed" };
 
-export type SendState = "published" | "queued" | "missingSpace" | "oversized";
+export type ShareSendFailure = "syncOff" | "macGone" | "notSent" | "expired" | "unsupported" | "missingSpace" | "oversized";
+
+type ShareFailureNotice = { id: string; device: string; reason: ShareSendFailure };
+
+export type SendState = "published" | "queued" | "pendingRecovery" | "missing" | "missingSpace" | "oversized";
 
 type SyncNative = {
   addListener(eventName: "onSyncEvent", listener: (event: SyncEvent) => void): Subscription;
@@ -124,9 +130,12 @@ type SyncNative = {
   syncNow(): Promise<void>;
   isCycleRunning?(): Promise<boolean>;
   setDeviceName(name: string): Promise<void>;
-  selectProfile(profileSyncId: string | null): Promise<void>;
+  selectProfile(profileSyncId: string | null, sequence: number | null): Promise<void>;
   receivers(profileSyncId: string | null): Promise<SyncedDevice[]>;
   send(url: string, title: string, deviceId: string, profileSyncId: string | null, fromPrivateTab: boolean, key: string | null): Promise<boolean>;
+  nextShareFailure?(): Promise<ShareFailureNotice | null>;
+  acknowledgeShareFailure?(id: string, reason: ShareSendFailure): Promise<void>;
+  setShareTelemetryPrivate?(isPrivate: boolean): void;
   sendState?(key: string): Promise<SendState | null>;
   pinToMac(url: string, title: string, profileSyncId: string | null, fromPrivateTab: boolean): Promise<boolean>;
   clearIncoming(): Promise<void>;
@@ -161,10 +170,13 @@ export const sync = {
   isCycleRunning: (): Promise<boolean> => native().isCycleRunning?.() ?? Promise.resolve(false),
   knowsCycle: (): boolean => typeof native().isCycleRunning === "function",
   setDeviceName: (name: string) => native().setDeviceName(name),
-  selectProfile: (profileSyncId: string | null) => native().selectProfile(profileSyncId),
+  selectProfile: (profileSyncId: string | null, sequence: number | null = null) => native().selectProfile(profileSyncId, sequence),
   receivers: (profileSyncId: string | null = null) => native().receivers(profileSyncId),
   send: (tab: { url: string; title: string; deviceId: string; profileSyncId?: string | null; fromPrivateTab?: boolean; key?: string | null }) =>
     native().send(tab.url, tab.title, tab.deviceId, tab.profileSyncId ?? null, tab.fromPrivateTab ?? false, tab.key ?? null),
+  nextShareFailure: (): Promise<ShareFailureNotice | null> => native().nextShareFailure?.() ?? Promise.resolve(null),
+  acknowledgeShareFailure: (notice: ShareFailureNotice) => native().acknowledgeShareFailure?.(notice.id, notice.reason) ?? Promise.resolve(),
+  setShareTelemetryPrivate: (isPrivate: boolean) => native().setShareTelemetryPrivate?.(isPrivate),
   sendState: (key: string): Promise<SendState | null> =>
     native().sendState ? native().sendState!(key) : Promise.resolve(null),
   pinToMac: (tab: { url: string; title: string; profileSyncId?: string | null; fromPrivateTab?: boolean }) =>

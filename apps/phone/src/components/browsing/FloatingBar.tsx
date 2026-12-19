@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, type ComponentProps, type RefObject } from "react";
 import { searchState } from "../../state/search/store";
 import { markShownFrame } from "../../platform/lab";
-import { Platform, StyleSheet, View, type GestureResponderEvent, type ViewInstance } from "react-native";
-import Animated, { runOnJS, useAnimatedProps, useAnimatedStyle, useSharedValue, type SharedValue } from "react-native-reanimated";
+import { Platform, Pressable, StyleSheet, Text, View, type GestureResponderEvent, type ViewInstance } from "react-native";
+import Animated, { ReduceMotion, runOnJS, useAnimatedProps, useAnimatedStyle, useSharedValue, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { tabSwitchCuts } from "../../state/browse/tabSwitch";
 import { pageBarPreviewShown } from "../../state/browse/deckPull";
 import { canCutDeckFromTap, cutDeckFromTabsTap, tabsPressedOnPhone, useBrowse } from "../../state/browse/store";
 import { deckTurn } from "../../state/browse/deckTurn";
 import { focusForScreenReader } from "../ui/coverFocus";
-import { IDLE_PLUS_TOUCH, isTouchRelease, NO_EARLY_REVEAL, plusTouchDown, plusTouchUp, pressWithReveal, revealStandbyOnPress, useStandbyLayout, type EarlyReveal, type PlusTouch } from "../../state/search/standbyReveal";
+import { isTouchRelease } from "../../state/search/standbyReveal";
 import { currentTabs } from "../../state/tabs/store";
 import { useBarReturn } from "./barReturn";
 import { AddressFace, AddressLeaf, DestinationFallbackLeaf } from "./AddressFace";
@@ -19,26 +19,27 @@ import { UiFrameMark, uiFrameMarkStyle } from "../ui/UiFrameMark";
 import { NotSecureLock } from "./NotSecureLock";
 import { haptics } from "../../state/app/haptics";
 import { TabsMenuTrigger } from "./tabsMenu";
-import { AddressMenuTrigger, BrowsingPlusMenuTrigger } from "./addressMenu";
+import { AddressMenuTrigger } from "./addressMenu";
 import { display } from "../../state/search/omnibox";
 import type { BrowserTab } from "../../state/tabs/tabModels";
-import { BarPlusGlyph, capsule, chromeLayout, ChromeSurface, floatingBarLayout, LoadWash, PlateInk, PressInPlace, Symbol, useWashTint, type ColorRoles, type LoadWashValues } from "../ui";
-import { newTabLabel } from "./barWords";
+import { capsule, chromeLayout, floatingBarLayout, LoadWash, PlateInk, PressInPlace, Symbol, tabsMotion, useReduceMotion, useWashTint, type ColorRoles, type LoadWashValues } from "../ui";
 import { openPageMenuFrom } from "./pageMenuOpener";
 import { privateMark } from "../ui/IncognitoSpecs";
 import { PressedGlyph } from "../ui/PressInPlace";
 import { glassFadeMs } from "../ui/motion";
 import { useFoldGlyphs, type BarFoldLook } from "./HostPill";
 import { useGlassTrace } from "../../state/search/searchTiming";
-import { TabStack } from "./BottomBar";
 import { barReturnedToPage, deckPull } from "../../state/browse/deckPull";
 import { FabricCatchUp } from "../ui/FabricCatchUp";
-import { useDeckOwnsBar } from "../../state/browse/hooks";
+import { useDeckOwnsBar, usePageInsecure } from "../../state/browse/hooks";
+import { pageIsInsecure, type PageSecuritySnapshot } from "../../lib/addressSecurity";
 import { usePageBusy } from "../../state/page/hooks";
 import { PullGhost, PullGlyphs } from "./PagePull";
 import { DeckLeadingGlyph, PlusGlyph, SearchTabsGlyph, SearchTabsGlyphs } from "../tabs/DeckBarGlyphs";
 import { DUO_PLUS_ABOVE, type DuoSqueeze } from "../../lib/bottomBarSpan";
+import { navControlWidth, navForwardWidth } from "../../lib/barNavLayout";
 import { pageWords } from "../../lib/sharedWords";
+import { BarGlass, barMergeTravel, useBarSystemGlass } from "./BarGlass";
 
 type Props = {
   tab: BrowserTab;
@@ -48,15 +49,18 @@ type Props = {
   order: BrowserTab[];
   roles: ColorRoles;
   dark: boolean;
-  showsPlus: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
   anchors?: boolean;
   duo?: DuoBar | null;
   deckLeadsWithSpaces?: boolean;
+  addressGesture?: ReturnType<typeof Gesture.Pan>;
   onTabs: () => void;
   onTabsMenu: () => void;
   onStep: (delta: -1 | 1) => void;
   onAddress: () => void;
-  onPlus: () => void;
+  onBack: () => void;
+  onForward: () => void;
   onMore: () => void;
   fold?: BarFoldLook | null;
   wash?: LoadWashValues | null;
@@ -109,6 +113,7 @@ function useHereAddress(swipe: SwipeAddresses | null, ownerId: string) {
 type LandedLeafProps = { tab: BrowserTab; side: -1 | 0 | 1; ownerId: string; cursor: SharedValue<string> };
 
 function LandedLeaf({ tab, side, ownerId, cursor }: LandedLeafProps) {
+  const insecure = usePageInsecure(tab.id, tab.url);
   const shown = useAnimatedStyle(() => {
     const at = cursor.value;
     return { opacity: landedLeafShown(at, tab.id, ownerId) ? 1 : 0 };
@@ -120,7 +125,7 @@ function LandedLeaf({ tab, side, ownerId, cursor }: LandedLeafProps) {
   const named = side < 0 ? "Left" : side > 0 ? "Right" : "Self";
   return (
     <Animated.View testID={`floatingBarLanded${named}`} collapsable={false} pointerEvents="none" importantForAccessibility="no-hide-descendants" accessibilityElementsHidden style={[StyleSheet.absoluteFill, styles.addressStack, shown]}>
-      <AddressLeaf address={barAddress(tab)} testIDPrefix={`floatingBar${named}`} style={styles.addressHit} />
+      <AddressLeaf address={barAddress(tab, insecure)} testIDPrefix={`floatingBar${named}`} style={styles.addressHit} centered />
       {side !== 0 ? <UiFrameMark testID="landedBarMark" markWhenShown={`dest-bar:${tab.id}`} style={[uiFrameMarkStyle, marked]} /> : null}
     </Animated.View>
   );
@@ -145,8 +150,10 @@ export function spokenDestination(side: -1 | 0 | 1, here: string, left: string, 
 type BarWords = { shownId: string; here: string; left: string; right: string; leftId: string; rightId: string; span: number; table: Record<string, string> };
 
 function useBarWords(swipe: SwipeAddresses | null, shownId: string, here: string) {
-  const left = swipe?.left ? spokenAddress(barAddress(swipe.left)) : "";
-  const right = swipe?.right ? spokenAddress(barAddress(swipe.right)) : "";
+  const leftInsecure = usePageInsecure(swipe?.left?.id ?? null, swipe?.left?.url ?? null);
+  const rightInsecure = usePageInsecure(swipe?.right?.id ?? null, swipe?.right?.url ?? null);
+  const left = swipe?.left ? spokenAddress(barAddress(swipe.left, leftInsecure)) : "";
+  const right = swipe?.right ? spokenAddress(barAddress(swipe.right, rightInsecure)) : "";
   const leftId = swipe?.left?.id ?? "";
   const rightId = swipe?.right?.id ?? "";
   const span = swipe?.span ?? 0;
@@ -204,20 +211,20 @@ export function siteHost(url: string): string | null {
 
 export const spokenAddress = (address: BarAddress | null): string => (address ? [address.isPrivate ? "Incognito" : null, address.insecure ? "Not Secure" : null, address.host].filter(Boolean).join(", ") : "");
 
-export function barAddress(tab: BrowserTab): BarAddress {
+export function barAddress(tab: BrowserTab, security?: PageSecuritySnapshot | boolean | null): BarAddress {
   const shown = display(tab.url);
-  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(tab.url)?.[1]?.toLowerCase() ?? null;
+  const insecure = typeof security === "boolean" ? security : pageIsInsecure(tab.url, security);
   return {
     tabId: tab.id,
     host: withoutPort(shown.host, tab.url) || tab.title || pageWords.untitledTab,
-    insecure: scheme === "http",
+    insecure,
     isPrivate: tab.isPrivate,
     iconUrl: tab.faviconUrl,
     pageUrl: tab.url || null,
   };
 }
 
-export function FloatingBar({ tab, preview = null, standsIn = false, privateLook, order, roles, dark, showsPlus, anchors = true, duo = null, deckLeadsWithSpaces = false, fold = null, wash = null, swipe = null, handover, onTabs, onTabsMenu, onStep, onAddress, onPlus, onMore }: Props) {
+export function FloatingBar({ tab, preview = null, standsIn = false, privateLook, order, roles, dark, canGoBack = false, canGoForward = false, anchors = true, duo = null, deckLeadsWithSpaces = false, addressGesture, fold = null, wash = null, swipe = null, handover, onTabs, onTabsMenu, onStep, onAddress, onBack, onForward, onMore }: Props) {
   const previewId = preview?.id ?? null;
   const previewHides = useAnimatedStyle(() => {
     const lifted = destination.id.value;
@@ -234,7 +241,9 @@ export function FloatingBar({ tab, preview = null, standsIn = false, privateLook
   useLayoutEffect(() => markShownFrame(`bar:${tab.id}`), [tab.id]);
   const landedHere = useHereAddress(swipe, tab.id);
   const washTint = useWashTint(looksPrivate, dark);
-  const address = barAddress(tab);
+  const insecure = usePageInsecure(tab.id, tab.url);
+  const previewInsecure = usePageInsecure(preview?.id ?? null, preview?.url ?? null);
+  const address = barAddress(tab, insecure);
   const { spoken, backShown } = useSpokenAddress(swipe, tab.id, spokenAddress(address));
   const menuButton = useRef<ViewInstance>(null);
   const returning = useBarReturn();
@@ -275,7 +284,7 @@ export function FloatingBar({ tab, preview = null, standsIn = false, privateLook
     };
   }, [tab.id, handed, focusTarget]);
   const swaps = handed || wasHanded.current;
-  const handedBack = swaps ? { ...returning, centreGlass: { shown: returning.centreGlass.shown && !handed, shownMs: 0 }, sidesGlass: { shown: returning.sidesGlass.shown && !handed, shownMs: 0 } } : returning;
+  const handedBack = swaps ? { ...returning, centreGlass: { shown: returning.centreGlass.shown && !handed, shownMs: 0 }, sidesGlass: { shown: returning.sidesGlass.shown && !handed, shownMs: 0 }, plusGlass: { shown: returning.plusGlass.shown && !handed, shownMs: 0 } } : returning;
   const back = useFoldedGlass(handedBack, fold?.glass ?? true);
   useGlassTrace("address", back.centreGlass);
   useGlassTrace("sides", back.sidesGlass);
@@ -295,22 +304,28 @@ export function FloatingBar({ tab, preview = null, standsIn = false, privateLook
   const addressFade = useAnimatedStyle(() => (squeeze ? { opacity: 1 - shut(progress.value) } : { opacity: 1 }), [squeeze]);
   const dotsFade = useAnimatedStyle(() => (squeeze && address.insecure ? { opacity: 1 - shut(progress.value) } : { opacity: 1 }), [squeeze, address.insecure]);
   const lockFade = useAnimatedStyle(() => ({ opacity: shut(progress.value) }));
+  const reduceMotion = useReduceMotion();
+  const merges = useBarSystemGlass() && fold !== null && !reduceMotion;
+  const foldProgress = fold?.progress ?? idle;
+  const leadingMerge = useAnimatedStyle(() => ({ transform: [{ translateX: merges ? barMergeTravel(foldProgress.value, reduceMotion) : 0 }] }), [merges, reduceMotion]);
+  const trailingMerge = useAnimatedStyle(() => ({ transform: [{ translateX: merges ? -barMergeTravel(foldProgress.value, reduceMotion) : 0 }] }), [merges, reduceMotion]);
   const leading = (
     <Animated.View testID="floatingBarLeading" collapsable={false} style={back.leading} pointerEvents={back.sidesShown ? "box-none" : "none"} importantForAccessibility={back.sidesShown ? "auto" : "no-hide-descendants"} accessibilityElementsHidden={!back.sidesShown}>
-      <FloatingTabsButton tab={styledTab} order={order} roles={roles} dark={dark} testID="floatingBarTabs" glass={back.sidesGlass} glyphs={back.leadingGlyphs} fold={fold} ghost={!handed} ghostSpaces={deckLeadsWithSpaces} swipe={swipe} onTabs={onTabs} onTabsMenu={onTabsMenu} onStep={onStep} />
+      <Animated.View testID="floatingBarLeadingMerge" collapsable={false} style={leadingMerge} pointerEvents="box-none">
+        <FloatingTabsButton tab={styledTab} order={order} roles={roles} dark={dark} testID="floatingBarTabs" glass={back.sidesGlass} glyphs={back.leadingGlyphs} fold={fold} ghost={!handed} ghostSpaces={deckLeadsWithSpaces} swipe={swipe} onTabs={onTabs} onTabsMenu={onTabsMenu} onStep={onStep} />
+      </Animated.View>
     </Animated.View>
   );
   const trailing = (
-    <Animated.View testID="floatingBarTrailing" collapsable={false} style={[styles.circleHit, back.trailing]} pointerEvents={back.sidesShown ? "box-none" : "none"} importantForAccessibility={back.sidesShown ? "auto" : "no-hide-descendants"} accessibilityElementsHidden={!back.sidesShown}>
-      <FloatingPlusButton tab={styledTab} dark={dark} testID="floatingBarPlus" glass={back.sidesGlass} glyphs={back.trailingGlyphs} fold={fold} ghost={!handed} swipe={swipe} hidden={!showsPlus} onPlus={onPlus} />
+    <Animated.View testID="floatingBarTrailing" collapsable={false} style={back.trailing} pointerEvents={back.sidesShown ? "box-none" : "none"} importantForAccessibility={back.sidesShown ? "auto" : "no-hide-descendants"} accessibilityElementsHidden={!back.sidesShown}>
+      <Animated.View testID="floatingBarTrailingMerge" collapsable={false} style={trailingMerge} pointerEvents="box-none">
+        <FloatingNavButton tab={styledTab} dark={dark} testID="floatingBarNav" glass={back.sidesGlass} glyphs={back.trailingGlyphs} fold={fold} ghost={!handed} canGoBack={canGoBack} canGoForward={canGoForward} expands={!inStrip} onBack={onBack} onForward={onForward} />
+      </Animated.View>
     </Animated.View>
   );
-  return (
-    <>
-    <View testID="floatingBar" style={styles.row} pointerEvents="box-none">
-      {inStrip ? null : leading}
-      <Animated.View testID="floatingBarCentre" nativeID={ids?.anchor} collapsable={false} style={[styles.addressSlot, centreSqueeze]} pointerEvents={back.centreShown ? "box-none" : "none"} importantForAccessibility={back.centreShown ? "auto" : "no-hide-descendants"} accessibilityElementsHidden={!back.centreShown}>
-      <ChromeSurface testID="floatingBarAddress" shape="capsule" cornerRadius={capsule(floatingBarLayout.control)} incognito={looksPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={back.centreGlass.shown} shownMs={back.centreGlass.shownMs} style={[styles.address, squeeze ? styles.squeezes : null]}>
+  const addressVisual = (
+      <View testID="floatingBarAddressVisual" nativeID={ids?.anchor} collapsable={false} style={styles.addressSlot}>
+      <BarGlass testID="floatingBarAddress" shape="capsule" cornerRadius={capsule(floatingBarLayout.control)} incognito={looksPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={back.centreGlass.shown} shownMs={back.centreGlass.shownMs} style={[styles.address, squeeze ? styles.squeezes : null]}>
         <Animated.View testID="floatingBarCentreGlyphs" nativeID={ids?.face} collapsable={false} style={[styles.addressRow, back.centreGlyphs]}>
         <Animated.View testID="floatingBarFoldGlyphs" collapsable={false} style={[styles.addressRow, centreFold]}>
         <PullGlyphs style={styles.addressRow}>
@@ -319,20 +334,20 @@ export function FloatingBar({ tab, preview = null, standsIn = false, privateLook
         <Animated.View testID="floatingBarAddressStack" collapsable={false} style={[styles.addressStack, landedHere, previewHides]} pointerEvents="box-none">
           <AddressMenuTrigger tab={tab} onMore={() => openPageMenuFrom(() => menuButton.current, onMore)} style={styles.addressStack}>
             {({ onLongPress, screenReaderActions }) => (
-              <AddressFace address={address} testIDPrefix="floatingBar" style={styles.addressHit} onPress={onAddress} onLongPress={onLongPress} onPressIn={haptics.barPress} actions={screenReaderActions} hasMenu pressRef={addressButton} spoken={SPEAKS_LANDED_ADDRESS && tabSwitchCuts() ? spoken : undefined} />
+              <AddressFace address={address} testIDPrefix="floatingBar" style={styles.addressHit} onPress={onAddress} onLongPress={onLongPress} onPressIn={haptics.barPress} actions={screenReaderActions} hasMenu pressRef={addressButton} spoken={SPEAKS_LANDED_ADDRESS && tabSwitchCuts() ? spoken : undefined} centered />
             )}
           </AddressMenuTrigger>
         </Animated.View>
         {preview ? (
           <Animated.View testID="floatingBarPreview" collapsable={false} pointerEvents="none" importantForAccessibility="no-hide-descendants" accessibilityElementsHidden style={[StyleSheet.absoluteFill, styles.addressStack, previewShows]}>
-            <AddressLeaf address={barAddress(preview)} testIDPrefix="floatingBarPreview" style={styles.addressHit} />
+            <AddressLeaf address={barAddress(preview, previewInsecure)} testIDPrefix="floatingBarPreview" style={styles.addressHit} centered />
           </Animated.View>
         ) : null}
-        {standsIn ? <DestinationFallbackLeaf shownId={tab.id} leafId={previewId} style={styles.addressHit} /> : null}
+        {standsIn ? <DestinationFallbackLeaf shownId={tab.id} leafId={previewId} style={styles.addressHit} centered /> : null}
         {swipe ? landedLeaves(swipe, tab).map((leaf) => <LandedLeaf key={leaf.tab.id} tab={leaf.tab} side={leaf.side} ownerId={tab.id} cursor={swipe.cursor} />) : null}
         </Animated.View>
         {squeezed ? null : <DownloadIndicator testID="floatingBarDownloads" />}
-        <PressInPlace ref={menuButton} label={squeezed ? `Page Menu, ${spokenAddress(address)}` : "Page Menu"} busy={squeezed ? squeezedBusy : undefined} onPress={() => openPageMenuFrom(() => menuButton.current, onMore)} onPressIn={haptics.barPress} round style={styles.menu}>
+        <PressInPlace ref={menuButton} label={squeezed ? `Page Menu, ${spokenAddress(address)}` : "Page Menu"} busy={squeezed ? squeezedBusy : undefined} onPress={() => openPageMenuFrom(() => menuButton.current, onMore)} onPressIn={haptics.barPress} scales={false} round style={styles.menu}>
           <Animated.View style={[styles.menuGlyph, dotsFade]}>
             <PlateInk>{(plate) => <Symbol name="ellipsis" size={floatingBarLayout.menuSymbol} color={plate.chrome.foreground} />}</PlateInk>
           </Animated.View>
@@ -356,7 +371,18 @@ export function FloatingBar({ tab, preview = null, standsIn = false, privateLook
             )}
           </PullGhost>
         )}
-      </ChromeSurface>
+      </BarGlass>
+      </View>
+  );
+  return (
+    <>
+    <View testID="floatingBar" style={styles.row} pointerEvents="box-none">
+      {inStrip ? null : leading}
+      <Animated.View testID="floatingBarCentre" collapsable={false} style={[styles.addressSlot, centreSqueeze]} pointerEvents={back.sidesShown ? "box-none" : "none"} importantForAccessibility={back.centreShown ? "auto" : "no-hide-descendants"} accessibilityElementsHidden={!back.centreShown}>
+      {addressGesture ? <GestureDetector gesture={addressGesture}>{addressVisual}</GestureDetector> : addressVisual}
+      {!back.centreShown && back.sidesShown && !squeezed ? (
+        <Pressable testID="floatingBarReopen" accessible={false} importantForAccessibility="no" onPress={onAddress} onPressIn={haptics.barPress} style={StyleSheet.absoluteFill} />
+      ) : null}
       </Animated.View>
       {inStrip ? null : trailing}
     </View>
@@ -383,7 +409,7 @@ function BarMotionCatchUp({ fold }: { fold: BarFoldLook }) {
   return <FabricCatchUp motion={barMotionNow} testID="floatingBarFabricCatchUp" />;
 }
 
-function useFoldedGlass<Back extends { centreGlass: { shown: boolean; shownMs: number }; sidesGlass: { shown: boolean; shownMs: number } }>(back: Back, unfolded: boolean): Back {
+function useFoldedGlass<Back extends { centreGlass: { shown: boolean; shownMs: number }; sidesGlass: { shown: boolean; shownMs: number }; plusGlass: { shown: boolean; shownMs: number } }>(back: Back, unfolded: boolean): Back {
   const was = useRef(unfolded);
   const flips = was.current !== unfolded;
   useEffect(() => {
@@ -391,7 +417,7 @@ function useFoldedGlass<Back extends { centreGlass: { shown: boolean; shownMs: n
   }, [unfolded]);
   if (unfolded && !flips) return back;
   const fade = (glass: { shown: boolean; shownMs: number }) => ({ shown: glass.shown && unfolded, shownMs: flips && Platform.OS !== "android" ? glassFadeMs : glass.shownMs });
-  return { ...back, centreGlass: fade(back.centreGlass), sidesGlass: fade(back.sidesGlass) };
+  return { ...back, centreGlass: fade(back.centreGlass), sidesGlass: fade(back.sidesGlass), plusGlass: fade(back.plusGlass) };
 }
 
 const TABS_LONG_PRESS_MS = 500;
@@ -468,15 +494,16 @@ export function FloatingTabsButton({ tab, order, roles, dark, testID, glass, gly
           onPressIn={haptics.barPress}
           onLongPress={onLongPress ? pressHeld : undefined}
           dims="glyph"
+          scales={false}
           round
           style={styles.circleHit}
         >
-          <ChromeSurface testID={testID} shape="circle" cornerRadius={capsule(floatingBarLayout.control)} incognito={tab.isPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={glass?.shown} shownMs={glass?.shownMs} style={styles.circle}>
+          <BarGlass testID={testID} shape="circle" cornerRadius={capsule(floatingBarLayout.control)} incognito={tab.isPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={glass?.shown} shownMs={glass?.shownMs} style={styles.circle}>
             <PullGlyphs>
               <Animated.View collapsable={false} style={foldGlyphs}>
                 <PressedGlyph>
                   <Animated.View testID={`${testID}Glyphs`} pointerEvents="none" style={glyphs}>
-                    <PlateInk>{(plate) => <TabStack tabs={order.slice(-2)} roles={plate.roles} />}</PlateInk>
+                    <PlateInk>{(plate) => <TabCount count={count} color={plate.chrome.foreground} />}</PlateInk>
                   </Animated.View>
                 </PressedGlyph>
               </Animated.View>
@@ -486,7 +513,7 @@ export function FloatingTabsButton({ tab, order, roles, dark, testID, glass, gly
                 <DeckLeadingGlyph spaces={ghostSpaces} incognito={tab.isPrivate} />
               </PullGhost>
             ) : null}
-          </ChromeSurface>
+          </BarGlass>
         </PressInPlace>
         </GestureDetector>
         );
@@ -495,94 +522,79 @@ export function FloatingTabsButton({ tab, order, roles, dark, testID, glass, gly
   );
 }
 
-export function FloatingPlusButton({ tab, dark, testID, glass, glyphs, fold = null, ghost = false, swipe = null, hidden = false, onPlus }: ButtonProps & { swipe?: SwipeAddresses | null; hidden?: boolean; onPlus: () => void }) {
-  const foldGlyphs = useFoldGlyphs(fold);
-  const plusNow = useRef(onPlus);
-  plusNow.current = onPlus;
-  const pressAccepted = useCallback((reveal: EarlyReveal) => pressWithReveal(reveal, () => plusNow.current()), []);
-  const pressFromButton = useCallback((event?: unknown) => {
-    if (tabSwitchCuts() && isTouchRelease(event)) return;
-    pressWithReveal(NO_EARLY_REVEAL, () => plusNow.current());
-  }, []);
-  const incognito = tab.isPrivate;
-  const tabId = tab.id;
-  const layout = useStandbyLayout();
-  const touch = useSharedValue<PlusTouch>(IDLE_PLUS_TOUCH);
-  const swipeOffset = swipe?.offset ?? null;
-  const holdNow = useRef<((event?: GestureResponderEvent) => void) | undefined>(undefined);
-  const holdPlus = useCallback((pageX: number, pageY: number) => {
-    holdNow.current?.({ nativeEvent: { pageX, pageY } } as GestureResponderEvent);
-  }, []);
-  const pressHeld = useCallback((event?: GestureResponderEvent) => {
-    if (tabSwitchCuts() && isTouchRelease(event)) return;
-    holdNow.current?.(event);
-  }, []);
-  const plusGesture = useMemo(() => {
-    const hold = Gesture.LongPress()
-      .withTestId(`${testID}Hold`)
-      .minDuration(TABS_LONG_PRESS_MS)
-      .maxDistance(TABS_PRESS_DRIFT)
-      .shouldCancelWhenOutside(false)
-      .enabled(tabSwitchCuts() && !hidden)
-      .onStart((event) => {
-        touch.value = IDLE_PLUS_TOUCH;
-        runOnJS(holdPlus)(event.absoluteX, event.absoluteY);
-      });
-    const tap = Gesture.Manual()
-      .withTestId(`${testID}Touch`)
-      .enabled(tabSwitchCuts() && !hidden)
-      .onTouchesDown((event) => {
-        touch.value = plusTouchDown(touch.value, event.numberOfTouches);
-      })
-      .onTouchesUp((event, manager) => {
-        const lifted = event.changedTouches[0];
-        const step = plusTouchUp(touch.value, event.numberOfTouches, lifted?.x ?? -Infinity, lifted?.y ?? -Infinity, floatingBarLayout.control);
-        touch.value = step.touch;
-        if (event.numberOfTouches > 0) return;
-        manager.fail();
-        if (!step.accepted) return;
-        const settled = swipeOffset === null || Math.abs(swipeOffset.value) < 0.5;
-        runOnJS(pressAccepted)(settled ? revealStandbyOnPress(tabId, layout, incognito) : NO_EARLY_REVEAL);
-      })
-      .onTouchesCancelled((_event, manager) => {
-        touch.value = IDLE_PLUS_TOUCH;
-        manager.fail();
-      })
-      .onFinalize(() => {
-        touch.value = IDLE_PLUS_TOUCH;
-      });
-    return Gesture.Race(hold, tap);
-  }, [incognito, tabId, layout, testID, touch, swipeOffset, pressAccepted, holdPlus, hidden]);
+const MOST_TABS_COUNTED = 99;
+
+export const tabCountShown = (count: number) => (count > MOST_TABS_COUNTED ? `${MOST_TABS_COUNTED}+` : String(count));
+
+function TabCount({ count, color }: { count: number; color: string }) {
   return (
-    <View testID={`${testID}Slot`} collapsable={false} pointerEvents={hidden ? "none" : "box-none"} importantForAccessibility={hidden ? "no-hide-descendants" : "auto"} accessibilityElementsHidden={hidden} style={[styles.circleHit, hidden ? styles.plusHidden : null]}>
-    <BrowsingPlusMenuTrigger incognito={tab.isPrivate}>
-      {({ onLongPress }) => {
-        holdNow.current = onLongPress;
-        return (
-        <GestureDetector gesture={plusGesture}>
-        <PressInPlace label={newTabLabel(tab.isPrivate)} hint="Touch and hold for more options." onPress={pressFromButton} onLongPress={onLongPress ? pressHeld : undefined} onPressIn={haptics.barPress} dims="glyph" round style={styles.circleHit}>
-          <ChromeSurface testID={testID} shape="circle" cornerRadius={capsule(floatingBarLayout.control)} incognito={tab.isPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={hidden ? false : glass?.shown} shownMs={glass?.shownMs} style={styles.circle}>
-            <PullGlyphs>
-              <Animated.View collapsable={false} style={foldGlyphs}>
-                <PressedGlyph>
-                  <Animated.View testID={`${testID}Glyphs`} pointerEvents="none" style={glyphs}>
-                    <PlateInk>{(plate) => <BarPlusGlyph testID={`${testID}Glyph`} color={plate.chrome.foreground} />}</PlateInk>
-                  </Animated.View>
-                </PressedGlyph>
-              </Animated.View>
-            </PullGlyphs>
-            {ghost ? (
-              <PullGhost style={styles.ghost}>
-                <PlusGlyph />
-              </PullGhost>
-            ) : null}
-          </ChromeSurface>
-        </PressInPlace>
-        </GestureDetector>
-        );
-      }}
-    </BrowsingPlusMenuTrigger>
+    <View testID="floatingBarTabCount" style={[styles.tabCount, { borderColor: color }]}>
+      <Text testID="floatingBarTabCountText" maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.tabCountText, { color }]}>
+        {tabCountShown(count)}
+      </Text>
     </View>
+  );
+}
+
+export function FloatingNavButton({
+  tab,
+  dark,
+  testID,
+  glass,
+  glyphs,
+  fold = null,
+  ghost = false,
+  canGoBack = false,
+  canGoForward = false,
+  expands = true,
+  onBack,
+  onForward,
+}: ButtonProps & { canGoBack?: boolean; canGoForward?: boolean; expands?: boolean; onBack: () => void; onForward: () => void }) {
+  const foldGlyphs = useFoldGlyphs(fold);
+  const reduceMotion = useReduceMotion();
+  const showForward = expands && canGoForward;
+  const expand = useSharedValue(showForward ? 1 : 0);
+  useLayoutEffect(() => {
+    const target = showForward ? 1 : 0;
+    expand.value = reduceMotion ? withTiming(target, { duration: tabsMotion.barCollapseReduced, reduceMotion: ReduceMotion.Never }) : withSpring(target, tabsMotion.barCollapse);
+  }, [showForward, reduceMotion, expand]);
+  const slotWidth = useAnimatedStyle(() => ({ width: navControlWidth(floatingBarLayout.control, expand.value) }), []);
+  const forwardWidth = useAnimatedStyle(() => ({ width: navForwardWidth(floatingBarLayout.control, expand.value) }), []);
+  const forwardOpacity = useAnimatedStyle(() => ({ opacity: Math.min(Math.max(expand.value, 0), 1) }), []);
+  return (
+    <Animated.View testID={`${testID}Slot`} collapsable={false} style={[styles.navSlot, slotWidth]}>
+      <BarGlass testID={testID} shape="capsule" cornerRadius={capsule(floatingBarLayout.control)} incognito={tab.isPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={glass?.shown} shownMs={glass?.shownMs} style={styles.navSurface}>
+        <PullGlyphs style={styles.navRow}>
+          <Animated.View collapsable={false} style={[styles.navRow, foldGlyphs]}>
+            <Animated.View testID={`${testID}Glyphs`} collapsable={false} style={[styles.navRow, glyphs]}>
+              <PressInPlace label="Back" disabled={!canGoBack} onPress={onBack} onPressIn={haptics.barPress} grow dims="glyph" scales={false} round style={styles.navHit}>
+                <View testID={`${testID}Back`} pointerEvents="none" style={styles.navHit}>
+                  <PressedGlyph>
+                    <PlateInk>{(plate) => <Symbol name="chevronLeft" size={floatingBarLayout.glyph} weight="medium" color={canGoBack ? plate.chrome.foreground : plate.roles.foregroundTertiary} />}</PlateInk>
+                  </PressedGlyph>
+                </View>
+              </PressInPlace>
+              <Animated.View testID={`${testID}ForwardSlot`} collapsable={false} style={[styles.forwardSlot, forwardWidth]} pointerEvents={showForward ? "box-none" : "none"} importantForAccessibility={showForward ? "auto" : "no-hide-descendants"} accessibilityElementsHidden={!showForward}>
+                <Animated.View collapsable={false} style={[styles.forwardFace, forwardOpacity]}>
+                  <PressInPlace label="Forward" disabled={!showForward} onPress={onForward} onPressIn={haptics.barPress} grow dims="glyph" scales={false} round style={styles.navHit}>
+                    <View testID={`${testID}Forward`} pointerEvents="none" style={styles.navHit}>
+                      <PressedGlyph>
+                        <PlateInk>{(plate) => <Symbol name="chevronRight" size={floatingBarLayout.glyph} weight="medium" color={plate.chrome.foreground} />}</PlateInk>
+                      </PressedGlyph>
+                    </View>
+                  </PressInPlace>
+                </Animated.View>
+              </Animated.View>
+            </Animated.View>
+          </Animated.View>
+        </PullGlyphs>
+        {ghost ? (
+          <PullGhost style={styles.ghost}>
+            <PlusGlyph />
+          </PullGhost>
+        ) : null}
+      </BarGlass>
+    </Animated.View>
   );
 }
 
@@ -595,7 +607,12 @@ const styles = StyleSheet.create({
     height: floatingBarLayout.control,
   },
   circleHit: { width: floatingBarLayout.control, height: floatingBarLayout.control },
-  plusHidden: { opacity: 0 },
+  navSlot: { height: floatingBarLayout.control },
+  navSurface: { flex: 1, height: floatingBarLayout.control, flexDirection: "row", alignItems: "center", overflow: "hidden" },
+  navRow: { flex: 1, alignSelf: "stretch", flexDirection: "row", alignItems: "center" },
+  navHit: { flex: 1, height: floatingBarLayout.control, alignItems: "center", justifyContent: "center" },
+  forwardSlot: { height: floatingBarLayout.control, overflow: "hidden", flexDirection: "row", alignItems: "center" },
+  forwardFace: { flex: 1, alignSelf: "stretch", flexDirection: "row", alignItems: "center" },
   strip: { position: "absolute", width: floatingBarLayout.control, gap: DUO_PLUS_ABOVE - floatingBarLayout.control },
   squeezes: { overflow: "hidden" },
   addressFade: { flex: 1, alignSelf: "stretch", flexDirection: "row" },
@@ -606,7 +623,9 @@ const styles = StyleSheet.create({
   addressSlot: { flex: 1, height: floatingBarLayout.control },
   address: { flex: 1, height: floatingBarLayout.control, flexDirection: "row", alignItems: "center" },
   addressRow: { flex: 1, alignSelf: "stretch", flexDirection: "row", alignItems: "center" },
-  addressHit: { flex: 1, height: floatingBarLayout.control, flexDirection: "row", alignItems: "center", gap: floatingBarLayout.addressSpacing, paddingLeft: floatingBarLayout.addressLead },
+  addressHit: { flex: 1, height: floatingBarLayout.control, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: floatingBarLayout.addressSpacing, paddingLeft: floatingBarLayout.control },
+  tabCount: { minWidth: floatingBarLayout.tabCount, height: floatingBarLayout.tabCount, paddingHorizontal: 3, borderWidth: floatingBarLayout.tabCountStroke, borderRadius: floatingBarLayout.tabCountCorner, alignItems: "center", justifyContent: "center" },
+  tabCountText: { fontSize: floatingBarLayout.tabCountText, fontWeight: "600", fontVariant: ["tabular-nums"], textAlign: "center" },
   menu: { width: floatingBarLayout.control, height: floatingBarLayout.control, alignItems: "center", justifyContent: "center" },
   ghost: { alignItems: "center", justifyContent: "center" },
   ghostRow: { flexDirection: "row", alignItems: "center" },

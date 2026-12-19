@@ -214,11 +214,14 @@ impl Tx<'_> {
                 let _ = self.set_pin(id, None);
             }
             if self.s.group_of(id.as_str()).map(|g| g.id.clone()) != group {
-                let left = groups::leave_groups(&self.s.groups, &HashSet::from([id.clone()]));
-                self.set_groups(left);
-                if let Some(g) = group.as_ref().and_then(|g| self.group_mut(g)) {
-                    g.tab_ids.push(id.clone());
+                let mut next = groups::leave_groups(&self.s.groups, &HashSet::from([id.clone()]));
+                if let Some(target) = group.as_ref()
+                    && let Some(g) = next.get_mut(target)
+                {
+                    Arc::make_mut(g).tab_ids.push(id.clone());
+                    groups::hold_in_ancestors(&mut next, target, std::slice::from_ref(id));
                 }
+                self.set_groups(next);
             }
         }
     }
@@ -315,26 +318,43 @@ impl Tx<'_> {
                     }
                 }
             }
-            None => match if background {
-                self.s.settings.new_tab_position
-            } else {
-                crate::strip_mode::new_tab_position_in(self.s, w.id.as_str())
-            } {
-                NewTabPosition::Top => self.first_regular(w, &tab.profile_id),
-                NewTabPosition::NextToCurrent => match w
-                    .active_tab_ids
-                    .get(&tab.profile_id)
-                    .and_then(|a| self.s.tabs.get(a))
-                {
-                    Some(active) if !self.s.in_pinned_container(active.id.as_str()) => {
-                        self.after_panes(w, &active.id)
-                    }
-                    _ => self.first_regular(w, &tab.profile_id),
-                },
-                NewTabPosition::Bottom => w.tab_ids.len(),
-            },
+            None => {
+                let position = if background {
+                    self.s.settings.new_tab_position
+                } else {
+                    crate::strip_mode::new_tab_position_in(self.s, w.id.as_str())
+                };
+                self.position_index(w, &tab.profile_id, position)
+            }
         };
         self.outside_split(w, index)
+    }
+
+    pub(super) fn arrival_index(&self, w: &BrowserWindow, profile: &ProfileId) -> usize {
+        let position = crate::strip_mode::new_tab_position_in(self.s, w.id.as_str());
+        self.outside_split(w, self.position_index(w, profile, position))
+    }
+
+    fn position_index(
+        &self,
+        w: &BrowserWindow,
+        profile: &ProfileId,
+        position: NewTabPosition,
+    ) -> usize {
+        match position {
+            NewTabPosition::Top => self.first_regular(w, profile),
+            NewTabPosition::NextToCurrent => match w
+                .active_tab_ids
+                .get(profile)
+                .and_then(|a| self.s.tabs.get(a))
+            {
+                Some(active) if !self.s.in_pinned_container(active.id.as_str()) => {
+                    self.after_panes(w, &active.id)
+                }
+                _ => self.first_regular(w, profile),
+            },
+            NewTabPosition::Bottom => w.tab_ids.len(),
+        }
     }
 
     pub(super) fn after_family(

@@ -70,7 +70,9 @@ another branch's overlay, and after main moves the branch starts again from main
 - **PR builds.** Only pull requests into `main` build. A PR's engine builds when its author is on `TEAM.td`, is a
   write collaborator, or is vouched, checked denounced-first. Otherwise a maintainer comments `/engine`. That sets the `engine-ci/approved` status on that exact
   head commit, and the next push needs a new one. The gate lives in `.github/vouch/engine.cjs`, not
-  `GATED_WORKFLOWS`: it runs for every PR, not only forks, and it is stricter.
+  `GATED_WORKFLOWS`: it runs for every PR, not only forks, and it is stricter. Engine CI's own `checks` job sits
+  behind the fork-only `vouch` job, the `vouch.gate` every `pull_request` workflow has, so an unvouched fork PR runs
+  nothing but the two gates.
 - **PR jobs never write anything main uses.**
   - Their sticky-disk mount has `commit: "false"`, and Blacksmith's sticky-disk branch protection discards any
     non-main clone anyway.

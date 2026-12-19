@@ -13,11 +13,12 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod linux_host {
     use gpui::{
-        AppContext as _, Bounds, ContentMask, Context, DispatchEventResult, FocusHandle,
-        Focusable as _, HitboxId, Hsla, InteractiveElement as _, IntoElement, NativeView,
-        NativeViewId, PaintNativeView, ParentElement as _, Platform, PlatformInput, PlatformWindow,
-        Render, ScaledPixels, Scene, Styled as _, Window, WindowBounds, WindowHandle, WindowId,
-        WindowKind, WindowOptions, WindowParams, div, point, px, size,
+        AppContext as _, Bounds, ContentMask, Context, Corners, DispatchEventResult, FocusHandle,
+        Focusable as _, HitboxId, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+        NativeView, NativeViewId, NativeViewInputStep, PaintNativeView, ParentElement as _, Pixels,
+        Platform, PlatformInput, PlatformWindow, Point, Render, ScaledPixels, Scene, Styled as _,
+        Window, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions, WindowParams, div,
+        point, px, size,
     };
     use gpui_platform::{ATTACHED_NEEDS_X11, FdInterest, HostLoop, HostWatch};
     use raw_window_handle::RawWindowHandle;
@@ -388,6 +389,9 @@ mod linux_host {
         let page = create_page(&engine);
         page_follows_the_scene_and_takes_routed_input(&host, &platform, &engine, page);
         page_survives_its_window(&host, &platform, &engine, page);
+        a_switch_between_unpainted_translucent_pages_stays_opaque(
+            &host, &platform, &engine, required,
+        );
         if window_manager_runs(&engine) {
             assert!(
                 !required,
@@ -397,6 +401,7 @@ mod linux_host {
                 "attached_linux: placement checks skipped, a window manager places windows here"
             );
         } else {
+            a_window_opens_at_the_origin_it_asked_for(&host, &platform, &engine);
             a_window_moved_and_resized_at_once_reports_where_it_is(&host, &platform, &engine);
             a_framed_window_reports_its_place_on_the_screen(&host, &platform, &engine);
             a_pointer_move_between_two_window_moves_lands_where_the_pointer_was(
@@ -572,6 +577,7 @@ mod linux_host {
                     .background_pixel(screen.white_pixel)
                     .event_mask(
                         xproto::EventMask::BUTTON_PRESS
+                            | xproto::EventMask::BUTTON_RELEASE
                             | xproto::EventMask::KEY_PRESS
                             | xproto::EventMask::FOCUS_CHANGE,
                     ),
@@ -659,6 +665,16 @@ mod linux_host {
     }
 
     fn click_at(engine: &RustConnection, window: xproto::Window, x: i16, y: i16) {
+        click_button_at(engine, window, x, y, 1);
+    }
+
+    fn click_button_at(
+        engine: &RustConnection,
+        window: xproto::Window,
+        x: i16,
+        y: i16,
+        button: u8,
+    ) {
         let screen_root = engine.setup().roots[0].root;
         let at = engine
             .translate_coordinates(window, screen_root, x, y)
@@ -679,7 +695,7 @@ mod linux_host {
         engine
             .xtest_fake_input(
                 xproto::BUTTON_PRESS_EVENT,
-                1,
+                button,
                 x11rb::CURRENT_TIME,
                 x11rb::NONE,
                 0,
@@ -690,7 +706,7 @@ mod linux_host {
         engine
             .xtest_fake_input(
                 xproto::BUTTON_RELEASE_EVENT,
-                1,
+                button,
                 x11rb::CURRENT_TIME,
                 x11rb::NONE,
                 0,
@@ -795,6 +811,15 @@ mod linux_host {
             page_id,
             scale,
         );
+        rounded_corners_clip_the_page_host_around_its_holes(
+            host,
+            engine,
+            window.as_ref(),
+            (xid, container, page),
+            page_id,
+            scale,
+            (&*inputs, &*focused),
+        );
 
         engine_events(engine);
         inputs.borrow_mut().clear();
@@ -816,6 +841,14 @@ mod linux_host {
                 .iter()
                 .any(|input| matches!(input, PlatformInput::MouseDown(_))),
             "GPUI doesn't hear a click the page took"
+        );
+        an_overlay_over_the_page_takes_the_clicks_on_it(
+            host,
+            engine,
+            window.as_ref(),
+            (xid, page, page_id),
+            &inputs,
+            scale,
         );
 
         let outside = device([20., 20., 0., 0.], scale);
@@ -846,10 +879,48 @@ mod linux_host {
         assert_eq!(focus, xid, "unfocusing the view gives keys back to GPUI");
         focused.borrow_mut().clear();
         active_changes.borrow_mut().clear();
-        engine
-            .set_input_focus(xproto::InputFocus::PARENT, page, x11rb::CURRENT_TIME)
-            .unwrap();
-        engine.sync().unwrap();
+        engine_events(engine);
+        inputs.borrow_mut().clear();
+        click_button_at(engine, xid, inside[0] as i16, inside[1] as i16, 3);
+        let mut buttons = Vec::new();
+        host.pump_until(
+            || {
+                for event in engine_events(engine) {
+                    match event {
+                        Event::FocusIn(focus)
+                            if focus.event == page
+                                && focus.detail == xproto::NotifyDetail::ANCESTOR =>
+                        {
+                            buttons.push("focus")
+                        }
+                        Event::ButtonPress(press) if press.event == page && press.detail == 3 => {
+                            buttons.push("press")
+                        }
+                        Event::ButtonRelease(release)
+                            if release.event == page && release.detail == 3 =>
+                        {
+                            buttons.push("release")
+                        }
+                        _ => {}
+                    }
+                }
+                buttons.contains(&"release")
+            },
+            "the page to receive the context click",
+        );
+        assert_eq!(
+            buttons,
+            ["focus", "press", "release"],
+            "the page needs keyboard focus before its menu takes the pointer"
+        );
+        assert_eq!(
+            engine.get_input_focus().unwrap().reply().unwrap().focus,
+            page
+        );
+        assert!(!inputs.borrow().iter().any(|event| matches!(
+            event,
+            PlatformInput::MouseDown(_) | PlatformInput::MouseUp(_)
+        )));
         host.pump_until(
             || !focused.borrow().is_empty(),
             "GPUI to hear the page took keyboard input",
@@ -878,6 +949,142 @@ mod linux_host {
         );
         drop(window);
         host.pump_for(Duration::from_millis(50));
+    }
+
+    fn an_overlay_over_the_page_takes_the_clicks_on_it(
+        host: &PollLoop,
+        engine: &RustConnection,
+        window: &dyn PlatformWindow,
+        (xid, page, page_id): (xproto::Window, xproto::Window, NativeViewId),
+        inputs: &RefCell<Vec<PlatformInput>>,
+        scale: f32,
+    ) {
+        let present = |steps: &[NativeViewInputStep]| {
+            window.set_native_view_input(steps);
+            window.draw(&scene_with_page(page_id, scale));
+        };
+        let page_bounds = Bounds::new(
+            point(px(PAGE[0]), px(PAGE[1])),
+            size(px(PAGE[2]), px(PAGE[3])),
+        );
+        let whole_window = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+        let inside = device([150., 150., 0., 0.], scale);
+        let gpui_pressed = |inputs: &RefCell<Vec<PlatformInput>>| {
+            inputs
+                .borrow()
+                .iter()
+                .any(|input| matches!(input, PlatformInput::MouseDown(_)))
+        };
+        let page_pressed = |events: &[Event]| {
+            events
+                .iter()
+                .any(|event| matches!(event, Event::ButtonPress(press) if press.event == page))
+        };
+        present(&[
+            NativeViewInputStep::ToView(page_bounds),
+            NativeViewInputStep::ToWindow(whole_window),
+        ]);
+        host.pump_for(Duration::from_millis(20));
+        engine_events(engine);
+        inputs.borrow_mut().clear();
+        click_at(engine, xid, inside[0] as i16, inside[1] as i16);
+        host.pump_until(
+            || gpui_pressed(inputs),
+            "GPUI to hear a click on the page under an outside-click catcher",
+        );
+        assert!(
+            !page_pressed(&engine_events(engine)),
+            "the page under an outside-click catcher doesn't hear the click"
+        );
+
+        present(&[
+            NativeViewInputStep::ToView(page_bounds),
+            NativeViewInputStep::ScrollThrough(whole_window),
+        ]);
+        host.pump_for(Duration::from_millis(20));
+        engine_events(engine);
+        inputs.borrow_mut().clear();
+        click_at(engine, xid, inside[0] as i16, inside[1] as i16);
+        let mut page_heard = false;
+        host.pump_until(
+            || {
+                page_heard |= page_pressed(&engine_events(engine));
+                page_heard && gpui_pressed(inputs)
+            },
+            "the page and GPUI both to hear a click on the page under a scroll-through catcher",
+        );
+        host.pump_for(Duration::from_millis(20));
+        let presses: Vec<(MouseButton, Point<Pixels>)> = inputs
+            .borrow()
+            .iter()
+            .filter_map(|input| match input {
+                PlatformInput::MouseDown(down) => Some((down.button, down.position)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            presses.len(),
+            1,
+            "GPUI hears the page click once: {presses:?}"
+        );
+        let (button, position) = presses[0];
+        assert_eq!(button, MouseButton::Left);
+        assert!(
+            (f32::from(position.x) - inside[0] as f32 / scale).abs() < 1.
+                && (f32::from(position.y) - inside[1] as f32 / scale).abs() < 1.,
+            "GPUI hears the page click where it landed: {position:?}"
+        );
+        assert!(
+            inputs
+                .borrow()
+                .iter()
+                .any(|input| matches!(input, PlatformInput::MouseUp(_))),
+            "and its release, so the click completes"
+        );
+        engine_events(engine);
+        inputs.borrow_mut().clear();
+        click_button_at(engine, xid, inside[0] as i16, inside[1] as i16, 4);
+        let mut page_scrolled = false;
+        host.pump_until(
+            || {
+                page_scrolled |= engine_events(engine).iter().any(|event| {
+                    matches!(event, Event::ButtonPress(press) if press.event == page && press.detail == 4)
+                });
+                page_scrolled
+            },
+            "a wheel turn on the page under a scroll-through catcher to scroll the page",
+        );
+        assert!(
+            !gpui_pressed(inputs),
+            "a wheel turn under a scroll-through catcher isn't a click"
+        );
+
+        present(&[NativeViewInputStep::ToView(page_bounds)]);
+        host.pump_for(Duration::from_millis(20));
+        engine_events(engine);
+        inputs.borrow_mut().clear();
+        click_at(engine, xid, inside[0] as i16, inside[1] as i16);
+        let mut heard = false;
+        host.pump_until(
+            || {
+                heard |= page_pressed(&engine_events(engine));
+                heard
+            },
+            "the page to take clicks again once the catcher is gone",
+        );
+        host.pump_for(Duration::from_millis(20));
+        assert!(
+            !gpui_pressed(inputs),
+            "with no catcher over it a page click stays the page's own"
+        );
+        present(&[]);
+        host.pump_for(Duration::from_millis(20));
+        engine_events(engine);
+        inputs.borrow_mut().clear();
+        assert!(
+            window.routes_native_view_input(),
+            "a window hosting a page routes input between it and the page"
+        );
     }
 
     fn shape_page(engine: &RustConnection, page: xproto::Window, kept: &[[i32; 4]]) {
@@ -995,6 +1202,121 @@ mod linux_host {
         );
     }
 
+    fn host_is_shaped(engine: &RustConnection, container: xproto::Window) -> bool {
+        engine
+            .shape_query_extents(container)
+            .unwrap()
+            .reply()
+            .expect("the host exists")
+            .bounding_shaped
+    }
+
+    fn rounded_corners_clip_the_page_host_around_its_holes(
+        host: &PollLoop,
+        engine: &RustConnection,
+        window: &dyn PlatformWindow,
+        (xid, container, page): (xproto::Window, xproto::Window, xproto::Window),
+        page_id: NativeViewId,
+        scale: f32,
+        (inputs, focused): (&RefCell<Vec<PlatformInput>>, &RefCell<Vec<NativeViewId>>),
+    ) {
+        let radius = 12.;
+        let [left, top, width, height] = device(PAGE, scale);
+        let reach = (radius * scale).ceil() as i32;
+        let bottom = top + height - 1;
+        let cut_left = (left as i16, bottom as i16);
+        let cut_right = ((left + width - 1) as i16, bottom as i16);
+        let kept_left = ((left + reach) as i16, bottom as i16);
+        let top_left = (left as i16, top as i16);
+        let at = |(x, y): (i16, i16)| child_at(engine, xid, x, y);
+
+        window.draw(&scene_with_page(page_id, scale));
+        window.set_native_view_corner_radius(
+            page_id,
+            Corners {
+                top_left: px(0.),
+                top_right: px(0.),
+                bottom_right: px(radius),
+                bottom_left: px(radius),
+            },
+        );
+        host.pump_until(
+            || at(cut_left) == x11rb::NONE && at(cut_right) == x11rb::NONE,
+            "the page's bottom corners to reach the GPUI window",
+        );
+        assert_eq!(
+            at(kept_left),
+            container,
+            "the page keeps its edge past the arc"
+        );
+        assert_eq!(
+            at(top_left),
+            container,
+            "a top corner with no radius stays square"
+        );
+
+        engine_events(engine);
+        inputs.borrow_mut().clear();
+        focused.borrow_mut().clear();
+        click_at(engine, xid, cut_left.0, cut_left.1);
+        host.pump_until(
+            || {
+                inputs
+                    .borrow()
+                    .iter()
+                    .any(|input| matches!(input, PlatformInput::MouseDown(_)))
+            },
+            "GPUI to hear a click on a corner pixel the page gave up",
+        );
+        host.pump_for(Duration::from_millis(20));
+        assert!(
+            focused.borrow().is_empty(),
+            "a click on a cut corner never hands the page keyboard focus"
+        );
+        assert!(
+            !engine_events(engine)
+                .iter()
+                .any(|event| matches!(event, Event::ButtonPress(_))),
+            "and the page doesn't hear it"
+        );
+
+        let hole_width = width / 4;
+        let in_hole = ((left + hole_width / 2) as i16, (top + height / 2) as i16);
+        shape_page(engine, page, &[[hole_width, 0, width - hole_width, height]]);
+        host.pump_until(
+            || at(in_hole) == x11rb::NONE,
+            "a hole the engine cuts to open while the page is rounded",
+        );
+        assert_eq!(
+            at(cut_right),
+            x11rb::NONE,
+            "the corner stays cut while the hole is open"
+        );
+        assert_eq!(
+            at(((left + width - 1 - reach) as i16, bottom as i16)),
+            container,
+            "and the page keeps its edge beside the corner"
+        );
+
+        unshape_page(engine, page);
+        host.pump_until(
+            || at(in_hole) == container,
+            "the page to cover its hole again once it closes",
+        );
+        assert_eq!(at(cut_left), x11rb::NONE, "the rounding outlives the hole");
+        assert_eq!(at(cut_right), x11rb::NONE, "on both corners");
+
+        window.set_native_view_corner_radius(page_id, Corners::default());
+        host.pump_until(
+            || at(cut_left) == container && at(cut_right) == container,
+            "a zero radius to give the page its square corners back",
+        );
+        assert!(
+            !host_is_shaped(engine, container),
+            "and to restore the host's whole rectangle"
+        );
+    }
+
     fn page_survives_its_window(
         host: &PollLoop,
         platform: &Rc<dyn Platform>,
@@ -1021,6 +1343,163 @@ mod linux_host {
             "the page leaves with its window"
         );
         drop(attachment);
+    }
+
+    fn translucent_page(
+        engine: &RustConnection,
+        visual: xproto::Visualid,
+    ) -> (xproto::Window, xproto::Colormap) {
+        let screen = &engine.setup().roots[0];
+        let colormap = engine.generate_id().expect("a colormap ID");
+        engine
+            .create_colormap(xproto::ColormapAlloc::NONE, colormap, screen.root, visual)
+            .unwrap()
+            .check()
+            .expect("a colormap for the translucent page");
+        let page = engine.generate_id().expect("a page ID");
+        engine
+            .create_window(
+                32,
+                page,
+                screen.root,
+                0,
+                0,
+                10,
+                10,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                visual,
+                &xproto::CreateWindowAux::new()
+                    .background_pixel(0)
+                    .border_pixel(0)
+                    .colormap(colormap),
+            )
+            .unwrap()
+            .check()
+            .expect("a translucent page window, as Chromium makes on X11");
+        engine.flush().unwrap();
+        (page, colormap)
+    }
+
+    fn alpha_at(engine: &RustConnection, window: xproto::Window, x: i16, y: i16) -> u8 {
+        let image = engine
+            .get_image(xproto::ImageFormat::Z_PIXMAP, window, x, y, 1, 1, !0)
+            .unwrap()
+            .reply()
+            .expect("the window's pixels");
+        assert_eq!(image.depth, 32, "a window with alpha reads back its alpha");
+        match engine.setup().image_byte_order {
+            xproto::ImageOrder::LSB_FIRST => image.data[3],
+            _ => image.data[0],
+        }
+    }
+
+    fn a_switch_between_unpainted_translucent_pages_stays_opaque(
+        host: &PollLoop,
+        platform: &Rc<dyn Platform>,
+        engine: &RustConnection,
+        required: bool,
+    ) {
+        let (window, xid) = open_window(platform, 31);
+        host.pump_until(|| is_viewable(engine, xid), "the GPUI window to map");
+        let depth = engine.get_geometry(xid).unwrap().reply().unwrap().depth;
+        if depth != 32 {
+            assert!(
+                !required,
+                "the opacity checks need an X server with a visual that has alpha"
+            );
+            eprintln!("attached_linux: opacity checks skipped, this X server has no alpha visual");
+            return;
+        }
+        let visual = engine
+            .get_window_attributes(xid)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .visual;
+        let scale = window.scale_factor();
+        let (outgoing, outgoing_colormap) = translucent_page(engine, visual);
+        let (incoming, incoming_colormap) = translucent_page(engine, visual);
+        let outgoing_id = NativeViewId::for_test(21);
+        let incoming_id = NativeViewId::for_test(22);
+        let outgoing_attachment = unsafe {
+            window.attach_native_view(
+                outgoing_id,
+                NonNull::new(outgoing as usize as *mut c_void).unwrap(),
+            )
+        }
+        .expect("the outgoing page attaches");
+        let incoming_attachment = unsafe {
+            window.attach_native_view(
+                incoming_id,
+                NonNull::new(incoming as usize as *mut c_void).unwrap(),
+            )
+        }
+        .expect("the incoming page attaches");
+        let [left, top, width, height] = device(PAGE, scale);
+        let center = ((left + width / 2) as i16, (top + height / 2) as i16);
+
+        window.draw(&scene_with_page(outgoing_id, scale));
+        host.pump_until(
+            || is_viewable(engine, outgoing),
+            "the outgoing page to show",
+        );
+        assert_eq!(
+            alpha_at(engine, xid, center.0, center.1),
+            0xFF,
+            "a page that has not drawn yet never lets the desktop through the window"
+        );
+        let holder = parent_of(engine, outgoing);
+        let holder_depth = engine.get_geometry(holder).unwrap().reply().unwrap().depth;
+        assert_eq!(holder_depth, 24, "a page's host has no alpha of its own");
+
+        let hole_width = width / 4;
+        let in_hole = ((left + hole_width / 2) as i16, center.1);
+        shape_page(
+            engine,
+            outgoing,
+            &[[hole_width, 0, width - hole_width, height]],
+        );
+        host.pump_until(
+            || child_at(engine, xid, in_hole.0, in_hole.1) == x11rb::NONE,
+            "a hole a translucent page cuts to reach through its opaque host",
+        );
+        assert_eq!(
+            child_at(engine, xid, center.0, center.1),
+            holder,
+            "the rest of the translucent page stays in its host"
+        );
+        assert_eq!(
+            alpha_at(engine, xid, center.0, center.1),
+            0xFF,
+            "beside its hole the translucent page stays opaque"
+        );
+        unshape_page(engine, outgoing);
+        host.pump_until(
+            || child_at(engine, xid, in_hole.0, in_hole.1) == holder,
+            "the translucent page to cover its slot again once its hole closes",
+        );
+
+        window.draw(&scene_with_page(incoming_id, scale));
+        host.pump_until(
+            || is_viewable(engine, incoming) && !is_viewable(engine, outgoing),
+            "the switch to the incoming page",
+        );
+        assert_eq!(
+            alpha_at(engine, xid, center.0, center.1),
+            0xFF,
+            "switching to a page that has not drawn yet keeps its area opaque"
+        );
+
+        drop(incoming_attachment);
+        drop(outgoing_attachment);
+        drop(window);
+        host.pump_for(Duration::from_millis(50));
+        for (page, colormap) in [(outgoing, outgoing_colormap), (incoming, incoming_colormap)] {
+            engine.destroy_window(page).unwrap();
+            engine.free_colormap(colormap).unwrap();
+        }
+        engine.sync().unwrap();
     }
 
     fn transient_for(engine: &RustConnection, window: xproto::Window) -> Option<xproto::Window> {
@@ -1148,6 +1627,40 @@ mod linux_host {
             )
             .unwrap();
         engine.sync().unwrap();
+    }
+
+    fn a_window_opens_at_the_origin_it_asked_for(
+        host: &PollLoop,
+        platform: &Rc<dyn Platform>,
+        engine: &RustConnection,
+    ) {
+        let requested = [120., 90., 400., 300.];
+        let (window, xid) = open_window_with(
+            platform,
+            41,
+            WindowParams {
+                bounds: Bounds::new(
+                    point(px(requested[0]), px(requested[1])),
+                    size(px(requested[2]), px(requested[3])),
+                ),
+                ..window_params()
+            },
+        );
+        host.pump_until(|| is_viewable(engine, xid), "the GPUI window to map");
+        let expected = device(requested, window.scale_factor());
+        let screen_root = engine.setup().roots[0].root;
+        assert_eq!(
+            rect_in(engine, xid, screen_root),
+            expected,
+            "the X server holds the window where it was asked to open"
+        );
+        assert_eq!(
+            device_bounds(window.as_ref()),
+            expected,
+            "the window reports the place it was asked to open at"
+        );
+        drop(window);
+        host.pump_for(Duration::from_millis(20));
     }
 
     fn a_window_moved_and_resized_at_once_reports_where_it_is(

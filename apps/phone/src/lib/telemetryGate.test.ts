@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { importPreferences } from "../state/legacy/importRules.ts";
 import { createGate, DAILY_KEY, INSTALL_KEY, SHARING_KEY, type GateDeps } from "./telemetryGate.ts";
-import { recordProblems, type PhoneRecord } from "./telemetrySchema.ts";
+import { parseDaily, pendingUsage, recordProblems, usageProps, type PhoneRecord } from "./telemetrySchema.ts";
+import type { AccessibilityActionEvent } from "react-native";
+import { gesturePressableActionWiring, onGestureAccessibilityLongPress } from "../components/ui/gesturePressableActions.ts";
+import { shownWhatsSent } from "./shownWhatsSent.ts";
 
 const DAY = 86_400_000;
 const START = Date.parse("2026-11-14T10:00:00.000Z");
 
-function harness(initial: Record<string, string> = {}, dailyFacts?: GateDeps["dailyFacts"]) {
+function harness(initial: Record<string, string> = {}, dailyFacts?: GateDeps["dailyFacts"], platform: "android" | "ios" = "android") {
   const stored = new Map(Object.entries(initial));
   const posts: string[] = [];
   const writes: string[] = [];
@@ -30,7 +33,7 @@ function harness(initial: Record<string, string> = {}, dailyFacts?: GateDeps["da
     },
     canPost: () => true,
     newId: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}`,
-    device: () => ({ platform: "android", appVersion: "1.0.0", osVersion: "15", environment: "production" }),
+    device: () => ({ platform, appVersion: "1.0.0", osVersion: platform === "ios" ? "26.0" : "15", environment: "production" }),
     now: () => clock,
     setTimer: (run) => {
       timers.push(run);
@@ -93,6 +96,56 @@ test("sharing that was on but lost its install ID reads as off", () => {
   assert.equal(gate.isSharing(), false);
 });
 
+test("gesture accessibility longpress dispatches count only with consent, once per enabled synthesized action, and are disclosed only on Android", async (t) => {
+  const { gate, stored, writes, runTimers, sent, advance } = harness();
+  const field = "accessibility_longpress_actions";
+  onGestureAccessibilityLongPress(() => gate.count(field));
+  t.after(() => onGestureAccessibilityLongPress(() => undefined));
+  let held = 0;
+  const input = { os: "android", onLongPress: () => held++, measureTarget: () => null };
+  const wiring = gesturePressableActionWiring(input);
+  const event = (actionName: string) => ({ nativeEvent: { actionName } }) as AccessibilityActionEvent;
+  writes.length = 0;
+  wiring.onAccessibilityAction?.(event("longpress"));
+  assert.equal(held, 1);
+  assert.deepEqual(writes, []);
+  assert.equal(gate.pending(), 0);
+  gate.setSharing(true, "settings");
+  wiring.onAccessibilityAction?.(event("longpress"));
+  assert.equal(held, 2);
+  assert.equal(JSON.parse(stored.get(DAILY_KEY)!)[field], 1);
+  for (const override of [{ disabled: true }, { accessibilityActions: [{ name: "longpress" }] }, { os: "ios" }, { onLongPress: undefined }]) {
+    gesturePressableActionWiring({ ...input, ...override }).onAccessibilityAction?.(event("longpress"));
+  }
+  wiring.onAccessibilityAction?.(event("activate"));
+  wiring.onAccessibilityAction?.(event("custom"));
+  assert.equal(held, 2);
+  assert.equal(JSON.parse(stored.get(DAILY_KEY)!)[field], 1);
+  assert.equal(field in usageProps(parseDaily(stored.get(DAILY_KEY))!, "ios"), false);
+  advance(DAY);
+  gate.rollDaily();
+  await runTimers();
+  const usage = sent().filter((record) => record.event === "usage_counts");
+  assert.equal(usage.length, 1);
+  assert.equal(usage[0]!.properties[field], 1);
+  assert.deepEqual(recordProblems(usage[0]!), []);
+  gate.setSharing(false, "settings");
+  const writesBefore = writes.length;
+  wiring.onAccessibilityAction?.(event("longpress"));
+  assert.equal(held, 3);
+  assert.equal(writes.length, writesBefore);
+  assert.equal(stored.get(DAILY_KEY), undefined);
+  for (const os of ["android", "ios"]) {
+    const item = shownWhatsSent(os, false).flatMap((section) => section.items).find((item) => item.fields.includes(field));
+    assert.equal(Boolean(item), os === "android");
+    if (item) {
+      assert.match(item.text, /accessibility action/);
+      assert.match(item.text, /never which control/);
+      assert.match(item.text, /never while browsing privately/);
+    }
+  }
+});
+
 test("turning sharing off drops what is waiting, the day's counts and anything in flight, at once", async () => {
   const { gate, stored, posts, runTimers } = harness();
   gate.setSharing(true, "settings");
@@ -140,7 +193,7 @@ test("every payload the phone can send validates against the schema, with no fre
   gate.setSharing(true, "settings");
   gate.capture("app_launched", { legacy_import: "started_fresh", legacy_import_failures: 0, look_mode: "full", interface_style: "glass", mac_interface_style: "none", color_scheme: "match_mac", material_colors: "wallpaper", material_inks_fixed: 0, color_choice: "match_mac", theme_fixed_scheme: false, glass_render: "lens", page_border: true, page_corner_radius: 16, glass_clarity: "0.5", previous_session: "clean", auto_pip: true, background_play: true, mini_player: true, mini_player_every_space: false, media_skip_seconds: "15" });
   gate.capture("perf_launch", { launch_ms: 812, js_ms: 240 });
-  for (const field of ["tabs_opened", "searches", "pins_to_mac", "tabs_sent", "page_processes_gone", "page_processes_recovered", "page_process_recoveries_failed", "links_given_up", "pages_reloaded_online", "pull_refresh_timeouts", "failure_screens_unstuck", "find_opened_system", "find_opened_bar", "find_closed_bar", "spaces_swiped", "tray_hidden_rows_opened", "deck_pictures_late", "tray_back_swiped", "search_tabs_opened", "spaces_picked", "tabs_moved_to_space", "pages_printed", "pages_translated", "pinned_tabs_refound", "site_permissions_revoked", "card_opens_waited", "native_menus_opened", "drawn_menus_opened", "library_opened", "deck_grid_shown", "landscape_shown", "duo_layout_shown", "list_sheets_late", "settings_opened_cold", "list_pages_added", "search_reveals_late", "address_field_scrolled", "deck_bar_swipes", "tabs_swiped_closed", "tabs_swiped_reopened", "tabs_returned_to_app", "page_menu_tapped_away", "new_tab_search_opened", "new_tab_pins_opened", "deck_incognito_switches", "deck_bar_swipes_returned", "tabs_bar_swiped", "tab_swipe_hints_shown", "deck_pulls_hitched", "bottom_bar_collapses", "browse_for_me_opened", "browse_answers_chatgpt", "browse_answers_on_device", "browse_answers_need_chatgpt", "browse_answers_failed", "browse_chatgpt_fallbacks", "browse_pages_refused", "page_summaries_pinched", "page_summaries_from_menu", "page_summaries_on_device", "page_summaries_excerpts", "page_summaries_failed", "page_summaries_shared", "page_summaries_chatgpt", "page_summaries_chatgpt_fallbacks", "gemini_nano_downloading", "gemini_nano_not_offered", "gemini_nano_needs_update", "gemini_nano_errors", "gemini_nano_download_failed", "gemini_nano_write_failed", "paste_and_go_links", "paste_and_go_texts", "paste_and_go_unread", "search_tile_taps", "voice_tile_taps", "incognito_tile_taps", "start_logo_taps", "card_close_tapped", "material_back_swiped", "archive_bar_opened", "site_settings_sheet_opened", "search_sheet_expanded", "site_settings_sheet_expanded", "material_you_turned_on", "material_you_turned_off", "bar_matches_page_turned_on", "bar_matches_page_turned_off", "talk_to_me_answers_read", "talk_to_me_ear_listens", "talk_to_me_voice_downloads", "talk_to_me_download_failed", "talk_to_me_failed", "talk_to_me_route_failed", "start_no_tabs_button_taps", "night_shade_verdicts_reused", "night_shade_verdicts_learned", "night_shade_verdicts_corrected", "page_pictures_blank", "page_pictures_hidden", "page_pictures_webkit", "page_pictures_scrolled", "tray_incognito_switches", "incognito_unavailable", "deck_pictures_at_press", "deck_opens_while_landing", "bar_taps_unanswered", "tab_writes_stalled", "page_covers_capped", "search_opens_cold", "archive_card_reoffers", "app_update_checks", "app_update_offers_shown", "app_update_offers_opened", "app_update_handoffs_failed", "app_update_installs_started", "app_update_checksums_refused", "app_update_installs_failed", "app_update_installs_cancelled", "app_update_installs_completed", "bar_load_washes"] as const) gate.count(field);
+  for (const field of ["tabs_opened", "searches", "pins_to_mac", "tabs_sent", "page_processes_gone", "page_processes_recovered", "page_process_recoveries_failed", "links_given_up", "pages_reloaded_online", "pull_refresh_timeouts", "failure_screens_unstuck", "find_opened_system", "find_opened_bar", "find_closed_bar", "spaces_swiped", "tray_hidden_rows_opened", "deck_pictures_late", "tray_back_swiped", "search_tabs_opened", "spaces_picked", "tabs_moved_to_space", "pages_printed", "pages_translated", "pinned_tabs_refound", "site_permissions_revoked", "card_opens_waited", "native_menus_opened", "drawn_menus_opened", "library_opened", "deck_grid_shown", "landscape_shown", "duo_layout_shown", "list_sheets_late", "settings_opened_cold", "list_pages_added", "search_reveals_late", "address_field_scrolled", "deck_bar_swipes", "tabs_swiped_closed", "tabs_swiped_reopened", "tabs_returned_to_app", "page_menu_tapped_away", "new_tab_search_opened", "new_tab_pins_opened", "deck_incognito_switches", "deck_bar_swipes_returned", "tabs_bar_swiped", "tab_swipe_hints_shown", "deck_pulls_hitched", "bottom_bar_collapses", "browse_for_me_opened", "browse_answers_chatgpt", "browse_answers_on_device", "browse_answers_need_chatgpt", "browse_answers_failed", "browse_chatgpt_fallbacks", "browse_pages_refused", "page_summaries_pinched", "page_summaries_from_menu", "page_summaries_on_device", "page_summaries_excerpts", "page_summaries_failed", "page_summaries_shared", "page_summaries_chatgpt", "page_summaries_chatgpt_fallbacks", "gemini_nano_downloading", "gemini_nano_not_offered", "gemini_nano_needs_update", "gemini_nano_errors", "gemini_nano_download_failed", "gemini_nano_write_failed", "paste_and_go_links", "paste_and_go_texts", "paste_and_go_unread", "search_tile_taps", "voice_tile_taps", "incognito_tile_taps", "start_logo_taps", "card_close_tapped", "material_back_swiped", "archive_bar_opened", "site_settings_sheet_opened", "search_sheet_expanded", "site_settings_sheet_expanded", "material_you_turned_on", "material_you_turned_off", "bar_matches_page_turned_on", "bar_matches_page_turned_off", "bar_tint_whole_bar", "bar_tint_new_tab_button", "bar_tint_none", "tint_new_tab_menu_turned_on", "tint_new_tab_menu_turned_off", "talk_to_me_answers_read", "talk_to_me_ear_listens", "talk_to_me_voice_downloads", "talk_to_me_download_failed", "talk_to_me_failed", "talk_to_me_route_failed", "start_no_tabs_button_taps", "night_shade_verdicts_reused", "night_shade_verdicts_learned", "night_shade_verdicts_corrected", "page_pictures_blank", "page_pictures_hidden", "page_pictures_webkit", "page_pictures_scrolled", "tray_incognito_switches", "incognito_unavailable", "deck_pictures_at_press", "deck_opens_while_landing", "bar_taps_unanswered", "tab_writes_stalled", "page_covers_capped", "search_opens_cold", "archive_card_reoffers", "app_update_checks", "app_update_offers_shown", "app_update_offers_opened", "app_update_handoffs_failed", "app_update_installs_started", "app_update_checksums_refused", "app_update_installs_failed", "app_update_installs_cancelled", "app_update_installs_completed", "bar_load_washes"] as const) gate.count(field);
   await runTimers();
   const records = sent();
   assert.deepEqual(records.map((record) => record.event).sort(), ["app_launched", "perf_launch", "sharing_turned_on"]);
@@ -211,20 +264,60 @@ test("the schema refuses free text, unknown fields and identifiers it doesn't kn
   }
 });
 
-test("a send or pin that began while sharing was off, or before it was turned off and on again, is never counted", () => {
+test("a send, pin or deck open that began without current consent is never counted", () => {
   const { gate, stored } = harness();
   const beganWhileOff = gate.countingWindow();
   gate.setSharing(true, "settings");
   beganWhileOff("tabs_sent");
+  beganWhileOff("deck_opens_finished_by_touch");
   assert.equal(stored.get(DAILY_KEY), undefined);
   const beganBeforeOff = gate.countingWindow();
   gate.setSharing(false, "settings");
   gate.setSharing(true, "settings");
   beganBeforeOff("pins_to_mac");
+  beganBeforeOff("deck_opens_finished_by_touch");
   assert.equal(stored.get(DAILY_KEY), undefined);
   const beganWhileOn = gate.countingWindow();
   beganWhileOn("tabs_sent");
-  assert.equal(JSON.parse(stored.get(DAILY_KEY)!).tabs_sent, 1);
+  beganWhileOn("deck_opens_finished_by_touch");
+  const counts = JSON.parse(stored.get(DAILY_KEY)!);
+  assert.equal(counts.tabs_sent, 1);
+  assert.equal(counts.deck_opens_finished_by_touch, 1);
+});
+
+test("spaces_swiped counts only with current consent and outside Incognito and demo", () => {
+  const { gate, stored } = harness();
+  let incognito = false;
+  let demo = false;
+  const window = () => gate.countingWindow(() => incognito || demo);
+  const whileOff = window();
+  gate.setSharing(true, "settings");
+  whileOff("spaces_swiped");
+
+  const beforeConsentChange = window();
+  gate.setSharing(false, "settings");
+  gate.setSharing(true, "settings");
+  beforeConsentChange("spaces_swiped");
+
+  const beforeIncognito = window();
+  incognito = true;
+  const whileIncognito = window();
+  beforeIncognito("spaces_swiped");
+  incognito = false;
+  whileIncognito("spaces_swiped");
+
+  const beforeDemo = window();
+  demo = true;
+  const whileDemo = window();
+  beforeDemo("spaces_swiped");
+  demo = false;
+  whileDemo("spaces_swiped");
+  assert.equal(stored.get(DAILY_KEY), undefined);
+
+  window()("spaces_swiped");
+  const counts = JSON.parse(stored.get(DAILY_KEY)!);
+  assert.equal(counts.spaces_swiped, 1);
+  assert.equal(counts.spaces_picked, 0);
 });
 
 test("a measurement taken while sharing was off, or before sharing was turned off and on again, is never sent", async () => {
@@ -317,4 +410,82 @@ test("a failed send keeps the events and tries again later", async () => {
   await runTimers();
   assert.equal(gate.pending(), 0);
   assert.ok(posts.length >= 2);
+});
+
+test("undo counts require consent, roll over as counts only, and are deleted when sharing stops", async () => {
+  const h = harness();
+  for (const field of ["close_all_undone", "move_to_space_undone"] as const) h.gate.count(field);
+  assert.equal(h.stored.get(DAILY_KEY), undefined);
+  assert.equal(h.gate.pending(), 0);
+  h.gate.setSharing(true, "settings");
+  for (const field of ["close_all_undone", "move_to_space_undone"] as const) h.gate.count(field);
+  const daily = JSON.parse(h.stored.get(DAILY_KEY)!);
+  assert.equal(daily.close_all_undone, 1);
+  assert.equal(daily.move_to_space_undone, 1);
+  h.advance(DAY);
+  h.gate.rollDaily();
+  await h.runTimers();
+  const usage = h.sent().find((record) => record.event === "usage_counts")!;
+  assert.equal(usage.properties.close_all_undone, 1);
+  assert.equal(usage.properties.move_to_space_undone, 1);
+  assert.deepEqual(recordProblems(usage), []);
+  for (const field of ["close_all_undone", "move_to_space_undone"] as const) h.gate.count(field);
+  h.gate.setSharing(false, "settings");
+  assert.equal(h.stored.get(DAILY_KEY), undefined);
+  assert.equal(h.gate.pending(), 0);
+});
+
+test("system back strip yields require sharing, roll into one daily record, and are erased on opt-out", async () => {
+  const { gate, stored, writes, advance, runTimers, sent } = harness();
+  writes.length = 0;
+  gate.count("page_swipes_system_back_yielded");
+  assert.deepEqual(writes, []);
+  gate.setSharing(true, "settings");
+  gate.count("page_swipes_system_back_yielded");
+  gate.count("page_swipes_system_back_yielded");
+  assert.equal(JSON.parse(stored.get(DAILY_KEY)!).page_swipes_system_back_yielded, 2);
+  advance(DAY);
+  gate.rollDaily();
+  gate.rollDaily();
+  await runTimers();
+  const usage = sent().filter((record) => record.event === "usage_counts");
+  assert.equal(usage.length, 1);
+  assert.equal(usage[0]!.properties.page_swipes_system_back_yielded, 2);
+  assert.deepEqual(recordProblems(usage[0]!), []);
+  gate.count("page_swipes_system_back_yielded");
+  gate.setSharing(false, "settings");
+  assert.equal(stored.get(DAILY_KEY), undefined);
+  gate.count("page_swipes_system_back_yielded");
+  assert.equal(stored.get(DAILY_KEY), undefined);
+});
+
+test("iOS pull-to-refresh start timeouts and element fullscreen entries require consent, drain into one iOS daily record, and erase on opt-out", async () => {
+  const { gate, stored, writes, advance, runTimers, sent } = harness({}, undefined, "ios");
+  const fields = ["pull_refresh_start_timeouts", "page_element_fullscreen_entered"] as const;
+  writes.length = 0;
+  for (const field of pendingUsage({ pull_refresh_start_timeouts: 1, page_element_fullscreen_entered: 2 })) gate.count(field);
+  assert.deepEqual(writes, []);
+  assert.equal(stored.get(DAILY_KEY), undefined);
+
+  gate.setSharing(true, "settings");
+  for (const field of pendingUsage({ pull_refresh_start_timeouts: 1, page_element_fullscreen_entered: 2 })) gate.count(field);
+  const daily = JSON.parse(stored.get(DAILY_KEY)!);
+  assert.equal(daily.pull_refresh_start_timeouts, 1);
+  assert.equal(daily.page_element_fullscreen_entered, 2);
+
+  advance(DAY);
+  gate.rollDaily();
+  gate.rollDaily();
+  await runTimers();
+  const usage = sent().filter((record) => record.event === "usage_counts");
+  assert.equal(usage.length, 1);
+  assert.equal(usage[0]!.properties.pull_refresh_start_timeouts, 1);
+  assert.equal(usage[0]!.properties.page_element_fullscreen_entered, 2);
+  assert.deepEqual(recordProblems(usage[0]!), []);
+
+  for (const field of fields) gate.count(field);
+  gate.setSharing(false, "settings");
+  assert.equal(stored.get(DAILY_KEY), undefined);
+  for (const field of fields) gate.count(field);
+  assert.equal(stored.get(DAILY_KEY), undefined);
 });

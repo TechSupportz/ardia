@@ -29,34 +29,15 @@ pub fn locked(coordinator: &AppCoordinator, cx: &mut App) {
 
 #[cfg(target_os = "macos")]
 fn observe(locked: impl Fn() + 'static) {
-    use std::ptr::NonNull;
-
-    use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
-
-    unsafe {
-        let center: Option<Retained<AnyObject>> =
-            msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
-        let queue: Option<Retained<AnyObject>> = msg_send![class!(NSOperationQueue), mainQueue];
-        let (Some(center), Some(queue)) = (center, queue) else {
-            return;
-        };
-        let block = RcBlock::new(move |_: NonNull<AnyObject>| locked());
-        let name = NSString::from_str("com.apple.screenIsLocked");
-        let nothing: *const AnyObject = std::ptr::null();
-        let observer: Option<Retained<AnyObject>> = msg_send![
-            &*center,
-            addObserverForName: &*name,
-            object: nothing,
-            queue: &*queue,
-            usingBlock: &*block
-        ];
-        std::mem::forget(observer);
-        std::mem::forget(block);
-    }
+    use crate::note_center::{Center, Queue, observe_forever};
+    let block =
+        block2::RcBlock::new(move |_: std::ptr::NonNull<objc2::runtime::AnyObject>| locked());
+    observe_forever(
+        Center::Distributed,
+        "com.apple.screenIsLocked",
+        Queue::Main,
+        &block,
+    );
 }
 
 #[cfg(not(target_os = "macos"))]

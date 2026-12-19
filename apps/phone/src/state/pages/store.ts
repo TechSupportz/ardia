@@ -16,6 +16,9 @@ import {
   type RefusedSnapshot,
 } from "../../platform/pages";
 import { callNow } from "../../lib/callNow";
+import { keepUnchanged } from "../../lib/keepUnchanged";
+import { finishNativeLoadReveal, forgetNativeLoadReveal } from "../../lib/loadWash";
+import { SNAPSHOT_QUALITY } from "../../lib/snapshotSize";
 
 export type { FindResult, PageEngineEvent, PageNavigationState, PageProcessOutcome, PageRequest, PageScrollPosition, PageSnapshot, PageState, PageTone, PageViewHandle, RefusedSnapshot };
 export { isRefusedSnapshot };
@@ -33,6 +36,9 @@ type PagesState = {
 export const usePages = create<PagesState>()(() => ({ navigation: {}, tones: {}, lastTones: {}, heldTones: {}, finds: {}, requests: {}, fullscreen: {} }));
 
 const handles = new Map<string, PageViewHandle>();
+const loadGenerations = new Map<string, number>();
+
+export const pageLoadGeneration = (id: string) => loadGenerations.get(id) ?? 0;
 
 export function registerPageHandle(id: string, handle: PageViewHandle | null) {
   if (handle) handles.set(id, handle);
@@ -45,8 +51,16 @@ export const pageNavigation = (id: string | null) => (id ? usePages.getState().n
 
 export const pageTone = (id: string) => usePages.getState().tones[id] ?? null;
 
-export const storeNavigation = (id: string, navigation: PageState) =>
-  usePages.setState((s) => ({ navigation: { ...s.navigation, [id]: navigation } }));
+export function storeNavigation(id: string, navigation: PageState) {
+  const before = usePages.getState().navigation[id];
+  if (before && !before.isLoading && navigation.isLoading) {
+    loadGenerations.set(id, (loadGenerations.get(id) ?? 0) + 1);
+  } else if (!navigation.isLoading) {
+    finishNativeLoadReveal(id);
+  }
+  const kept = before ? keepUnchanged(before, navigation) : navigation;
+  if (kept !== before) usePages.setState((s) => ({ navigation: { ...s.navigation, [id]: kept } }));
+}
 
 export function storeTone(id: string, tone: PageTone) {
   usePages.setState((s) => ({ tones: { ...s.tones, [id]: tone }, lastTones: { ...s.lastTones, [id]: tone } }));
@@ -95,7 +109,14 @@ export const storeFind = (id: string, result: FindResult | null) => usePages.set
 
 export const storeRequest = (id: string, request: PageRequest | null) => usePages.setState((s) => ({ requests: { ...s.requests, [id]: request } }));
 
-export const storeFullscreen = (id: string, on: boolean) => usePages.setState((s) => ({ fullscreen: { ...s.fullscreen, [id]: on } }));
+export const storeFullscreen = (id: string, on: boolean) =>
+  usePages.setState((s) => {
+    if (on) return s.fullscreen[id] ? s : { fullscreen: { ...s.fullscreen, [id]: true } };
+    if (!(id in s.fullscreen)) return s;
+    const fullscreen = { ...s.fullscreen };
+    delete fullscreen[id];
+    return { fullscreen };
+  });
 
 export const pageRequest = (id: string | null) => (id ? usePages.getState().requests[id] ?? null : null);
 
@@ -126,6 +147,8 @@ export function endPages(ids: readonly string[]) {
   });
   for (const id of ids) {
     handles.delete(id);
+    loadGenerations.delete(id);
+    forgetNativeLoadReveal(id);
     void closePage(id);
   }
 }
@@ -165,8 +188,8 @@ export const endPrivateSession = () => void settled(() => pages.endPrivateSessio
 
 export type SnapshotTiming = "now" | "quiet";
 
-export const snapshotPage = (id: string, windowCopy = true, timing: SnapshotTiming = "now"): Promise<PageSnapshot | RefusedSnapshot | null> =>
-  settled(() => pages.snapshot(id, { maxWidth: 600, quality: 72, ...(windowCopy ? {} : { windowCopy }), ...(timing === "quiet" ? { quiet: true } : {}) }), null);
+export const snapshotPage = (id: string, windowCopy = true, timing: SnapshotTiming = "now", maxWidth = 600): Promise<PageSnapshot | RefusedSnapshot | null> =>
+  settled(() => pages.snapshot(id, { maxWidth, quality: SNAPSHOT_QUALITY, ...(windowCopy ? {} : { windowCopy }), ...(timing === "quiet" ? { quiet: true } : {}) }), null);
 
 export function snapshotIsCurrent(id: string, uri: string): boolean | null {
   try {

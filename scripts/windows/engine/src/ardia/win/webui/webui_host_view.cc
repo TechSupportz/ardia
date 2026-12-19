@@ -134,10 +134,8 @@ class ViewportView : public views::WebView {
  public:
   explicit ViewportView(content::BrowserContext* profile)
       : views::WebView(profile) {
-    if (holder()->layer_managed_by_views()) {
-      SetPaintToLayer(ui::LAYER_NOT_DRAWN);
-      layer()->SetFillsBoundsOpaquely(false);
-    }
+    SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+    layer()->SetFillsBoundsOpaquely(false);
   }
 
   ~ViewportView() override { SetWebContents(nullptr); }

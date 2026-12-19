@@ -205,11 +205,21 @@ function node({ number = 1, updatedAt = ago(45), mergeable = "MERGEABLE", base =
   };
 }
 
-function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(state), stalledSearch = [], singles = {}, comments = {}, pulls = {}, runs = {}, jobs = {}, logs = {}, refs = {}, siblings = {}, contextPages = {}, filePages = {} }) {
+function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(state), stalledSearch = [], singles = {}, comments = {}, pulls = {}, runs = {}, jobs = {}, logs = {}, refs = {}, siblings = {}, contextPages = {}, filePages = {}, prFiles = {}, revisions = {} }) {
   const queries = [];
   const refShas = { "pr-board": boardBranch ? "board1" : null, ...Object.fromEntries(Object.keys(landed).map((name) => [name, "tip"])), ...refs };
   const calls = [];
   const queue = [...pages];
+  const knownNodes = new Map();
+  for (const page of pages || []) {
+    for (const item of page || []) if (item && item.number) knownNodes.set(item.number, item);
+  }
+  for (const list of Object.values(siblings || {})) {
+    for (const item of list || []) if (item && item.number) knownNodes.set(item.number, item);
+  }
+  for (const [number, item] of Object.entries(singles || {})) {
+    if (item) knownNodes.set(Number(number), item);
+  }
   const rest = {
     repos: {
       getContent: async () => {
@@ -232,6 +242,7 @@ function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(st
     pulls: {
       get: async ({ pull_number }) => ({ data: pulls[pull_number] || { state: "open", draft: false, base: { ref: "stack/a" }, head: { sha: "" }, labels: [] } }),
       update: async (params) => (calls.push({ kind: "retarget", params }), { data: {} }),
+      listFiles: async (params) => (calls.push({ kind: "listFiles", params }), { data: prFiles[params.pull_number] || [] }),
     },
     actions: {
       getWorkflowRun: async ({ run_id }) => ({ data: runs[run_id] }),
@@ -280,6 +291,12 @@ function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(st
         return { repository };
       }
       if (query.includes("search(")) return { search: { nodes: stalledSearch.map((number) => ({ number })) } };
+      if (query.includes("headRefOid baseRefOid }")) {
+        const override = revisions[variables.number];
+        const value = typeof override === "function" ? override(variables) : override;
+        const known = value !== undefined ? value : knownNodes.get(variables.number) || null;
+        return { repository: { pullRequest: known ? { headRefOid: known.headRefOid, baseRefOid: known.baseRefOid } : null } };
+      }
       if (query.includes("pullRequest(number")) return { repository: { pullRequest: (variables.after && contextPages[variables.number]) || singles[variables.number] || null } };
       const page = queue.shift();
       if (!page) throw new Error("unexpected query");
@@ -544,7 +561,7 @@ test("the board judges the closing issue as the gate does: a PR that closes none
   assert.match(entry.gateReasons.join("\n"), /#78: Closes no issue/);
 });
 
-test("the board judges visual proof as the gate does: a UI PR without screenshots or a video is red, also beside a green head outside the read", async () => {
+test("the board judges visual proof as the gate does: a UI PR without screenshots or a video is red, even with a visual-proof-waived label, also beside a green head outside the read", async () => {
   const ui = ["crates/ardia-ui/src/sidebar/row.rs"];
   const pages = [[node({ number: 1, files: ui }), node({ number: 2, files: ui, bodyHTML: "<p>Closes #12</p><p><a href=\"https://github.com/user-attachments/assets/1f0c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f\">video</a></p>" }), node({ number: 4, files: ui, labels: ["vouch:trusted", "land", "visual-proof-waived"] })]];
   const board = await shepherd.run({ github: fakeGithub({ pages }), context, core, now: NOW, appToken: "", dryRun: true });
@@ -552,27 +569,29 @@ test("the board judges visual proof as the gate does: a UI PR without screenshot
   assert.equal(entry(1).gate, "failure");
   assert.match(entry(1).gateReasons.join("\n"), /Missing before\/after visual proof for UI changes/);
   assert.equal(entry(2).gate, "success");
-  assert.equal(entry(4).gate, "success");
+  assert.equal(entry(4).gate, "failure");
+  assert.match(entry(4).gateReasons.join("\n"), /Missing before\/after visual proof for UI changes/);
   const shown = node({ number: 3 });
   const outside = { ...node({ number: 79, files: ui }), headRefOid: shown.headRefOid };
   const shared = await shepherd.run({ github: fakeGithub({ pages: [[shown]], siblings: { [shown.headRefOid]: [outside] } }), context, core, now: NOW, appToken: "", dryRun: true });
   assert.match(shared.prs.find((item) => item.number === 3).gateReasons.join("\n"), /#79: Missing before\/after visual proof/);
 });
 
-test("a PR whose checks span pages has its changed files paged once per read, and a waived one never", async () => {
+test("a PR whose checks span pages has its changed files paged once per read, and a visual-proof-waived label never skips the paging", async () => {
   const ui = ["crates/ardia-ui/src/sidebar/row.rs"];
   const first = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true });
   const rest = node({ number: 1, files: ["scripts/a.sh"], moreFiles: true });
   const filePage = { headRefOid: first.headRefOid, baseRefOid: first.baseRefOid, files: { totalCount: 2, pageInfo: { hasNextPage: false, endCursor: null }, nodes: ui.map((path) => ({ path })) } };
   const github = fakeGithub({ pages: [[first]], singles: { 1: first }, contextPages: { 1: rest }, filePages: { 1: { f1: filePage } } });
   const board = await shepherd.run({ github, context, core, now: NOW, appToken: "", dryRun: true });
-  assert.deepEqual(github.queries.filter(({ query }) => query.includes("pullRequest(number") && !query.includes("headRefOid baseRefOid files(")).map(({ variables }) => variables.after), [null, "c"]);
+  assert.deepEqual(github.queries.filter(({ query }) => query.includes("pullRequest(number") && !query.includes("headRefOid baseRefOid files(") && !query.includes("headRefOid baseRefOid }")).map(({ variables }) => variables.after), [null, "c"]);
   assert.equal(github.queries.filter(({ query }) => query.includes("headRefOid baseRefOid files(")).length, 1);
   assert.match(board.prs[0].gateReasons.join("\n"), /Missing before\/after visual proof/);
-  const waived = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true, labels: ["vouch:trusted", "land", "visual-proof-waived"] });
-  const quiet = fakeGithub({ pages: [[waived]], singles: { 1: waived }, contextPages: { 1: { ...waived, commits: rest.commits } } });
-  await shepherd.run({ github: quiet, context, core, now: NOW, appToken: "", dryRun: true });
-  assert.equal(quiet.queries.filter(({ query }) => query.includes("headRefOid baseRefOid files(")).length, 0);
+  const labelled = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true, labels: ["vouch:trusted", "land", "visual-proof-waived"] });
+  const paged = fakeGithub({ pages: [[labelled]], singles: { 1: labelled }, contextPages: { 1: { ...labelled, commits: rest.commits } }, filePages: { 1: { f1: filePage } } });
+  const labelledBoard = await shepherd.run({ github: paged, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(paged.queries.filter(({ query }) => query.includes("headRefOid baseRefOid files(")).length, 1);
+  assert.match(labelledBoard.prs[0].gateReasons.join("\n"), /Missing before\/after visual proof/);
   const movedBase = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true });
   const shifted = { ...rest, baseRefOid: "f".repeat(40) };
   const shiftedBoard = await shepherd.run({ github: fakeGithub({ pages: [[movedBase]], singles: { 1: shifted }, contextPages: { 1: shifted } }), context, core, now: NOW, appToken: "", dryRun: true });
@@ -636,4 +655,181 @@ test("the last check before a JSON merge push needs the land label still on", as
   const confirmed = [];
   await shepherd.run({ github, context, core, now: NOW, appToken: "t", mergeCandidates: async ({ candidates, confirm }) => (confirmed.push(await confirm(candidates[0])), []) });
   assert.deepEqual(confirmed, [false]);
+});
+
+const IP_ALLOW_LIST_MESSAGE = "Although you appear to have the correct authorization credentials, the `cursor` organization has an IP allow list enabled, and your IP address is not permitted to access this resource.";
+
+function graphqlResponseError(data, errors) {
+  return Object.assign(new Error(`Request failed due to following response errors:\n${errors.map((item) => ` - ${item.message}`).join("\n")}`), { name: "GraphqlResponseError", data, errors, response: { data, errors } });
+}
+
+function hideAppsBehindIpAllowList(github, extraErrors = () => []) {
+  const answer = github.graphql;
+  github.graphql = async (query, variables) => {
+    const data = await answer(query, variables);
+    const errors = [];
+    const hide = (value, at) => {
+      if (!value || typeof value !== "object") return;
+      if (value.app && value.app.slug === "cursor") {
+        value.app = null;
+        errors.push({ type: "FORBIDDEN", path: [...at, "app"], extensions: { saml_failure: false }, locations: [{ line: 1, column: 1 }], message: IP_ALLOW_LIST_MESSAGE });
+      }
+      for (const [key, child] of Object.entries(value)) hide(child, [...at, Array.isArray(value) ? Number(key) : key]);
+    };
+    hide(data, []);
+    errors.push(...extraErrors(query));
+    if (errors.length) throw graphqlResponseError(data, errors);
+    return data;
+  };
+  return github;
+}
+
+const cursorSuite = { databaseId: 61, status: "COMPLETED", conclusion: "NEUTRAL", app: { slug: "cursor" }, workflowRun: null };
+const cursorRun = { __typename: "CheckRun", databaseId: 6, name: "Cursor Bugbot", status: "COMPLETED", conclusion: "NEUTRAL", title: "", checkSuite: { databaseId: 61, app: { slug: "cursor" }, workflowRun: null } };
+
+function withCursorReview(pull) {
+  pull.commits.nodes[0].commit.checkSuites = { totalCount: 1, nodes: [{ ...cursorSuite }] };
+  pull.commits.nodes[0].commit.statusCheckRollup.contexts.nodes = [...pull.commits.nodes[0].commit.statusCheckRollup.contexts.nodes, { ...cursorRun, checkSuite: { ...cursorRun.checkSuite } }];
+  return pull;
+}
+
+function recordingCore() {
+  const warnings = [];
+  return { warnings, info() {}, warning: (message) => warnings.push(String(message)) };
+}
+
+test("a check suite another organization's IP allow list hides doesn't stop the board, and the rest of the read still lands", async () => {
+  const stalled = withCursorReview(node({ number: 9, updatedAt: ago(10 * 24 * 60), labels: ["vouch:trusted", "land", "stalled"] }));
+  const github = hideAppsBehindIpAllowList(fakeGithub({ pages: [[withCursorReview(node({ number: 1 })), withCursorReview(node({ number: 2, threads: [false] }))]], stalledSearch: [9], singles: { 9: stalled } }));
+  const recorder = recordingCore();
+  const board = await shepherd.run({ github, context, core: recorder, now: NOW, appToken: "" });
+  assert.deepEqual(board.prs.map((entry) => [entry.number, entry.gate]), [[1, "success"], [2, "success"], [9, "success"]]);
+  assert.deepEqual(board.prs.find((entry) => entry.number === 2).stalled, ["1 unresolved review thread"]);
+  assert.deepEqual(github.calls.filter((call) => call.kind === "tree").length, 1);
+  assert.ok(recorder.warnings.length >= 2, recorder.warnings.join("\n"));
+  for (const warning of recorder.warnings) assert.match(warning, /IP allow list/);
+  assert.match(recorder.warnings[0], /repository\.pullRequests\.nodes\.0\.commits\.nodes\.0\.commit\.checkSuites\.nodes\.0\.app/);
+});
+
+test("any GraphQL error other than another organization's IP allow list still stops the shepherd before it writes", async () => {
+  const cases = {
+    "a different FORBIDDEN": () => [{ type: "FORBIDDEN", path: ["repository"], message: "Resource not accessible by integration" }],
+    "an IP allow list error beside a NOT_FOUND": () => [{ type: "NOT_FOUND", path: ["repository", "pullRequests"], message: "Could not resolve to a node" }],
+    "an IP allow list error without a type": () => [{ path: ["repository"], message: IP_ALLOW_LIST_MESSAGE }],
+  };
+  for (const [name, extra] of Object.entries(cases)) {
+    const github = hideAppsBehindIpAllowList(fakeGithub({ pages: [[withCursorReview(node({ number: 1 }))]] }), (query) => (query.includes("pullRequests(states: OPEN") ? extra() : []));
+    await assert.rejects(shepherd.run({ github, context, core: recordingCore(), now: NOW, appToken: "" }), (error) => error.name === "GraphqlResponseError", name);
+    assert.ok(!github.calls.some((call) => call.kind === "tree"), name);
+  }
+  const github = fakeGithub({ pages: [] });
+  github.graphql = async () => {
+    throw graphqlResponseError(undefined, [{ type: "FORBIDDEN", path: ["repository"], message: IP_ALLOW_LIST_MESSAGE }]);
+  };
+  await assert.rejects(shepherd.run({ github, context, core: recordingCore(), now: NOW, appToken: "" }), /IP allow list/);
+});
+
+test("an IP allow list that hides the whole repository is an error, not an empty board", async () => {
+  const github = fakeGithub({ pages: [] });
+  github.graphql = async () => {
+    throw graphqlResponseError({ repository: null }, [{ type: "FORBIDDEN", path: ["repository"], message: IP_ALLOW_LIST_MESSAGE }]);
+  };
+  await assert.rejects(shepherd.run({ github, context, core: recordingCore(), now: NOW, appToken: "" }), /GitHub returned no repository/);
+  assert.ok(!github.calls.some((call) => call.kind === "tree"));
+});
+
+test("pull request, thread and label nodes GitHub nulled are skipped instead of crashing the board", async () => {
+  const pull = node({ number: 1, threads: [false] });
+  pull.reviewThreads.nodes.push(null);
+  pull.labels.nodes.push(null);
+  const github = fakeGithub({ pages: [[null, pull]], stalledSearch: [null, 1] });
+  const board = await shepherd.run({ github, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.deepEqual(board.prs.map((entry) => [entry.number, entry.threads, entry.labels]), [[1, 1, ["vouch:trusted", "land"]]]);
+});
+
+test("a merged base whose pull request GitHub nulled is left for the next run", () => {
+  const data = { repository: { b0: { target: { oid: "tip" }, associatedPullRequests: { nodes: [null, { number: 1, baseRefName: "main", headRefOid: "tip", headRepository: null }] } }, b1: { target: { oid: "tip2" }, associatedPullRequests: null } } };
+  assert.deepEqual([...shepherd.landedBases(["stack/a", "stack/b"], data, "main", "o/r")], []);
+});
+
+test("a check run GitHub nulled keeps the board's verdict pending, never green", async () => {
+  const hidden = node({ number: 1, contexts: [...passing, null] });
+  const board = await shepherd.run({ github: fakeGithub({ pages: [[hidden]] }), context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(board.prs[0].gate, "pending");
+});
+
+test("a green head whose sibling read GitHub nulled stays pending on the board instead of passing", async () => {
+  const cases = {
+    repository: (data) => ({ repository: null, ...Object.fromEntries(Object.entries(data).filter(([key]) => key !== "repository")) }),
+    commit: (data) => ({ repository: { ...data.repository, h0: null } }),
+    connection: (data) => ({ repository: { ...data.repository, h0: { associatedPullRequests: null } } }),
+    "pull request": (data) => ({ repository: { ...data.repository, h0: { associatedPullRequests: { nodes: [...data.repository.h0.associatedPullRequests.nodes, null] } } } }),
+  };
+  for (const [name, hide] of Object.entries(cases)) {
+    const github = fakeGithub({ pages: [[node({ number: 1 })]] });
+    const answer = github.graphql;
+    github.graphql = async (query, variables) => {
+      const data = await answer(query, variables);
+      return /h0: object/.test(query) ? hide(data) : data;
+    };
+    const board = await shepherd.run({ github, context, core, now: NOW, appToken: "", dryRun: true });
+    assert.equal(board.prs[0].gate, "pending", name);
+    assert.match(board.prs[0].gateReasons.join("\n"), /hid a pull request that shares this head/, name);
+  }
+  const clean = await shepherd.run({ github: fakeGithub({ pages: [[node({ number: 1 })]] }), context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(clean.prs[0].gate, "success");
+});
+
+test("the board judges UI surface sign-off as the gate does, caches it per head+base, and clears once ui-approved is added", async () => {
+  const ui = ["crates/ardia-ui/src/omnibox/view.rs"];
+  const video = "<p>Closes #12</p><p><a href=\"https://github.com/user-attachments/assets/1f0c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f\">video</a></p>";
+  const pill = [{ filename: ui[0], patch: "@@ -1,1 +1,2 @@\n+div().rounded_full()", changes: 1, additions: 1, deletions: 0 }];
+  const pull1 = node({ number: 1, files: ui, bodyHTML: video });
+  const pull2 = node({ number: 2, files: ui, bodyHTML: video, labels: ["vouch:trusted", "land", gate.UI_APPROVED] });
+  const firstGithub = fakeGithub({ pages: [[pull1, pull2]], prFiles: { 1: pill, 2: pill } });
+  const board1 = await shepherd.run({ github: firstGithub, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(board1.prs.find((entry) => entry.number === 1).gate, "failure");
+  assert.match(board1.prs.find((entry) => entry.number === 1).gateReasons.join("\n"), /Needs owner UI sign-off \(`ui-approved` label\)/);
+  assert.equal(board1.prs.find((entry) => entry.number === 2).gate, "success");
+  assert.deepEqual(firstGithub.calls.filter((call) => call.kind === "listFiles").map((call) => call.params.pull_number), [1]);
+  const cacheKey = `1:${pull1.headRefOid}:${pull1.baseRefOid}`;
+  assert.equal(board1.state.uiSurfaceByHead[cacheKey].state, "needs_approval");
+
+  const secondGithub = fakeGithub({ pages: [[pull1]], state: boardState(board1.state) });
+  const board2 = await shepherd.run({ github: secondGithub, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(board2.prs[0].gate, "failure");
+  assert.equal(secondGithub.calls.filter((call) => call.kind === "listFiles").length, 0);
+
+  const shown = node({ number: 3 });
+  const outside = { ...node({ number: 79, files: ui, bodyHTML: video }), headRefOid: shown.headRefOid };
+  const shared = await shepherd.run({ github: fakeGithub({ pages: [[shown]], siblings: { [shown.headRefOid]: [outside] }, prFiles: { 79: pill } }), context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(shared.prs.find((entry) => entry.number === 3).gate, "failure");
+  assert.match(shared.prs.find((entry) => entry.number === 3).gateReasons.join("\n"), /#79: Needs owner UI sign-off/);
+
+  const movedMain = await shepherd.run({
+    github: fakeGithub({ pages: [[pull1]], prFiles: { 1: pill }, revisions: { 1: { headRefOid: "b".repeat(40), baseRefOid: pull1.baseRefOid } } }),
+    context,
+    core,
+    now: NOW,
+    appToken: "",
+    dryRun: true,
+  });
+  assert.equal(movedMain.prs[0].gate, "pending");
+  assert.deepEqual(movedMain.state.uiSurfaceByHead, {});
+
+  const movedSibling = await shepherd.run({
+    github: fakeGithub({
+      pages: [[shown]],
+      siblings: { [shown.headRefOid]: [outside] },
+      prFiles: { 79: pill },
+      revisions: { 79: { headRefOid: "c".repeat(40), baseRefOid: outside.baseRefOid } },
+    }),
+    context,
+    core,
+    now: NOW,
+    appToken: "",
+    dryRun: true,
+  });
+  assert.equal(movedSibling.prs.find((entry) => entry.number === 3).gate, "pending");
+  assert.deepEqual(movedSibling.state.uiSurfaceByHead, {});
 });

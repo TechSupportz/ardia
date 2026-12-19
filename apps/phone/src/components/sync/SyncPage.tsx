@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type GestureResponderEvent, Platform, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { acknowledgeSyncReset, changeSyncFolder, offersGoogleDrive, pastedText, setDeviceName, stopSyncing, syncNow, useGoogleDrive } from "../../state/sync/actions";
 import { useSyncStatus, useSyncView } from "../../state/sync/hooks";
-import { haptics } from "../../state/app/haptics";
+import { haptic } from "../../state/app/haptics";
 import { useSync } from "../../state/sync/store";
 import { syncNowFeedback, connectMessage, deviceIcon, inboxNotice, shownProfile, deviceSeen, isSyncConnected, isSyncOff, orderedDevices, sendReceivers, syncHeroSubtitle } from "../../state/sync/syncRules";
 import { popSettings, pushSettings } from "../../state/settings/nav";
@@ -142,14 +142,13 @@ export function SyncPage() {
     setSyncing(false);
     const current = useSync.getState().status;
     const feedback = syncNowFeedback(current.phase, current.hasOversized);
-    if (feedback) haptics[feedback]();
+    if (feedback) haptic(feedback);
   };
   const stopConfirmation: Confirmation = {
     title: "Stop Syncing This Device?",
     message: "To sync again, you’ll need your Mac’s code or your recovery phrase.",
     action: "Stop Syncing",
     run: async () => {
-      haptics.warning();
       setStopping(true);
       await stopSyncing();
       setStopping(false);

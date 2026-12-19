@@ -13,6 +13,7 @@ export type {
   ReceivedTab,
   RemoteTab,
   SendState,
+  ShareSendFailure,
   SyncAttention,
   SyncedDevice,
   SyncedHistoryItem,

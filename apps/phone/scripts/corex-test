@@ -130,8 +130,10 @@ if [ "$limit" = "max" ] || [ "$limit" -lt $((14 * gib)) ]; then
   exit 64
 fi
 [ -d "$src/.git" ] || { echo "no build clone yet: run corex-build once" >&2; exit 64; }
+removeStdinPatch() { [ "$patch" != "-" ] || rm -f "$patchFile" || true; }
 if [ "$patch" = "-" ]; then
-  patchFile="$base/test.patch"
+  patchFile="$(mktemp "$base/test.XXXXXX.patch")"
+  trap removeStdinPatch EXIT
   cat > "$patchFile"
 elif [ -n "$patch" ]; then
   patchFile="$patch"
@@ -165,7 +167,7 @@ reset() {
   git -C "$src" reset --quiet --hard
   git -C "$src" clean -ffdq
 }
-trap reset EXIT
+trap 'removeStdinPatch; reset' EXIT
 git -C "$src" fetch --quiet origin "$branch"
 commit="$(git -C "$src" rev-parse --verify --quiet "$wanted^{commit}" || true)"
 [ -n "$commit" ] || { echo "$wanted isn't on origin/$branch: push it first" >&2; exit 64; }
@@ -194,7 +196,7 @@ for name in ${names[@]+"${names[@]}"}; do
   done
   [ "$seen" = "0" ] && uniqueNames+=("$name")
 done
-results=("$src/packages/phone/android/build/test-results/testDebugUnitTest" "$src/apps/phone/android/app/build/test-results/testDebugUnitTest" "$src/apps/phone/android/ardia-design/build/test-results/testDebugUnitTest")
+results=("$src/packages/phone/android/build/test-results/testDebugUnitTest" "$src/apps/phone/android/app/build/test-results/testDebugUnitTest" "$src/packages/phone/android/ardia-design/build/test-results/testDebugUnitTest")
 tasks=(:ardia-phone-native:testDebugUnitTest :app:testDebugUnitTest :ardia-design:testDebugUnitTest)
 deviceArgs=()
 case "$mode" in

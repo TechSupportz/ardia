@@ -1,11 +1,11 @@
 import { useEffect } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { clearChatGPTProblem, refreshChatGPTAccount, useChatGPTAccount } from "../../state/browseForMe/store";
 import { choosePageSummaryChatGPT, choosePageSummaryProvider, refreshPageSummaryProvider, usePageSummaryProvider } from "../../state/pageSummary/store";
 import { PAGE_SUMMARY_COPY } from "../../state/pageSummary/copy";
 import { refreshPageSummariesEnabled, setPageSummariesEnabled, usePageSummariesEnabled } from "../../state/pageSummary/enabled";
 import { popSettings } from "../../state/settings/nav";
-import { font, PrimaryButton, settingsLayout, settingsTint, space, Symbol, useTheme } from "../ui";
+import { font, PrimaryButton, settingsLayout, settingsTint, space, Symbol, useTheme, Press } from "../ui";
 import { Divider, Group, IconTile, SettingsPage, ToggleRow } from "./SettingsKit";
 
 export function PageSummaryPage() {
@@ -61,20 +61,20 @@ export function PageSummaryPage() {
 function Choice({ title, detail, selected, enabled = true, onPress }: { title: string; detail: string; selected: boolean; enabled?: boolean; onPress: () => void }) {
   const theme = useTheme();
   return (
-    <Pressable
+    <Press kind="row"
       testID={`pageSummaryChoice:${title}`}
       accessibilityRole="radio"
       accessibilityState={{ selected, disabled: !enabled }}
       disabled={!enabled}
       onPress={onPress}
-      style={({ pressed }) => [styles.row, pressed ? { backgroundColor: theme.rowHighlight } : null]}
+      style={styles.row}
     >
       <View style={styles.fill}>
         <Text style={[font.body, { color: theme.label }]}>{title}</Text>
         <Text style={[font.footnote, { color: theme.secondaryLabel }]}>{detail}</Text>
       </View>
       {selected ? <Symbol name="checkmark" size={18} color={theme.formAccent} /> : null}
-    </Pressable>
+    </Press>
   );
 }
 

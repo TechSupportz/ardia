@@ -1,6 +1,6 @@
 import { AppState, Platform } from "react-native";
 import { downloads } from "../../platform/downloads";
-import { addLinkListener, initialLink, type SystemLink } from "../../platform/links";
+import { acknowledgeOpen, addLinkListener, initialLink, type SystemLink } from "../../platform/links";
 import { forgetTabFromAnotherApp, openPage, openPageFromAnotherApp, openSpaces, openTab, reopenArchived, searchFor, showDeck, useBrowse } from "../browse/store";
 import { readPreferences, writePreference } from "../store/browserDatabase";
 import { browserDatabase } from "../store/database";
@@ -14,10 +14,10 @@ import { closeSettings, openSettings } from "../settings/nav";
 import { applyInbox } from "../sync/actions";
 import { syncData } from "../sync/store";
 import { canSearchByVoice, closeVoiceSearch, presentVoiceSearch } from "../voice/store";
-import { archivedTabById, currentTabs, setIncognito, useTabs } from "../tabs/store";
+import { addTabFromShare, archivedTabById, currentTabs, setIncognito, useTabs } from "../tabs/store";
 import { findTab } from "../tabs/tabsState";
 import { serialQueue } from "../../lib/serialQueue";
-import { countUsage } from "../telemetry/telemetry";
+import { countPublicUsage } from "../telemetry/telemetry";
 import { heldLinks, holdLink, takeHeldLinks } from "./heldLinks";
 import { useBoot } from "../app/bootState";
 import { ALL_COVERS, coversToClose, heldAfterOnboarding, keptLinks, linkAction, restoredLinks, replayed, type Cover, type IncomingLink } from "./linkRules";
@@ -39,11 +39,18 @@ function close(covers: readonly Cover[]) {
   for (const cover of covers) CLOSE[cover]();
 }
 
+function acknowledgeHandledOpen(link: IncomingLink) {
+  if (link.kind === "open" && link.source === "share" && link.shareOpenId) {
+    void acknowledgeOpen(link.shareOpenId)?.catch(() => undefined);
+  }
+}
+
 async function run(link: IncomingLink, expired: () => boolean = () => false) {
   const action = linkAction(link, {
     onboarding: useOnboarding.getState().showing,
     syncEnabled: syncData().status.isEnabled,
     canSearchByVoice: canSearchByVoice(),
+    incognito: useTabs.getState().incognito,
     sharesAsShare: Platform.OS === "ios",
     tabKind: (id) => {
       const open = findTab(currentTabs(), id);
@@ -51,22 +58,31 @@ async function run(link: IncomingLink, expired: () => boolean = () => false) {
       return archivedTabById(id) ? "archived" : null;
     },
   });
+  if (action.kind !== "hold" && link.source === "system") countPublicUsage("system_links_untrusted");
+  if (action.kind === "none") countPublicUsage("system_links_rejected");
   close(coversToClose(action));
   switch (action.kind) {
-    case "hold":
+    case "hold": {
+      const replaced = link.kind === "add" ? undefined : heldLinks().find((held) => held.kind !== "add");
       holdLink(link);
+      if (replaced) acknowledgeHandledOpen(replaced);
       return;
+    }
     case "openUrl":
-      setIncognito(false);
+      if (action.origin === "share") countPublicUsage("share_opens_ingested");
       if (action.fromAnotherApp) openPageFromAnotherApp(action.url, action.origin);
       else openPage(action.url, action.origin);
+      acknowledgeHandledOpen(link);
+      return;
+    case "addTab":
+      if (addTabFromShare({ key: action.key, url: action.url, title: action.title, profileSyncId: action.space })) countPublicUsage("share_adds_ingested");
       return;
     case "searchNow":
       searchFor(action.query);
       return;
     case "tray": {
       const was = useTabs.getState().incognito;
-      if (!setIncognito(action.incognito)) return;
+      if (action.incognito !== undefined && !setIncognito(action.incognito)) return;
       presentSearch(useBrowse.getState().surface === "start" ? "start" : "page", action.query, was);
       return;
     }
@@ -108,7 +124,7 @@ async function run(link: IncomingLink, expired: () => boolean = () => false) {
 
 const LINK_DEADLINE_MS = 8_000;
 
-const inOrder = serialQueue(LINK_DEADLINE_MS, () => countUsage("links_given_up"));
+const inOrder = serialQueue(LINK_DEADLINE_MS, () => countPublicUsage("links_given_up"));
 
 let handOffEpoch = 0;
 
@@ -136,7 +152,7 @@ function quietlyOnDatabase(work: () => void) {
 }
 
 export function keepWaitingLinks() {
-  const held = waiting;
+  const held = waiting?.filter((link) => link.kind !== "add" && !(link.kind === "open" && link.shareOpenId));
   if (!held?.length || !mayKeep()) return;
   quietlyOnDatabase(() => writePreference(browserDatabase(), KEPT_KEY, keptLinks(held)));
 }
@@ -153,12 +169,15 @@ export function listenForLinks() {
     waiting = [...restoredLinks(readPreferences(browserDatabase())[KEPT_KEY]).map(replayed), ...(waiting ?? [])];
   });
   addLinkListener((link: SystemLink) => {
-    handOffEpoch += 1;
-    forgetTabFromAnotherApp();
+    if (link.kind !== "add") {
+      handOffEpoch += 1;
+      forgetTabFromAnotherApp();
+    }
     if (!waiting) {
       take(link);
       return;
     }
+    if (link.kind === "add" && waiting.some((queued) => queued.kind === "add" && queued.key === link.key)) return;
     epochWhenReceived.set(link, handOffEpoch);
     waiting.push(link);
     keepWaitingLinks();

@@ -1,15 +1,10 @@
-import os
 import pathlib
 import shutil
 import subprocess
 import tempfile
 import unittest
+from support import SOURCE, LINUX, DESKTOP_SOURCE
 
-
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'src'
-DESKTOP_SOURCE = SOURCE.parents[1] / 'ardiacore-desktop' / 'src'
-LINUX = SOURCE / 'ardia' / 'linux'
 
 SCENARIOS = r'''#include <cassert>
 #include <cstdio>
@@ -130,7 +125,7 @@ class PasswordCheckTests(unittest.TestCase):
         prompt = (LINUX / 'ac_linux_password_prompt.cc').read_text()
         for needle in ['PasswordField>(u"Login password")', 'ModalType::kWindow', 'ForEachCurrentBrowserWindowInterfaceOrderedByActivation(',
                        'ardia::SetReauthFallback(', 'base::MayBlock()', 'field_->TakeUtf8()', 'std::unique_ptr<SecretBytes> password',
-                       'TheThrottle().WaitMs(NowMs())']:
+                       'TheThrottle().WaitMs(NowMs())', 'ardiacore::LinuxAppHostActive()', 'ModalType::kNone']:
             self.assertIn(needle, prompt)
         for needle in ['LOG(', 'Textfield', 'SetPromptField', 'GetText(', 'UTF16ToUTF8(', 'std::string password']:
             self.assertNotIn(needle, prompt)

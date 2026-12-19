@@ -14,6 +14,7 @@ public final class WebEngine {
   public let downloads: DownloadManager
   public let snapshots: TabSnapshotStore
   public var shareRequest: URL?
+  @ObservationIgnored var certificateExceptions = CertificateExceptions()
   public var isInspectable = false
   @ObservationIgnored public var openExternalURL: (@MainActor (URL) -> Void)?
   @ObservationIgnored public var canMakeWebViews: @MainActor () -> Bool = { true }
@@ -55,6 +56,9 @@ public final class WebEngine {
     self.preferences = preferences
     self.downloads = downloads
     self.snapshots = snapshots
+    self.downloads.resolveChallenge = { [weak self] challenge, isPrivate in
+      self?.certificateExceptions.serverTrustDecision(for: challenge, isPrivate: isPrivate) ?? (.performDefaultHandling, nil)
+    }
     preferences.onNightShadeChange = { [weak self] in self?.broadcastNightShade() }
     preferences.onSwipeNavigationChange = { [weak self] in self?.applySwipeNavigationPreference() }
     preferences.onPageSchemeChange = { [weak self] in self?.applyPageStyle() }
@@ -75,7 +79,7 @@ public final class WebEngine {
     observeSystem()
   }
 
-  public func webTab(for id: UUID) -> WebTab? {
+  public func webTab(for id: UUID, primed: Bool = false) -> WebTab? {
     guard let tab = tabs.tab(id), !tab.isArchived else { return nil }
     let page = roster.page(id) ?? {
       let page = WebTab(id: id, engine: self, url: URL(string: tab.url))
@@ -83,7 +87,7 @@ public final class WebEngine {
       return page
     }()
     roster.activate(id)
-    page.pageShown()
+    if !primed { page.pageShown() }
     return page
   }
 
@@ -106,9 +110,10 @@ public final class WebEngine {
   }
 
   public func download(_ url: URL, from tabID: UUID) {
-    guard let webView = roster.page(tabID)?.webView else { return }
+    guard let tab = roster.page(tabID), let webView = tab.webView else { return }
+    let isPrivate = tab.isPrivate
     webView.startDownload(using: URLRequest(url: url)) { [weak self] download in
-      self?.downloads.track(download)
+      self?.downloads.track(download, isPrivate: isPrivate)
     }
   }
 
@@ -196,6 +201,7 @@ public final class WebEngine {
   private func endPrivateBrowsing() {
     preferences.endPrivateBrowsing()
     blocker.settings.endPrivateBrowsing()
+    certificateExceptions.forgetPrivate()
     onPrivateBrowsingEnded?()
     guard let store = sharedPrivateDataStore else { return }
     sharedPrivateDataStore = nil

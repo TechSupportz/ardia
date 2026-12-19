@@ -1,6 +1,7 @@
 import type { LaunchArguments } from "../../lib/launchArguments.ts";
 import { PINNED_TOAST, receivedToast, sentToast } from "../sync/syncRules.ts";
 import type { ToastCard } from "../toasts/store.ts";
+import type { PageMediaEvent } from "../../platform/pages.ts";
 import { actionWords } from "../../lib/sharedWords.ts";
 import { CLEARED_TOAST } from "../settings/settingsRules.ts";
 
@@ -25,6 +26,12 @@ export function sampleToast(name: string): SampleToast | null {
     default:
       return null;
   }
+}
+
+export function demoNowPlaying(open: readonly { id: string }[], selectedId: string | null, startedAt: number): PageMediaEvent | null {
+  const playing = open.find((tab) => tab.id !== selectedId);
+  if (!playing) return null;
+  return { name: "pages.media", pageId: playing.id, state: "playing", isPrivate: false, title: "Sintra Morning Walk", artist: "Field Recordings", duration: 240, position: 42, rate: 1, at: startedAt, startedAt };
 }
 
 export const DEMO_PRIVATE_URLS = ["https://en.wikipedia.org/wiki/Moon", "https://www.apple.com/"] as const;

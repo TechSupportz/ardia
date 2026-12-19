@@ -10,6 +10,7 @@ final class SyncHost {
   private(set) var grant: SyncFolderGrant
   var journal = SyncJournal()
   var timedOut = false
+  var recoveryCancelled = false
   var chainSeen = false
   let device: String
 
@@ -55,13 +56,33 @@ final class SyncHost {
     var present: [String]
   }
 
-  func register(on script: ScriptEngine) {
+  func register(on script: ScriptEngine, now: @escaping () -> Date) {
     script.register("chainStatus") { [unowned self] _ in chainStatus() }
     script.register("read") { [unowned self] arguments in
-      try read(scope: argument(arguments, 0), known: decode([String].self, argument(arguments, 1)))
+      let recovering = arguments.dropFirst(2).first == "recovery"
+      do {
+        let listing: String
+        do {
+          listing = try read(scope: argument(arguments, 0), known: decode([String].self, argument(arguments, 1)))
+        } catch is SyncCoordination.TimedOut where recovering {
+          listing = #"{"error":"TimeoutError"}"#
+        }
+        if recovering {
+          try Task.checkCancellation()
+          if coordination.isCancelled { throw CancellationError() }
+        }
+        return listing
+      } catch is CancellationError where recovering {
+        recoveryCancelled = true
+        return #"{"error":"AbortError"}"#
+      } catch let error as SyncCoordination.TimedOut {
+        timedOut = true
+        throw error
+      }
     }
     script.register("write") { [unowned self] arguments in
-      try timing { try vault.write(scope: argument(arguments, 0), payload: Data(argument(arguments, 1).utf8)) }
+      let notAfterMs = arguments.dropFirst(2).first.flatMap(Double.init)
+      return try timing { try vault.write(scope: argument(arguments, 0), payload: Data(argument(arguments, 1).utf8), notAfterMs: notAfterMs, now: now) ?? "" }
     }
     script.register("remove") { [unowned self] arguments in
       try vault.remove(scope: argument(arguments, 0), ids: decode([String].self, argument(arguments, 1)))
@@ -90,14 +111,10 @@ final class SyncHost {
   private func read(scope: String, known: [String]) throws -> String {
     let folder = vault.chainURL.appendingPathComponent(try keys.scopeTag(scope), isDirectory: true)
     if SyncFolderAccess.isDirectory(folder), SyncFolderAccess.coordinatedListing(folder, coordination: coordination) == nil {
-      timedOut = true
       throw SyncCoordination.TimedOut()
     }
     let listing = try vault.read(scope: scope, skipping: Set(known))
-    if listing.timedOut {
-      timedOut = true
-      throw SyncCoordination.TimedOut()
-    }
+    if listing.timedOut { throw SyncCoordination.TimedOut() }
     return try Self.listingJSON(listing)
   }
 

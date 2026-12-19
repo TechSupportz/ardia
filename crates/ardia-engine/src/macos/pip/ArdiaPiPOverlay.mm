@@ -32,8 +32,11 @@ using namespace ardia_pip;
 - (void)layout {
   [super layout];
   NSSize size = self.bounds.size;
-  _handle.frame = _handle.edge == ArdiaPiPEdgeLeft ? NSMakeRect(size.width - kPeek, 0, kPeek, size.height)
-                                                 : NSMakeRect(0, 0, kPeek, size.height);
+  NSRect target = _handle.edge == ArdiaPiPEdgeLeft ? NSMakeRect(size.width - kPeek, 0, kPeek, size.height)
+                                                   : NSMakeRect(0, 0, kPeek, size.height);
+  if (!NSEqualRects(_handle.frame, target)) {
+    _handle.frame = target;
+  }
 }
 
 @end

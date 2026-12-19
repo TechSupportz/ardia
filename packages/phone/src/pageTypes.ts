@@ -19,6 +19,7 @@ export type PageLoadFailure = {
   reason: PageNetworkFailure | null;
   title: string;
   message: string;
+  visitToken?: string;
 };
 
 export type PageState = PageNavigationState & {
@@ -35,6 +36,7 @@ export type PageState = PageNavigationState & {
   isLive: boolean;
   isPrivate: boolean;
   document?: number;
+  navigationGeneration?: number;
 };
 
 export type PageTone = { top: string | null; bottom: string | null; barDark?: boolean };
@@ -67,17 +69,20 @@ export type PageViewProps = ViewProps & {
   floatingBottomRoom?: number;
   summaryLook?: PageSummaryLook;
   obscuredInsets?: PageObscuredInsets;
+  fittedBottomInset?: number;
   obscuredColors?: PageObscuredColors;
   topClearance?: number;
   obscuresSafeTop?: boolean;
   pinsSafeArea?: boolean;
   parked?: boolean;
+  primed?: boolean;
   swipeNavigation?: SwipeNavigation;
   closesOnSwipeBack?: boolean;
   reopensOnSwipeForward?: boolean;
   pullToRefresh?: boolean;
   surfaceColor?: ColorValue;
   onSwipedPastHistory?: (direction: PageSwipeDirection) => void;
+  onSystemBackStripYielded?: () => void;
   onPageState?: (state: PageState) => void;
   onPageTone?: (tone: PageTone) => void;
   onPageError?: (error: PageError) => void;
@@ -118,6 +123,7 @@ export type PageRequestKind =
   | { kind: "openExternal"; url: string; app: ExternalApp }
   | { kind: "httpAuthentication"; realm: string | null; isProxy: boolean; failedBefore: boolean; isSecure: boolean }
   | { kind: "permission"; permission: SitePermission }
+  | { kind: "download"; fileName: string; canView: boolean }
   | { kind: "fileChooser"; acceptTypes: string[]; allowsMultiple: boolean; prefersCapture: boolean; offersPhoto?: boolean; offersVideo?: boolean; capturesDirectly?: boolean };
 
 export type PageRequest = PageRequestKind & {
@@ -231,6 +237,7 @@ export type PageEngineEvent =
   | { name: "page.desktop"; pageId: string; line: string }
   | { name: "pages.privateSessionEnded" }
   | { name: "pages.dark"; dark: boolean }
+  | { name: "pages.videoAssistant"; action: "opened" | "gesture" | "control"; isPrivate: boolean }
   | { name: "pages.webVideo"; outcome: WebVideoOutcome; isPrivate: boolean }
   | PageMediaEvent
   | { name: "pages.mediaReturn"; pageId: string }
@@ -277,6 +284,7 @@ export type PageEventPayload =
   | { name: "savedStateNeeded"; pageId: string }
   | { name: "coverHidden"; reason: "drawn" | "cap"; found: boolean; cover?: string; document?: number }
   | { name: "swipedPastHistory"; direction: PageSwipeDirection }
+  | { name: "systemBackStripYielded" }
   | ({ name: "error" } & PageError);
 
 export type DownloadProgress = {

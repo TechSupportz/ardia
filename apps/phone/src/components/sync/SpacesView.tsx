@@ -1,12 +1,12 @@
 import { MaterialIconAction, MaterialTopBar } from "../ui/MaterialTopBar";
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
-import { FlatList, Platform, Pressable, RefreshControl, StyleSheet, Text, useWindowDimensions, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewInstance } from "react-native";
-import Animated, { FadeIn, useAnimatedStyle, useSharedValue, withSpring } from "react-native-reanimated";
+import { FlatList, Platform, RefreshControl, StyleSheet, Text, useWindowDimensions, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewInstance } from "react-native";
+import Animated, { FadeIn, ReduceMotion, useAnimatedStyle, useSharedValue, withSpring } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { PinnedTile, SyncedProfile } from "../../state/sync/store";
 import { pinnedFolderMenu, pinnedLinkMenu, SPACES_LARGE_TEXT, Switcher, Tiles, Unavailable } from "./SpacesParts";
 import { CrossfadeText } from "../settings/SettingsKit";
-import { haptics } from "../../state/app/haptics";
+import { haptic } from "../../state/app/haptics";
 import { countUsage } from "../../state/telemetry/telemetry";
 import { closeArchive, openArchive } from "../../state/browse/store";
 import { menuOpenedHaptic } from "../../state/browse/tabMenus";
@@ -45,7 +45,7 @@ import {
   ActionButton,
   controlSize,
   slotAround,
-  Tappable,
+  Press,
 } from "../ui";
 import type { Point } from "../../lib/menuPlace";
 import { destinationWords, dismissWords } from "../../lib/sharedWords";
@@ -94,7 +94,7 @@ export function SpacesView() {
   }, [index, width]);
   const select = (id: string) => {
     pagerIndex.current = view.profiles.findIndex((p) => p.syncId === id);
-    haptics.selection();
+    haptic("detent");
     setChosen(id);
     selectProfile(id);
   };
@@ -179,11 +179,11 @@ export function SpacesView() {
 function HeaderButton({ icon, label, onPress }: { icon: SymbolName; label: string; onPress: () => void }) {
   const theme = useTheme();
   return (
-    <Tappable kind="icon" label={label} onPress={onPress} style={styles.headerButton}>
+    <Press kind="icon" label={label} onPress={onPress} style={styles.headerButton}>
       <View style={[styles.headerCircle, { backgroundColor: theme.tertiaryFill }]}>
         <Symbol name={icon} size={15} color={theme.secondaryLabel} />
       </View>
-    </Tappable>
+    </Press>
   );
 }
 
@@ -257,7 +257,7 @@ type RowProps = {
 function Appearing({ fresh, children }: { fresh: boolean; children: ReactNode }) {
   if (!fresh) return <>{children}</>;
   return (
-    <Animated.View testID="spaceRowAppearing" entering={FadeIn.duration(tabsMotion.fade)}>
+    <Animated.View testID="spaceRowAppearing" entering={FadeIn.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never)}>
       {children}
     </Animated.View>
   );
@@ -286,12 +286,12 @@ function Row({ row, profileId, tint, onToggle, onShowAll, onLongPress, onFolder 
       return <Tiles tiles={row.tiles} profileId={profileId} onFolder={onFolder} onLink={onLongPress} />;
     case "tab":
       return (
-        <Pressable
+        <Press kind="row"
           accessibilityRole="button"
           onPress={() => openRemote(row.url, row.title, profileId, row.pinnedKey)}
           onLongPress={(event) => onLongPress(row.url, row.title, { x: event.nativeEvent.pageX, y: event.nativeEvent.pageY }, row.pinnedKey)}
           {...screenReaderActions([{ name: "longpress", run: () => onLongPress(row.url, row.title, null, row.pinnedKey) }])}
-          style={({ pressed }) => [styles.row, { paddingLeft: space.l + INDENT * row.depth }, pressed ? { backgroundColor: theme.rowHighlight } : null]}
+          style={[styles.row, { paddingLeft: space.l + INDENT * row.depth }]}
         >
           <View testID="spaceTabIcon" style={[styles.tabSymbol, { width: iconSide, height: iconSide }]}>
             {tabSymbol(row.icon) ? <Symbol name={tabSymbol(row.icon)!} size={iconSide * 0.8} color={tint} /> : <Favicon iconUrl={null} pageUrl={row.url} size={iconSide - 2} />}
@@ -299,24 +299,24 @@ function Row({ row, profileId, tint, onToggle, onShowAll, onLongPress, onFolder 
           <Text style={[font.body, styles.medium, styles.fill, { color: theme.label }]} numberOfLines={fontScale >= SPACES_LARGE_TEXT ? 3 : 1}>
             {row.title}
           </Text>
-        </Pressable>
+        </Press>
       );
     case "group":
     case "folder":
       return (
-        <Pressable
+        <Press kind="row"
           accessibilityRole="button"
           accessibilityState={{ expanded: row.isOpen }}
           {...screenReaderActions([{ name: "activate", label: row.isOpen ? "Collapse" : "Expand", run: () => onToggle(row.key) }])}
           onPress={() => onToggle(row.key)}
-          style={({ pressed }) => [styles.row, { paddingLeft: space.l + INDENT * row.depth }, pressed ? { backgroundColor: theme.rowHighlight } : null]}
+          style={[styles.row, { paddingLeft: space.l + INDENT * row.depth }]}
         >
           <Symbol name={groupSymbol(row.kind === "group" ? row.icon : null)} size={20} color={(row.kind === "group" ? spaceGroupColor(row.color) : null) ?? tint} />
           <Text style={[font.body, styles.medium, styles.fill, { color: theme.label }]} numberOfLines={2}>
             {row.title}
           </Text>
           <Disclosure open={row.isOpen} tint={tint} />
-        </Pressable>
+        </Press>
       );
     case "header":
       return (
@@ -327,9 +327,9 @@ function Row({ row, profileId, tint, onToggle, onShowAll, onLongPress, onFolder 
       );
     case "showAll":
       return (
-        <Tappable kind="text" label={SHOW_ALL} onPress={() => onShowAll(row.deviceId)} style={styles.showAll}>
+        <Press kind="text" label={SHOW_ALL} onPress={() => onShowAll(row.deviceId)} style={styles.showAll}>
           <Text style={[font.subheadline, styles.bold, { color: tint }]}>{SHOW_ALL}</Text>
-        </Tappable>
+        </Press>
       );
     case "empty":
       return (

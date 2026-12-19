@@ -29,9 +29,30 @@ public final class PhoneInbox: @unchecked Sendable {
   public static let unreadableMessage = "Ardia couldn’t read the tabs and history changes waiting from your Mac, and set them aside."
   public static let partlyUnreadableMessage = "Ardia set aside some tabs and history changes from your Mac it couldn’t read."
 
+  struct AppliedKeys: Equatable {
+    private(set) var order: [String] = []
+    private var members: Set<String> = []
+
+    init(_ keys: [String] = []) {
+      remember(keys)
+    }
+
+    func contains(_ key: String) -> Bool { members.contains(key) }
+
+    var count: Int { order.count }
+
+    mutating func remember(_ keys: some Sequence<String>) {
+      for key in keys where members.insert(key).inserted { order.append(key) }
+      let overflow = order.count - PhoneInbox.appliedMemory
+      guard overflow > 0 else { return }
+      for key in order[..<overflow] { members.remove(key) }
+      order.removeFirst(overflow)
+    }
+  }
+
   private struct Contents {
     var entries: [Entry] = []
-    var applied: [String] = []
+    var applied = AppliedKeys()
     var readUpTo: Int64 = 0
   }
 
@@ -108,7 +129,7 @@ public final class PhoneInbox: @unchecked Sendable {
       guard !done.isEmpty else { return nil }
       var next = current
       next.entries.removeAll { ids.contains($0.id) }
-      for key in done.flatMap({ $0.received.map(\.key) }) { Self.remember(&next.applied, key) }
+      next.applied.remember(done.flatMap { $0.received.map(\.key) })
       try persist(next)
       contents = next
       return (next.entries.count, changeHandler)
@@ -119,6 +140,16 @@ public final class PhoneInbox: @unchecked Sendable {
   public func removedUrls(profileSyncId: String?) -> Set<String> {
     lock.withLock {
       Set(loaded().entries.flatMap(\.removals).filter { $0.profileSyncId == profileSyncId }.flatMap(\.urls))
+    }
+  }
+
+  func pendingRemovalUrls() -> [String?: Set<String>] {
+    lock.withLock {
+      var urls: [String?: Set<String>] = [:]
+      for removal in loaded().entries.flatMap(\.removals) {
+        urls[removal.profileSyncId, default: []].formUnion(removal.urls)
+      }
+      return urls
     }
   }
 
@@ -174,12 +205,6 @@ public final class PhoneInbox: @unchecked Sendable {
     current.entries.removeAll { $0.received.isEmpty && $0.removals.isEmpty }
   }
 
-  private static func remember(_ applied: inout [String], _ key: String) {
-    guard !applied.contains(key) else { return }
-    applied.append(key)
-    if applied.count > appliedMemory { applied.removeFirst(applied.count - appliedMemory) }
-  }
-
   private func loaded() -> Contents {
     if let contents { return contents }
     let fresh = read()
@@ -211,7 +236,7 @@ public final class PhoneInbox: @unchecked Sendable {
       if let data = try? JSONSerialization.data(withJSONObject: unreadable) { setAside(data, wholeFile: false) }
       report(Self.partlyUnreadableMessage)
     }
-    return Contents(entries: entries, applied: parsed.applied, readUpTo: parsed.readUpTo)
+    return Contents(entries: entries, applied: AppliedKeys(parsed.applied), readUpTo: parsed.readUpTo)
   }
 
   private static func parse(_ data: Data) -> (entries: [Any], applied: [String], readUpTo: Int64)? {
@@ -271,7 +296,7 @@ public final class PhoneInbox: @unchecked Sendable {
   }
 
   private static func json(_ contents: Contents) -> [String: Any] {
-    ["v": format, "entries": contents.entries.map(json), "applied": contents.applied, "readUpTo": contents.readUpTo]
+    ["v": format, "entries": contents.entries.map(json), "applied": contents.applied.order, "readUpTo": contents.readUpTo]
   }
 
   static func json(_ entry: Entry) -> [String: Any] {

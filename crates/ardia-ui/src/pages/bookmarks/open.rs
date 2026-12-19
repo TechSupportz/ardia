@@ -1,3 +1,4 @@
+use crate::omnibox::is_bookmarklet;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -22,12 +23,6 @@ pub enum OpenAll {
     Tabs,
     Window,
     Incognito,
-}
-
-fn is_bookmarklet(url: &str) -> bool {
-    url.trim_start()
-        .get(..11)
-        .is_some_and(|head| head.eq_ignore_ascii_case("javascript:"))
 }
 
 fn window_facts(
@@ -110,7 +105,11 @@ pub fn open_url(host: &Arc<dyn UiHost>, window: &WindowId, url: &str, mode: Open
         }),
         OpenMode::Current if active.is_some() => {
             if let Some(active) = active {
-                host.navigate(window.clone(), active, url.to_owned());
+                host.send(crate::HostCommand::Navigate(
+                    window.clone(),
+                    active,
+                    url.to_owned(),
+                ));
             }
         }
         OpenMode::Current | OpenMode::Foreground | OpenMode::Background => {
@@ -231,23 +230,6 @@ pub fn open_links(
     let mut made: Vec<TabId> = opened.iter().cloned().collect();
     made.extend(open_in_order(host, window, rest, opened));
     made
-}
-
-pub fn add_as_group(host: &Arc<dyn UiHost>, window: &WindowId, title: &str, links: &[String]) {
-    let mut made = Vec::new();
-    let mut after = None;
-    for url in links.iter().filter(|url| !is_bookmarklet(url)) {
-        if let Some(tab) = tab_after(host, window, url, after.as_ref()) {
-            made.push(tab.clone());
-            after = Some(tab);
-        }
-    }
-    if !made.is_empty() {
-        host.dispatch(Action::CreateGroup {
-            tabs: made,
-            name: title.to_owned(),
-        });
-    }
 }
 
 pub fn copy_text(links: &[(String, String)], markdown: bool) -> String {

@@ -6,7 +6,7 @@ usage() {
 Usage: scripts/build-gpui-macos.sh [options]
 
 Builds the GPUI Ardia (crates/ardia-app) and packages it as a macOS app:
-  <out>/Ardia.app/Contents/{MacOS/ardia, Helpers/ardia-plugin-host,
+  <out>/Ardia.app/Contents/{MacOS/ardia,
                             Frameworks/Chromium Framework.framework,
                             Resources/{AppIcon.icns, Ardia.sdef, Extensions/ublock,
                                        Extensions/ublock-lite-settings, ContentRules, HSTS},
@@ -19,7 +19,25 @@ The Chromium Framework is cloned (copy-on-write) into the bundle, never changed 
 place, and the bundle is signed ad hoc so macOS launches it.
 
 Options:
-  --release            Build with the release profile (default: debug)
+  --release            Build with the release profile (default: debug). An Apple Silicon build also takes
+                       synchronous unwind tables (-C force-unwind-tables=no, as Apple's clang builds) and lets
+                       LLVM give functions with Rust's personality compact unwind entries
+                       (--emit-compact-unwind-non-canonical), so the executable keeps ~60 KB of DWARF
+                       __eh_frame instead of ~9 MB: that much less for macOS to scan on the first launch
+                       after an install or update (#8235)
+  --profile <dev-hot|dev-fast>
+                       Build with that Cargo profile (target/<profile>). dev-hot: opt-level 0 and 256 codegen
+                       units for the workspace, opt-level 2 for dependencies, so ardia-hotpatch recompiles one
+                       crate and relinks a few object files per edit (scripts/dev-hot). Not with --release
+  --hot-reload         Turn on GPUI's hot reload (the ardia-app hot-reload feature, else gpui/hot-reload) and link
+                       for patching: -C link-arg=-Wl,-export_dynamic -C link-arg=-Wl,-no_deduplicate
+                       -C symbol-mangling-version=v0, and with RUSTC_BOOTSTRAP=1 -Z default-visibility=interposable
+                       -Z direct-access-external-data=no, so the base exports its statics and patches reach
+                       them through the GOT. Apple Silicon only; a dev build only, never --release
+  --dev-fast           Link fast for a dev build: -C link-arg=-Wl,-no_deduplicate (ld-prime's dedup pass is half
+                       of a dev link), the dev-fast profile when Cargo.toml has one, and no pre-main library
+                       check (a dev-dylib build loads its own library). Release builds keep deduplication;
+                       never with --release
   --brand <dev|release>
                        dev (the default) names the app "Ardia Dev" and gives it the old app's
                        Debug icon (crates/ardia-app/resources/AppIcon-Dev.icon), so a local
@@ -33,14 +51,25 @@ Options:
                        bundles the Intel engine from packages/ardiacore/prebuilt-engines-mac-x64.tsv
                        (ArdiaCore-<key:12>-mac-x64.tar.xz; with --local-engine out/Release_GN_x64) and checks
                        that every binary it bundles has an x86_64 slice
+  --runtime-shaders    Build GPUI's Metal shaders at run time (--features <dep>/runtime_shaders), for a Mac
+                       without the Metal compiler; on by itself outside CI when `xcrun -sdk macosx metal`
+                       fails, unless the build is strict (see --strict-engine), so a shipped build never
+                       compiles its shaders at launch (GPUI_CHECKS_RUNTIME_SHADERS=1|0 forces it, as in
+                       scripts/gpui-checks.sh)
   --test-build         Build with the test-build feature, so a scratch copy honours test answers
                        such as ARDIA_TEST_REFUSAL_ANSWER; never for a copy anyone installs
   --out <dir>          Put Ardia.app in <dir> (default: target/gpui-app)
   --framework <path>   Chromium Framework.framework to bundle (default: $ARDIACORE_FRAMEWORK,
                        then the published prebuilt engine for this tree's engine key)
+  --strict-engine      Fail when the prebuilt engine for the engine key can't be fetched instead of
+                       bundling the newest cached engine (always on with --release, --brand release,
+                       CI, ARDIA_RELEASE, ARDIA_RELEASE_VERSION or ARDIA_STRICT_ENGINE=1)
   --engine-commit <rev>
                        Match the prebuilt engine to <rev>'s engine key instead of HEAD's
-                       (default: $ARDIACORE_ENGINE_COMMIT, then HEAD)
+                       (default: $ARDIACORE_ENGINE_COMMIT, then HEAD). In a tree without .git (an rsync
+                       copy) the engine key can't be computed, so a dev build takes the newest row of the
+                       working tree's prebuilt-engines table, then the newest cached engine, as a nearest
+                       match, and a strict build fails unless --framework is given
   --local-engine       Bundle the framework built in
                        ~/chromium-build/chromium_git/chromium/src/out/Release_GN_arm64 (Release_GN_x64 for x86_64)
   --print-framework    Resolve the framework (downloading the prebuilt once), print its path, and stop
@@ -63,16 +92,28 @@ Environment:
                        Commit whose engine key picks the prebuilt (default HEAD)
   ARDIA_ARCH           The Mac CPU when --arch isn't given (arm64 or x86_64); arm64 on an Intel Mac builds
                        --target aarch64-apple-darwin
+  MACOSX_DEPLOYMENT_TARGET
+                       The macOS the binaries build and link for (default: ARDIA_MIN_MACOS in version.env,
+                       the floor releases ship). Unset, rustc links x86_64-apple-darwin for 10.12, where the
+                       linker names the Swift runtime @rpath/libswift*.dylib instead of the OS's
+                       /usr/lib/swift (#8687), and cc compiles the engine's Objective-C++ for the SDK's own
+                       macOS, so an API newer than the floor builds without an @available check
   ARDIACORE_ENGINE_TABLE
                        A prebuilt-engines table to read the engine key's row from first (the Release
                        workflow passes the table it found the Intel engine in)
   ARDIA_ENGINE_CACHE   Where prebuilt engines are kept, one folder per key (<key:12>-mac-x64 for Intel)
                        (default: ~/Library/Caches/ardia-engines)
+  ARDIA_STRICT_ENGINE  1 for --strict-engine
+  ARDIA_ENGINE_GH_DEADLINE
+                       Seconds the gh fallback may take to download the engine after curl fails (default 1800)
 
 The prebuilt engine is the row for the engine key (engine/engine-key.sh --platform macos) in
 packages/ardiacore/prebuilt-engines.tsv, read from the commit, then the working tree, then
 origin/main, then GitHub's main. It is downloaded once from its release, checked against its
-SHA-256 and kept in ARDIA_ENGINE_CACHE/<key:12>.
+SHA-256 and kept in ARDIA_ENGINE_CACHE/<key:12>. When no engine is published for the key, or it can't be
+downloaded, a debug dev build bundles the newest complete engine in ARDIA_ENGINE_CACHE for its CPU instead,
+warns which key it asked for and which it used, and records ArdiaEngineMatch "nearest"; a release, CI or
+--strict-engine build fails.
 
 Run it hidden, without taking focus:
   open -g -n --env ARDIA_BACKGROUND=1 --env ARDIA_DATA_DIR=/tmp/ardia-scratch <out>/Ardia.app
@@ -85,9 +126,13 @@ fail() {
 }
 
 release=0
+cargo_profile=""
+hot_reload=0
+dev_fast=0
 arch="${ARDIA_ARCH:-}"
 brand=dev
 test_build=0
+runtime_shaders=""
 out=""
 framework="${ARDIACORE_FRAMEWORK:-}"
 engine_commit="${ARDIACORE_ENGINE_COMMIT:-HEAD}"
@@ -97,10 +142,19 @@ link=0
 bundle_framework=1
 skip_build=0
 dry=0
+strict_engine=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release) release=1 ;;
+    --profile)
+      [[ $# -ge 2 && ( "$2" == dev-hot || "$2" == dev-fast ) ]] || fail "--profile needs dev-hot or dev-fast"
+      cargo_profile="$2"
+      shift
+      ;;
+    --profile=dev-hot | --profile=dev-fast) cargo_profile="${1#--profile=}" ;;
+    --hot-reload) hot_reload=1 ;;
+    --dev-fast) dev_fast=1 ;;
     --brand)
       [[ $# -ge 2 && ( "$2" == dev || "$2" == release ) ]] || fail "--brand needs dev or release"
       brand="$2"
@@ -114,6 +168,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --arch=*) arch="${1#--arch=}" ;;
     --test-build) test_build=1 ;;
+    --runtime-shaders) runtime_shaders=1 ;;
     --out)
       [[ $# -ge 2 && -n "$2" ]] || fail "--out needs a folder"
       out="$2"
@@ -133,6 +188,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --engine-commit=*) engine_commit="${1#--engine-commit=}" ;;
     --local-engine) local_engine=1 ;;
+    --strict-engine) strict_engine=1 ;;
     --print-framework) print_framework=1 ;;
     --link-framework) link=1 ;;
     --no-framework) bundle_framework=0 ;;
@@ -154,6 +210,7 @@ done
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$repo/scripts/lib/releases.sh"
+. "$repo/scripts/lib/runtime-shaders.sh"
 if [[ -n "$arch" ]]; then
   mac_arch "$arch" >/dev/null 2>&1 || fail "--arch (or ARDIA_ARCH) is arm64 or x86_64, got '$arch'"
 fi
@@ -171,15 +228,68 @@ if [[ -n "$rust_target" ]]; then
   profile_dir="$target_dir/$rust_target"
 fi
 cargo_flags+=(${target_flags[@]+"${target_flags[@]}"})
+release_rustflags=()
+empty_rustflags_unset=()
 if [[ $release -eq 1 ]]; then
   profile="release"
   cargo_flags+=(--release)
+  compact_unwind="-C force-unwind-tables=no -C llvm-args=--emit-compact-unwind-non-canonical=true"
+  release_rustflags=("CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS }$compact_unwind")
+  for rustflags_var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS; do
+    if [[ -n "${!rustflags_var:-}" ]]; then
+      printf 'build-gpui-macos: warning: %s overrides the release build'\''s compact unwind flags (%s), so the Apple Silicon executable keeps ~9 MB of DWARF __eh_frame for macOS to scan on a first launch\n' "$rustflags_var" "$compact_unwind" >&2
+    elif [[ -n "${!rustflags_var+set}" ]]; then
+      empty_rustflags_unset+=(-u "$rustflags_var")
+    fi
+  done
 fi
 if [[ $test_build -eq 1 ]]; then
   cargo_flags+=(--features test-build)
 fi
+if [[ -n "$cargo_profile" || $hot_reload -eq 1 || $dev_fast -eq 1 ]]; then
+  [[ $release -eq 0 && "$brand" != release ]] || fail "--profile, --hot-reload and --dev-fast are dev builds; drop --release and --brand release"
+fi
+if [[ "$cargo_profile" == dev-fast ]] || [[ $dev_fast -eq 1 && -z "$cargo_profile" ]]; then
+  if grep -q '^\[profile\.dev-fast\]' "$repo/Cargo.toml"; then
+    cargo_profile=dev-fast
+  elif [[ "$cargo_profile" == dev-fast ]]; then
+    fail "Cargo.toml has no [profile.dev-fast]"
+  fi
+fi
+if [[ -n "$cargo_profile" ]]; then
+  profile="$cargo_profile"
+  cargo_flags+=(--profile "$cargo_profile")
+fi
+dev_link=""
+if [[ $hot_reload -eq 1 ]]; then
+  [[ "$(mac_arch "${arch:-${ARDIA_HOST_ARCH:-$(uname -m)}}")" == arm64 ]] || fail "--hot-reload patches arm64 code; build it for arm64"
+  if grep -q '^hot-reload *=' "$crate/Cargo.toml"; then
+    cargo_flags+=(--features hot-reload)
+  else
+    cargo_flags+=(--features gpui/hot-reload)
+  fi
+  dev_link="-C link-arg=-Wl,-export_dynamic -C link-arg=-Wl,-no_deduplicate -C symbol-mangling-version=v0 -Z default-visibility=interposable -Z direct-access-external-data=no"
+  release_rustflags+=(RUSTC_BOOTSTRAP=1)
+elif [[ $dev_fast -eq 1 ]]; then
+  dev_link="-C link-arg=-Wl,-no_deduplicate"
+fi
+if [[ -n "$dev_link" ]]; then
+  case "$(mac_arch "${arch:-${ARDIA_HOST_ARCH:-$(uname -m)}}")" in
+    x86_64) dev_rustflags_var=CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS ;;
+    *) dev_rustflags_var=CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS ;;
+  esac
+  release_rustflags+=("$dev_rustflags_var=${!dev_rustflags_var:+${!dev_rustflags_var} }$dev_link")
+  for rustflags_var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS; do
+    if [[ -n "${!rustflags_var:-}" && $hot_reload -eq 1 ]]; then
+      fail "$rustflags_var replaces the hot reload flags ($dev_link), so the app couldn't be patched; unset it or put its flags in $dev_rustflags_var"
+    elif [[ -n "${!rustflags_var:-}" ]]; then
+      printf 'build-gpui-macos: warning: %s overrides the dev link flags (%s), so the build links slower\n' "$rustflags_var" "$dev_link" >&2
+    elif [[ -n "${!rustflags_var+set}" ]]; then
+      empty_rustflags_unset+=(-u "$rustflags_var")
+    fi
+  done
+fi
 binary="$profile_dir/$profile/ardia"
-plugin_host="$profile_dir/$profile/ardia-plugin-host"
 out="${out:-$repo/target/gpui-app}"
 [[ "$out" == /* ]] || out="$PWD/$out"
 out="${out%/}"
@@ -211,6 +321,19 @@ prebuilt_row() {
   printf '%s' "$row"
 }
 
+gh_download_within() {
+  local seconds="$1" pid deadline
+  shift
+  gh release download "$@" >/dev/null &
+  pid=$!
+  deadline=$((SECONDS + seconds + 1))
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((SECONDS >= deadline)); then kill "$pid" 2>/dev/null; break; fi
+    sleep 1
+  done
+  wait "$pid"
+}
+
 download_prebuilt() {
   local key="$1" version="$2" sha="$3" built="$4" dest="$5"
   local tag asset partial
@@ -220,12 +343,12 @@ download_prebuilt() {
   esac
   asset="$(mac_engine_asset "$built" "${arch:-arm64}")"
   mkdir -p "$engine_cache"
-  partial="$(mktemp -d "$engine_cache/.partial-${key:0:12}.XXXXXX")"
+  partial="$(mktemp -d "$engine_cache/.partial-${key:0:12}.XXXXXX")" || fail "couldn't make a download folder in $engine_cache"
   printf 'build-gpui-macos: downloading engine %s from %s\n' "${key:0:12}" "$tag" >&2
-  if ! curl -fL --retry 3 --silent --show-error -o "$partial/$asset" \
+  if ! curl -fL --connect-timeout 15 --speed-limit 1024 --speed-time 60 --retry 3 --silent --show-error -o "$partial/$asset" \
     "https://github.com/$prebuilt_repo/releases/download/$tag/$asset"; then
     rm -f "$partial/$asset"
-    if ! command -v gh >/dev/null || ! gh release download "$tag" -R "$prebuilt_repo" -p "$asset" -D "$partial" >/dev/null; then
+    if ! command -v gh >/dev/null || ! gh_download_within "${ARDIA_ENGINE_GH_DEADLINE:-1800}" "$tag" -R "$prebuilt_repo" -p "$asset" -D "$partial"; then
       rm -rf "$partial"
       fail "couldn't download $asset from $prebuilt_repo's $tag release"
     fi
@@ -247,10 +370,7 @@ download_prebuilt() {
 }
 
 resolve_prebuilt() {
-  local key row version sha built dest
-  [[ -x "$repo/engine/engine-key.sh" ]] || fail "engine/engine-key.sh is missing; pass --framework or --local-engine"
-  key="$("$repo/engine/engine-key.sh" --platform macos "$engine_commit" 2>/dev/null)" \
-    || fail "couldn't compute the engine key of $engine_commit; pass --engine-commit, --framework or --local-engine"
+  local key="$1" row version sha built dest
   dest="$engine_cache/${key:0:12}$engine_cache_suffix"
   if [[ ! -f "$dest/.complete" || "$(awk '{ print $1; exit }' "$dest/.complete")" != "$key" ]]; then
     row="$(prebuilt_row "$key")"
@@ -266,6 +386,27 @@ pass --engine-commit <a commit with a published engine, e.g. origin/main>, --fra
     fi
   fi
   printf '%s' "$dest/$framework_name"
+}
+
+engine_strict() {
+  [[ $strict_engine -eq 1 || $release -eq 1 || "$brand" == release ]] && return 0
+  [[ "${ARDIA_STRICT_ENGINE:-0}" == 1 || -n "${ARDIA_RELEASE:-}" || -n "${ARDIA_RELEASE_VERSION:-}" ]] && return 0
+  [[ -n "${CI:-}" && "${CI}" != false && "${CI}" != 0 ]]
+}
+
+newest_cached_engine() {
+  local dir name newest=""
+  for dir in "$engine_cache"/*; do
+    name="${dir##*/}"
+    [[ "${name:0:12}" =~ ^[0-9a-f]{12}$ && "${name:12}" == "$engine_cache_suffix" ]] || continue
+    [[ -f "$dir/.complete" && -x "$dir/$framework_name/Chromium Framework" ]] || continue
+    [[ "$(awk '{ print $1; exit }' "$dir/.complete")" == "${name:0:12}"* ]] || continue
+    if [[ -z "$newest" || "$dir/.complete" -nt "$newest/.complete" ]]; then
+      newest="$dir"
+    fi
+  done
+  [[ -n "$newest" ]] || return 1
+  printf '%s' "$newest"
 }
 
 prebuilt_match() {
@@ -284,6 +425,10 @@ prebuilt_match() {
   fi
 }
 
+newest_published_key() {
+  awk '!/^#/ && $1 ~ /^[0-9a-f]{40}$/ { key = $1 } END { if (key == "") exit 1; print key }' "$repo/$prebuilt_table" 2>/dev/null
+}
+
 engine_match=""
 if [[ $bundle_framework -eq 1 || $print_framework -eq 1 ]]; then
   engine_match="local"
@@ -291,8 +436,39 @@ if [[ $bundle_framework -eq 1 || $print_framework -eq 1 ]]; then
     if [[ $local_engine -eq 1 ]]; then
       framework="$default_framework"
     else
-      framework="$(resolve_prebuilt)"
-      engine_match="$(prebuilt_match)"
+      keyed_by_table=0
+      if [[ "$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null)" -ef "$repo" ]]; then
+        [[ -x "$repo/engine/engine-key.sh" ]] || fail "engine/engine-key.sh is missing; pass --framework or --local-engine"
+        engine_key="$("$repo/engine/engine-key.sh" --platform macos "$engine_commit" 2>/dev/null)" \
+          || fail "couldn't compute the engine key of $engine_commit; pass --engine-commit, --framework or --local-engine"
+      else
+        engine_strict && fail "$repo has no .git, so its engine key can't be computed and a release, CI or --strict-engine build can't pick its engine; pass --framework <path>"
+        engine_key="$(newest_published_key)" || engine_key=""
+        keyed_by_table=1
+        printf 'build-gpui-macos: WARNING: %s has no .git, so its engine key is unknown; bundling the newest engine in %s%s (a dev build only, never ship it)\n' \
+          "$repo" "$prebuilt_table" "${engine_key:+ (${engine_key:0:12})} or the newest cached one" >&2
+      fi
+      if [[ -n "$engine_key" ]] && framework="$(resolve_prebuilt "$engine_key")"; then
+        if [[ $keyed_by_table -eq 1 ]]; then
+          engine_match="nearest"
+        else
+          engine_match="$(prebuilt_match)"
+        fi
+      elif engine_strict; then
+        fail "a release, CI or --strict-engine build bundles only the engine for its own key ${engine_key:0:12}, never a cached one"
+      else
+        cached="$(newest_cached_engine)" \
+          || fail "no engine is cached in $engine_cache to fall back to; pass --framework <path> or --local-engine"
+        framework="$cached/$framework_name"
+        engine_match="nearest"
+        if [[ $keyed_by_table -eq 1 ]]; then
+          printf 'build-gpui-macos: WARNING: bundling the cached engine %s\n' "$(awk '{ print substr($1, 1, 12) " (" $2 ")"; exit }' "$cached/.complete")" >&2
+        else
+          printf 'build-gpui-macos: WARNING: bundling the cached engine %s instead of %s, the engine key of %s\n' \
+            "$(awk '{ print substr($1, 1, 12) " (" $2 ")"; exit }' "$cached/.complete")" "${engine_key:0:12}" "$engine_commit" >&2
+        fi
+        printf 'build-gpui-macos: WARNING: its engine may not match this tree; a dev build only, never ship it (--strict-engine refuses this)\n' >&2
+      fi
     fi
   fi
   framework="${framework%/}"
@@ -366,38 +542,46 @@ if [[ $skip_build -eq 0 ]]; then
   fi
   slot=()
   [[ -z "${CI:-}" && -x "$repo/scripts/agent/locked" ]] && slot=("$repo/scripts/agent/locked" cargo --wait 1500 --)
-  host_flags=(build -p ardia-plugin-host ${target_flags[@]+"${target_flags[@]}"})
-  host_env=(CARGO_TARGET_DIR="$target_dir")
-  if [[ $release -eq 1 ]]; then
-    host_flags+=(--release)
-    host_env+=(
-      CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}"
-      CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
-    )
-  fi
   link_fw=""
   if [[ $bundle_framework -eq 1 && -n "$framework" && -x "$framework/Chromium Framework" ]]; then
     link_fw="$framework/Chromium Framework"
   fi
-  run ${slot[@]+"${slot[@]}"} env CARGO_TARGET_DIR="$target_dir" ARDIA_LINK_CHROMIUM_FRAMEWORK="$link_fw" cargo "${cargo_flags[@]}" --manifest-path "$repo/Cargo.toml"
-  run ${slot[@]+"${slot[@]}"} env "${host_env[@]}" cargo "${host_flags[@]}" --manifest-path "$repo/packages/plugin-broker/Cargo.toml"
+  shader_choice="${GPUI_CHECKS_RUNTIME_SHADERS:-}"
+  [[ "$runtime_shaders" != 1 ]] || shader_choice=1
+  [[ -n "$shader_choice" ]] || ! engine_strict || shader_choice=0
+  if GPUI_CHECKS_RUNTIME_SHADERS="$shader_choice" runtime_shaders_needed; then
+    shader_features="$(cd "$repo" && runtime_shader_features ardia-app)" \
+      || fail "cargo metadata failed, so the runtime_shaders features of ardia-app are unknown"
+    [[ -z "$shader_features" ]] || read -r -a shader_flags <<<"$shader_features"
+    cargo_flags+=(${shader_flags[@]+"${shader_flags[@]}"})
+    printf 'build-gpui-macos: building with %s, so GPUI compiles its Metal shaders at launch\n' "${shader_flags[*]:-no runtime_shaders feature}" >&2
+  fi
+  deployment_target="${MACOSX_DEPLOYMENT_TARGET:-$(app_version_setting ARDIA_MIN_MACOS)}"
+  [[ -n "$deployment_target" ]] || fail "version.env has no ARDIA_MIN_MACOS for the binaries to link for"
+  run ${slot[@]+"${slot[@]}"} env ${empty_rustflags_unset[@]+"${empty_rustflags_unset[@]}"} CARGO_TARGET_DIR="$target_dir" ${release_rustflags[@]+"${release_rustflags[@]}"} ARDIA_LINK_CHROMIUM_FRAMEWORK="$link_fw" MACOSX_DEPLOYMENT_TARGET="$deployment_target" cargo "${cargo_flags[@]}" --manifest-path "$repo/Cargo.toml"
 fi
 if [[ $dry -eq 0 && ! -x "$binary" ]]; then
   fail "$binary isn't built; drop --skip-build"
-fi
-if [[ $dry -eq 0 && ! -x "$plugin_host" ]]; then
-  fail "$plugin_host isn't built; drop --skip-build"
 fi
 has_arch_slice() {
   [[ " $(lipo -archs "$1" 2>/dev/null) " == *" $2 "* ]]
 }
 if [[ $dry -eq 0 && -n "$arch" ]]; then
-  for built_binary in "$binary" "$plugin_host"; do
-    has_arch_slice "$built_binary" "$arch" || fail "$built_binary has no $arch slice ($(lipo -archs "$built_binary" 2>/dev/null || echo "not Mach-O"))"
-  done
+  has_arch_slice "$binary" "$arch" || fail "$binary has no $arch slice ($(lipo -archs "$binary" 2>/dev/null || echo "not Mach-O"))"
   if [[ $bundle_framework -eq 1 && -x "$framework/Chromium Framework" ]]; then
     has_arch_slice "$framework/Chromium Framework" "$arch" || fail "$framework has no $arch slice: pass the $engine_cpu engine"
+  fi
+fi
+if [[ $dry -eq 0 && $dev_fast -eq 0 ]]; then
+  if command -v node >/dev/null; then
+    premain_status=0
+    node "$repo/scripts/release/gpui-premain-dylibs.mjs" "$binary" || premain_status=$?
+    [[ $premain_status -ne 1 ]] ||
+      fail "$binary loads a library from outside the OS before main(), which stalls a cold launch (scripts/release/gpui-premain-dylibs.mjs)"
+    [[ $premain_status -eq 0 ]] ||
+      printf 'build-gpui-macos: warning: the pre-main library check could not read %s (exit %s)\n' "$binary" "$premain_status" >&2
+  else
+    printf 'build-gpui-macos: warning: no node, so the pre-main library check (scripts/release/gpui-premain-dylibs.mjs) was skipped\n' >&2
   fi
 fi
 
@@ -432,9 +616,14 @@ else
 fi
 staging="$staging_root/Ardia.app"
 contents="$staging/Contents"
-run mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources" "$contents/Helpers"
+run mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 run cp "$binary" "$contents/MacOS/ardia"
-run cp "$plugin_host" "$contents/Helpers/ardia-plugin-host"
+for shim in libardia_translate.dylib libardia_popovers.dylib; do
+  shim_dylib="$(dirname "$binary")/$shim"
+  if [[ -f "$shim_dylib" ]]; then
+    run cp "$shim_dylib" "$contents/Frameworks/$shim"
+  fi
+done
 embed_webkit_rules() {
   if ! UBOL_VENDOR_DIR="$ubol_vendor" bash "$crate/resources/ubol-webkit.sh"; then
     printf 'build-gpui-macos: warning: the WebKit content rules could not be built; WebKit tabs have no ad blocking\n' >&2
@@ -486,8 +675,10 @@ if [[ "$brand" == dev ]]; then
   styled_icon=AppIcon-Dev
   run plutil -replace CFBundleName -string "Ardia Dev" "$contents/Info.plist"
   run plutil -replace CFBundleDisplayName -string "Ardia Dev" "$contents/Info.plist"
+  app_name="Ardia Dev"
 else
   styled_icon=AppIcon
+  app_name=Ardia
 fi
 run cp "$crate/resources/Ardia.sdef" "$contents/Resources/Ardia.sdef"
 if [[ $dry -eq 0 ]]; then
@@ -544,6 +735,13 @@ if [[ $bundle_framework -eq 1 ]]; then
       rm -rf "$contents/Frameworks/$framework_name"
       cp -R "$framework" "$contents/Frameworks/$framework_name"
     fi
+    if [[ $dry -eq 0 ]]; then
+      for helper in "$contents/Frameworks/$framework_name"/Versions/Current/Helpers/*"Alerts).app"; do
+        [[ -f "$helper/Contents/Info.plist" ]] || continue
+        plutil -replace CFBundleName -string "$app_name" "$helper/Contents/Info.plist"
+        plutil -replace CFBundleDisplayName -string "$app_name" "$helper/Contents/Info.plist"
+      done
+    fi
   fi
 fi
 
@@ -551,7 +749,9 @@ if [[ $dry -eq 1 ]] || ! otool -l "$contents/MacOS/ardia" | grep "@executable_pa
   run install_name_tool -add_rpath "@executable_path/../Frameworks" "$contents/MacOS/ardia"
 fi
 
-if [[ $link -eq 1 && $bundle_framework -eq 1 ]]; then
+if [[ ${ARDIA_DEFER_SIGNING:-0} == 1 && $brand == release && $release -eq 1 ]]; then
+  say "deferring archive signing"
+elif [[ $link -eq 1 && $bundle_framework -eq 1 ]]; then
   say "signing only the binary (the framework is linked, not bundled)"
   run codesign --force --sign - "$contents/MacOS/ardia"
 else

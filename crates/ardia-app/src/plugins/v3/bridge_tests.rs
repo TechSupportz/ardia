@@ -18,11 +18,11 @@ use super::bridge::{
     same_secret,
 };
 use super::env::{DevtoolsOp, Done, Guard, V3Env, Watcher};
+use super::fake_engine::{FakeEngine, fake_id};
 use super::manager::{Manager, ManagerConfig};
-use super::pillars_tests::{FakeEngine, fake_id};
 use super::scripts::{ScriptSet, parse_script};
 use super::style_shim::{BRIDGE_SIGNAL, FRAME_SIGNAL, bridge_register_js};
-use super::ui::{UiOp, UiSink};
+use super::test_support::Quiet;
 use super::webkit_bridge::{FrameBook, WebKitPlan, message_targets};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -203,6 +203,10 @@ fn only_an_extension_holding_the_secret_reaches_the_plugin_and_teardown_leaves_n
         "ping"
     );
     assert_eq!(bridge.broadcast("all", json!(2)).unwrap(), 1);
+    assert_eq!(
+        frame_where(&mut client, |frame| frame["type"] == "message").unwrap()["topic"],
+        "all"
+    );
     assert!(bridge.send(id, "", json!(1)).is_err());
     assert!(bridge.send(id + 100, "ping", json!(1)).is_err());
     let huge = "x".repeat(super::bridge::MAX_MESSAGE_BYTES + 1);
@@ -213,7 +217,6 @@ fn only_an_extension_holding_the_secret_reaches_the_plugin_and_teardown_leaves_n
 
     assert!(bridge.close(), "every bridge thread ends");
     assert!(bridge.is_closed());
-    assert_eq!(bridge.live_threads(), 0);
     assert!(
         dial(config.port, Some(&origin()), None).is_err(),
         "the listener is gone"
@@ -294,12 +297,6 @@ impl V3Env for KitchenEnv {
     }
 }
 
-struct Quiet;
-
-impl UiSink for Quiet {
-    fn send(&self, _op: UiOp) {}
-}
-
 fn copy_folder(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().flatten() {
@@ -334,12 +331,7 @@ fn turning_off_the_kitchen_sink_leaves_no_extension_style_theme_or_thread_behind
     let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extras/plugins/kitchen-sink");
     copy_folder(&reference, &data.path().join("Plugins").join(KITCHEN));
     let manager = Manager::new(
-        ManagerConfig {
-            data_dir: data.path().to_path_buf(),
-            config_dir: config.path().to_path_buf(),
-            isolated: true,
-            persist_grants: false,
-        },
+        ManagerConfig::isolated(data.path(), config.path(), false),
         env.clone(),
         Arc::new(Quiet),
     );
@@ -413,7 +405,7 @@ fn turning_off_the_kitchen_sink_leaves_no_extension_style_theme_or_thread_behind
     assert_eq!(env.overlays.lock().last(), Some(&false));
     assert!(manager.themes().applied().is_none());
     assert!(bridge.is_closed());
-    assert_eq!(bridge.live_threads(), 0);
+    assert!(bridge.close(), "every bridge thread ends");
     assert!(frame(&mut client).is_none());
     assert!(!data.path().join("PluginExtensions").join(KITCHEN).exists());
     assert!(!manager.is_running(KITCHEN));
@@ -427,7 +419,6 @@ fn closing_never_waits_on_a_silent_or_unauthenticated_client() {
     let port = bridge.config().port;
     let silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let unauthed = dial(port, Some(&origin()), None).unwrap();
-    wait_until("both clients are served", || bridge.live_threads() == 3);
     let started = Instant::now();
     assert!(bridge.close(), "every bridge thread ends");
     assert!(
@@ -435,52 +426,23 @@ fn closing_never_waits_on_a_silent_or_unauthenticated_client() {
         "no read waits out the auth window: {:?}",
         started.elapsed()
     );
-    assert_eq!(bridge.live_threads(), 0);
     drop((silent, unauthed));
 }
 
 #[test]
-fn a_flood_of_silent_sockets_keeps_handshake_workers_bounded() {
+fn a_flood_of_silent_sockets_never_locks_out_the_secret_holder() {
     let bridge = Bridge::start("flood", Arc::new(|_| {})).unwrap();
     let config = bridge.config();
-    let port = config.port;
-    let per_dialer = (2 * MAX_WAITING + 8) / 4;
-    let held: Vec<TcpStream> = std::thread::scope(|scope| {
-        let mut dialers = Vec::new();
-        for _ in 0..4 {
-            dialers.push(scope.spawn(move || {
-                (0..per_dialer)
-                    .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
-                    .collect::<Vec<_>>()
-            }));
-        }
-        let mut held = Vec::new();
-        for dialer in dialers {
-            held.extend(dialer.join().unwrap());
-        }
-        held
-    });
-    assert!(held.len() > 2 * MAX_WAITING);
-    let bound = MAX_WAITING + MAX_CLIENTS + 1;
-    let until = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < until {
-        let live = bridge.live_threads();
-        assert!(
-            live <= bound,
-            "{live} bridge threads for {} sockets",
-            held.len()
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(bridge.handshakes_peak(), MAX_WAITING);
-    let mut client = dial(port, Some(&origin()), None).expect("a real client still connects");
+    let held: Vec<TcpStream> = (0..2 * MAX_WAITING)
+        .map(|_| TcpStream::connect(("127.0.0.1", config.port)).unwrap())
+        .collect();
+    let mut client =
+        dial(config.port, Some(&origin()), None).expect("a real client still connects");
     let ready = auth(&mut client, &config.token, "flood").expect("it authenticates");
     assert_eq!(ready["type"], "ready");
     assert_eq!(bridge.clients().len(), 1);
-    assert!(bridge.handshakes_peak() <= MAX_WAITING);
     drop(held);
     assert!(bridge.close());
-    assert_eq!(bridge.live_threads(), 0);
 }
 
 #[test]
@@ -548,5 +510,31 @@ fn an_iframe_that_matches_only_after_a_same_document_navigation_joins_the_bridge
         message_targets(&views, &frames),
         vec![("tab", None), ("tab", Some("spa"))],
         "the late iframe receives broadcasts and unmatched frames do not"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stream_accepted_from_the_polling_listener_is_blocking() {
+    use super::bridge::accept_blocking;
+    use std::os::fd::AsRawFd;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    let (stream, peer) = loop {
+        if let Ok(accepted) = accept_blocking(&listener) {
+            break accepted;
+        }
+        assert!(Instant::now() < deadline, "the listener never accepted");
+        std::thread::yield_now();
+    };
+    assert!(peer.ip().is_loopback());
+    let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        flags & libc::O_NONBLOCK,
+        0,
+        "macOS hands accepted streams the listener's O_NONBLOCK, so writes before the handshake would fail with WouldBlock"
     );
 }

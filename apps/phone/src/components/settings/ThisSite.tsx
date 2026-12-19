@@ -1,5 +1,6 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { openSiteSettingsRoute, resetZoom, setDesktopSite, setNightShadeOn, siteSettingsInMenu, zoomIn, zoomOut } from "../../state/page/actions";
+import { liveTab } from "../../state/tabs/tabIndex";
+import { resetSiteZoom, setBlockersOn, setDesktopSite, setNightShadeOn, siteSettingsInMenu, siteSettingsZoomContext, zoomIn, zoomOut } from "../../state/page/actions";
 import { useMenuModel } from "../../state/page/hooks";
 import type { MenuModel } from "../../state/page/pageMenu";
 import { usePageUi } from "../../state/page/store";
@@ -7,13 +8,14 @@ import { usePages } from "../../state/pages/store";
 import { display } from "../../state/search/omnibox";
 import { useTabs } from "../../state/tabs/store";
 import { useSelectedTabId } from "../../state/tabs/hooks";
-import { font, MaterialIconButton, settingsLayout, settingsTint, smoothCorners, Symbol, useDesign, usePressStyle, useTheme, type PressKind } from "../ui";
+import { font, MaterialIconButton, settingsLayout, settingsTint, smoothCorners, Symbol, useDesign, useTheme, type PressKind, Press } from "../ui";
 import { useMaterialTheme } from "../ui/materialTheme";
 import { materialShape, materialSize, materialType } from "../ui/materialTokens";
 import { MaterialSettingsLeading } from "./MaterialSettingsKit";
 import { Divider, Group, IconTile, ToggleRow } from "./SettingsKit";
-import { AllowedSites, SiteSettingsGroups } from "./SitePages";
+import { AllowedSites } from "./SitePages";
 import { siteOrigin } from "../../lib/siteOrigin";
+import { blockingWords } from "../../lib/sharedWords";
 
 export const THIS_SITE_FALLBACK = "This Site";
 
@@ -21,7 +23,7 @@ export function useThisSite({ whileClosed = false }: { whileClosed?: boolean } =
   const tabId = useSelectedTabId() ?? "";
   const model = useMenuModel(tabId);
   const url = usePages((s) => s.navigation[tabId]?.url) ?? null;
-  const tabUrl = useTabs((s) => s.open.find((t) => t.id === tabId)?.url ?? s.privates.find((t) => t.id === tabId)?.url ?? null);
+  const tabUrl = useTabs((s) => liveTab(s, tabId)?.url ?? null);
   const inMenu = usePageUi(siteSettingsInMenu);
   if ((!inMenu && !whileClosed) || !tabId || !model.pageRows || !model.isWebPage) return null;
   const shown = url ?? tabUrl;
@@ -31,11 +33,12 @@ export function useThisSite({ whileClosed = false }: { whileClosed?: boolean } =
 export function ThisSiteGroup() {
   const site = useThisSite();
   if (!site) return null;
-  const { host, model } = site;
+  const { host, model, tabId } = site;
   return (
     <Group header={host}>
+      <ToggleRow title={blockingWords.contentBlockers} icon={model.blockersEnabled ? "handRaised" : "handRaisedSlash"} tint={settingsTint.ads} value={model.blockersEnabled} detail={model.blockedCount ? `${model.blockedCount} blocked` : undefined} disabled={!model.siteSwitches} divider onChange={setBlockersOn} />
       <ToggleRow title="Night Shade" icon="moonFill" tint={settingsTint.nightShade} value={model.nightShadeOn} disabled={!model.siteSwitches} divider onChange={setNightShadeOn} />
-      <ZoomRow model={model} />
+      <ZoomRow model={model} tabId={tabId} />
       <ToggleRow title="Desktop Site" icon="desktop" tint={settingsTint.neutral} value={model.desktopSite} onChange={setDesktopSite} />
     </Group>
   );
@@ -49,16 +52,20 @@ export function ThisSiteSections() {
     <>
       <ThisSiteGroup />
       {isPrivate || !site.origin ? null : <AllowedSites origin={site.origin} />}
-      <SiteSettingsGroups openRoute={openSiteSettingsRoute} />
     </>
   );
 }
 
-function ZoomRow({ model }: { model: MenuModel }) {
-  return useDesign() === "material" ? <MaterialZoomRow model={model} /> : <ClassicZoomRow model={model} />;
+function ZoomRow({ model, tabId }: { model: MenuModel; tabId: string }) {
+  const siteOpening = usePageUi((ui) => ui.siteSettingsOpening);
+  const context = usePages((pages) => siteSettingsZoomContext(tabId, siteOpening, pages.navigation[tabId]));
+  const props = { model, context };
+  return useDesign() === "material" ? <MaterialZoomRow {...props} /> : <ClassicZoomRow {...props} />;
 }
 
-function ClassicZoomRow({ model }: { model: MenuModel }) {
+type ZoomRowProps = { model: MenuModel; context: string | null };
+
+function ClassicZoomRow({ model, context }: ZoomRowProps) {
   const theme = useTheme();
   const ink = (on: boolean) => (on ? theme.label : theme.tertiaryLabel);
   return (
@@ -73,7 +80,7 @@ function ClassicZoomRow({ model }: { model: MenuModel }) {
           <ZoomSegment kind="icon" label="Zoom Out" enabled={model.zoomOut} onPress={zoomOut} style={styles.stepButton}>
             <Symbol name="minus" size={STEP_GLYPH} color={ink(model.zoomOut)} />
           </ZoomSegment>
-          <ZoomSegment kind="text" label="Reset Zoom" value={model.zoomPercent} enabled={model.isWebPage} onPress={resetZoom} style={styles.stepReset}>
+          <ZoomSegment key={context} kind="text" label="Reset Zoom" value={model.zoomPercent} enabled={context !== null && model.isWebPage} onPress={() => resetSiteZoom(context)} style={styles.stepReset}>
             <Text testID="siteSettingsZoomPercent" style={[font.subheadline, styles.digits, { color: ink(model.isWebPage) }]}>
               {model.zoomPercent}
             </Text>
@@ -89,15 +96,14 @@ function ClassicZoomRow({ model }: { model: MenuModel }) {
 }
 
 function ZoomSegment({ kind, label, value, enabled, onPress, style, children }: { kind: PressKind; label: string; value?: string; enabled: boolean; onPress: () => void; style: object; children: React.ReactNode }) {
-  const pressStyle = usePressStyle(kind, { style });
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityValue={value ? { text: value } : undefined} accessibilityState={{ disabled: !enabled }} disabled={!enabled} onPress={onPress} style={pressStyle}>
+    <Press kind={kind} accessibilityRole="button" accessibilityLabel={label} accessibilityValue={value ? { text: value } : undefined} accessibilityState={{ disabled: !enabled }} disabled={!enabled} onPress={onPress} style={style}>
       {children}
-    </Pressable>
+    </Press>
   );
 }
 
-function MaterialZoomRow({ model }: { model: MenuModel }) {
+function MaterialZoomRow({ model, context }: ZoomRowProps) {
   const { scheme } = useMaterialTheme();
   return (
     <View testID="siteSettingsZoom" style={styles.materialRow}>
@@ -105,7 +111,7 @@ function MaterialZoomRow({ model }: { model: MenuModel }) {
       <Text style={[materialType.bodyLarge, styles.labelText, { color: scheme.onSurface }]}>Page Zoom</Text>
       <View style={styles.materialStepper}>
         <MaterialIconButton icon="minus" label="Zoom Out" enabled={model.zoomOut} onPress={zoomOut} />
-        <Pressable accessibilityRole="button" accessibilityLabel="Reset Zoom" accessibilityValue={{ text: model.zoomPercent }} disabled={!model.isWebPage} onPress={resetZoom} style={styles.materialReset}>
+        <Pressable key={context} accessibilityRole="button" accessibilityLabel="Reset Zoom" accessibilityValue={{ text: model.zoomPercent }} disabled={context === null || !model.isWebPage} onPress={() => resetSiteZoom(context)} style={styles.materialReset}>
           <Text testID="siteSettingsZoomPercent" style={[materialType.labelLarge, styles.digits, { color: scheme.onSurface }]}>
             {model.zoomPercent}
           </Text>

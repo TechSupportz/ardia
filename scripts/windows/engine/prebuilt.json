@@ -1,8 +1,8 @@
 {
-  "release": "windows-engine-50eb0c0028b9",
-  "chromium": "158.0.8127.107",
-  "source": "e9f8e09b1181c4dc99aaa5b499f7e4cd1d46a740",
-  "key": "50eb0c0028b9afbf411feac886e2e3b75e207c61",
-  "x64": { "asset": "ardia-chromium-win-x64.zip", "sha256": "bdb7d569f15ac03967cf911301921d13de6079be7d15830bd4338fd25d30fd49" },
-  "arm64": { "asset": "ardia-chromium-win-arm64.zip", "sha256": "0831cbc8a65e26d28940c2ba0d9b4a332d94b5237ab25bc1b8df54a72fa93ac6" }
+  "release": "windows-engine-54636d2bd98b",
+  "chromium": "159.0.8154.107",
+  "source": "e2cab648d930e4a8b48853e546b181d6311976ea",
+  "key": "54636d2bd98b58abc5d5aaaf9ff9520b5615ed8a",
+  "x64": { "asset": "ardia-chromium-win-x64.zip", "sha256": "dc79f42aca7b7ae4fc57d16168fd05b3a41071d0f8e46cd828c24365bbd33885" },
+  "arm64": { "asset": "ardia-chromium-win-arm64.zip", "sha256": "5b1ccb25a93bc1a605b5730bc76cb1d6241a4e53734374d8ede41f9e92b3e51e" }
 }

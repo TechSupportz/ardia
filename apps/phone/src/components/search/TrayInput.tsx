@@ -29,8 +29,10 @@ type Props = {
   weight?: "regular" | "medium";
 };
 
+export const TRAY_PLACEHOLDER = "Search or enter website";
+
 const SHARED = {
-  placeholder: "Search…",
+  placeholder: TRAY_PLACEHOLDER,
   accessibilityLabel: "Search or Enter Address",
   autoCapitalize: "none",
   autoCorrect: false,
@@ -54,6 +56,7 @@ const RevealingField = forwardRef<CompletingFieldHandle, FieldProps & { reveal: 
 const CompletingInput = forwardRef<TrayInputHandle, Props>(function CompletingInput({ start, selectsStart, color, placeholderColor, accent, keyboardAppearance, holdsScroll, nativeID, revealFocus, parked = false, onTyped, onSubmit, style, weight = "regular" }, ref) {
   const field = useRef<CompletingFieldHandle>(null);
   const [typed, setTyped] = useState(start);
+  const userEdited = useRef(false);
   const completion = useSearchCompletion();
   const completedFor = useSearchCompletedFor();
   const typedNow = useRef(onTyped);
@@ -65,12 +68,14 @@ const CompletingInput = forwardRef<TrayInputHandle, Props>(function CompletingIn
       blur: () => field.current?.blur(),
       clearsInPlace: () => {
         if (Platform.OS !== "ios") return false;
+        userEdited.current = true;
         field.current?.setText("", false);
         setTyped("");
         typedNow.current("");
         return true;
       },
       discardDraft: () => {
+        userEdited.current = true;
         field.current?.setText("", false);
         setTyped("");
         typedNow.current("");
@@ -79,7 +84,7 @@ const CompletingInput = forwardRef<TrayInputHandle, Props>(function CompletingIn
     [],
   );
   useEffect(() => {
-    if (selectsStart && start) field.current?.setText(start, true);
+    if (Platform.OS !== "ios" && selectsStart && start && !userEdited.current) field.current?.setText(start, true);
   }, []);
   const fieldProps: FieldProps = {
       ...SHARED,
@@ -99,6 +104,7 @@ const CompletingInput = forwardRef<TrayInputHandle, Props>(function CompletingIn
       fontSize: font.title3.fontSize,
       fontWeight: weight,
       onTypedChange: (next) => {
+        userEdited.current = true;
         setTyped(next);
         onTyped(next);
       },
@@ -142,7 +148,10 @@ const PlainInput = forwardRef<TrayInputHandle, Props>(function PlainInput({ star
       onSelectionChange={() => {
         if (selection) setSelection(undefined);
       }}
-      onChangeText={onTyped}
+      onChangeText={(next) => {
+        if (selection) setSelection(undefined);
+        onTyped(next);
+      }}
       onSubmitEditing={(event) => onSubmit(event.nativeEvent.text)}
       placeholderTextColor={placeholderColor}
       selectionColor={accent}

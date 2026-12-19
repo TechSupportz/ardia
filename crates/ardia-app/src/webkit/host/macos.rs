@@ -1,0 +1,123 @@
+use ardia_state::TabId;
+use ardia_webkit::host::{Host, PageHost};
+
+use super::{Adapter, capture};
+use crate::coordinator::AppCoordinator;
+use crate::webkit::{context_menu::OpenMode, media, notifications, telemetry};
+
+impl Host for Adapter {
+    fn coordinator(&self) -> Option<std::sync::Arc<dyn PageHost>> {
+        Some(notifications::coordinator()?)
+    }
+
+    fn native(&self) -> &dyn ardia_webkit::host::NativeHost {
+        self
+    }
+}
+
+impl PageHost for AppCoordinator {
+    fn capture(&self, profile: String, origin: String, id: u64) {
+        capture(self, profile, origin, id);
+    }
+
+    fn can_go_back(&self, tab: &TabId) -> bool {
+        self.store()
+            .snapshot()
+            .tab(tab.as_str())
+            .is_some_and(|t| t.live.can_go_back)
+    }
+
+    fn search_engine(&self) -> (String, String) {
+        let engine = self.store().snapshot().default_search_engine();
+        (engine.name, engine.id)
+    }
+
+    fn load_answers(&self, profile: String, origin: String, done: Box<dyn FnOnce() + Send>) {
+        self.post(move |c| c.load_webkit_answers(&profile, &origin, move |_| done()));
+    }
+
+    fn load_policy(&self, profile: String, origin: String, done: Box<dyn FnOnce() + Send>) {
+        self.post(move |c| c.load_webkit_policy(&profile, &origin, done));
+    }
+
+    fn display(&self, tab: TabId, origin: String, frame_origin: String) {
+        self.post(move |c| c.webkit_display_request(&tab, origin, frame_origin));
+    }
+
+    fn drop_capture(&self, tab: TabId, ids: Vec<String>) {
+        self.post(move |c| c.webkit_capture_dropped(&tab, ids));
+    }
+}
+
+impl ardia_webkit::host::NativeHost for Adapter {
+    fn selection_open_mode(&self, platform: bool, shift: bool, alt: bool) -> OpenMode {
+        use ardia_ui::pages::bookmarks::open::OpenMode as Mode;
+        match ardia_ui::site::selection_open_mode(platform, shift, alt) {
+            Mode::Current => OpenMode::Current,
+            Mode::Background => OpenMode::Background,
+            Mode::Foreground => OpenMode::Foreground,
+            Mode::Window => OpenMode::Window,
+            Mode::Incognito => OpenMode::Incognito,
+            Mode::Split => OpenMode::Split,
+        }
+    }
+
+    fn page_gone(&self, tab: &TabId) -> bool {
+        media::page_gone(tab)
+    }
+
+    fn held(&self, handle: ardia_engine::NativeViewHandle, held: bool) {
+        use ardia_ui::window::native_views;
+        if let native_views::HeldRelease::Deferred(moved) =
+            native_views::set_held_elsewhere(handle, held)
+        {
+            telemetry::note_webkit_count_for(moved.as_ref(), "fullscreenMovedWithTab");
+        }
+    }
+
+    fn retired(&self, handle: ardia_engine::NativeViewHandle) {
+        use ardia_ui::window::native_views;
+        native_views::set_held_elsewhere(handle, false);
+        native_views::page_retired(handle);
+    }
+
+    fn navigated(&self, tab: &TabId) {
+        crate::control_ops::challenge::navigated(tab);
+    }
+
+    fn pip_return(&self, needs_activation: bool) {
+        crate::pip_activation::claim_webkit_return(needs_activation);
+    }
+
+    fn external_opened(&self, url: &str, from: Option<TabId>) {
+        if crate::little_handoff::is_app_link(url) {
+            crate::little_handoff::app_link_opened_from(from);
+        }
+    }
+
+    fn forget_asks(&self, tab: &TabId) -> Vec<String> {
+        notifications::forget_asks(tab)
+    }
+
+    fn prime(&self, profile: &str) {
+        notifications::prime(profile);
+    }
+
+    fn worker_notification(
+        &self,
+        note: notifications::WorkerNote,
+        register: ardia_webkit::host::RegisterWorker,
+    ) {
+        notifications::worker_notification(note, register);
+    }
+
+    fn open_worker_window(
+        &self,
+        profile: &str,
+        origin: Option<&str>,
+        held: &str,
+        url: &str,
+    ) -> bool {
+        notifications::open_worker_window(profile, origin, held, url)
+    }
+}

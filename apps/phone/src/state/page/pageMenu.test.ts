@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { blockersToast, menuModel, menuTitle, nightShadeIsOn, searchQuery, translationAsks, translationUrl, zoomPercent, type MenuInput } from "./pageMenu.ts";
+import { blockersToast, menuModel, menuTitle, nightShadeIsOn, searchQuery, translationAsks, translationUrl, zoomPercent, nextZoomLevel, type MenuInput } from "./pageMenu.ts";
 import {
   backLayer,
   clampReaderStep,
@@ -49,6 +49,31 @@ test("the menu follows the page: navigation, reload or stop, zoom limits, blocke
   assert.equal(menuModel(input({ isLoading: true })).reload, "stop");
   assert.equal(menuModel(input({ blockersEnabled: false, blockedRequests: 9 })).blockedCount, null);
   assert.equal(menuModel(input({ blockedRequests: 0 })).blockedCount, null);
+});
+
+test("a zoom step lands on the next standard level in the direction pressed", () => {
+  const levels = [0.85, 1, 1.15, 1.25];
+  assert.equal(nextZoomLevel(1.1, levels, -1), 1);
+  assert.equal(nextZoomLevel(1.1, levels, 1), 1.15);
+  assert.equal(nextZoomLevel(1.15, levels, -1), 1);
+  assert.equal(nextZoomLevel(1.15, levels, 1), 1.25);
+  assert.equal(nextZoomLevel(0.85, levels, -1), undefined);
+  assert.equal(nextZoomLevel(1.25, levels, 1), undefined);
+});
+
+test("zoom disables only the unavailable direction at each limit and steps back from off-grid values", () => {
+  const zoomLevels = [0.5, 0.75, 1, 2.5, 3];
+  for (const [zoom, zoomIn, zoomOut, next] of [
+    [0.5, true, false, 0.75],
+    [0.51, true, true, 0.75],
+    [2.99, true, true, 2.5],
+    [3, false, true, 2.5],
+  ] as const) {
+    const model = menuModel(input({ pageZoom: zoom, zoomLevels }));
+    assert.equal(model.zoomIn, zoomIn);
+    assert.equal(model.zoomOut, zoomOut);
+    assert.equal(nextZoomLevel(zoom, zoomLevels, zoom < 1 ? 1 : -1), next);
+  }
 });
 
 test("a non-web page disables what needs a web page", () => {
@@ -135,6 +160,11 @@ test("each page request maps to its dialog or a direct answer", () => {
   assert.equal(auth.kind === "dialog" && auth.dialog.confirm, "Sign In");
   const permission = requestPlan(request("permission", { permission: "camera" }));
   assert.equal(permission.kind === "dialog" && permission.dialog.cancel, "Don’t Allow");
+  const viewable = requestPlan(request("download", { fileName: "a.pdf", canView: true }));
+  assert.equal(viewable.kind === "dialog" && viewable.dialog.confirm, "Download");
+  assert.equal(viewable.kind === "dialog" && viewable.dialog.cancel, "View");
+  const file = requestPlan(request("download", { fileName: "a.zip", canView: false }));
+  assert.equal(file.kind === "dialog" && file.dialog.cancel, "Cancel");
   assert.deepEqual(requestPlan(request("fileChooser", { acceptTypes: [], allowsMultiple: false, prefersCapture: false })), {
     kind: "answer",
     answer: { type: "pickFiles" },
@@ -262,6 +292,13 @@ test("Open in Default Browser is offered only when the system lets Ardia ask and
   assert.equal(menuModel(input({ isDefaultBrowser: false, canOfferDefaultBrowser: true })).offersDefaultBrowser, true);
   assert.equal(menuModel(input({ isDefaultBrowser: true, canOfferDefaultBrowser: true })).offersDefaultBrowser, false);
   assert.equal(menuModel(input({ isDefaultBrowser: false, canOfferDefaultBrowser: false })).offersDefaultBrowser, false);
+});
+
+test("Open in App is offered only for web pages when a native app can handle the address", () => {
+  assert.equal(menuModel(input({ canOpenInApp: true })).offersOpenInApp, true);
+  assert.equal(menuModel(input({ canOpenInApp: false })).offersOpenInApp, false);
+  assert.equal(menuModel(input()).offersOpenInApp, false);
+  assert.equal(menuModel(input({ url: "about:blank", canOpenInApp: true })).offersOpenInApp, false);
 });
 
 test("the page menu's switches that close the menu and reload the page say so in their hint, and the one that changes in place has none", async () => {

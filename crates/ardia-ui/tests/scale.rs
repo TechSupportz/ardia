@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    use std::process::Command;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -662,7 +663,7 @@ mod mac {
     fn peek_strip(run: &mut Run, out: &mut Vec<Interaction>, suffix: &str) {
         for n in 0..2 {
             use ardia_ui::sidebar::tab_strip::{
-                PEEK_CLOSE_DELAY, PEEK_HEIGHT, PEEK_IN, PEEK_OUT, PEEK_TOP,
+                PEEK_CLOSE_DEBOUNCE, PEEK_HEIGHT, PEEK_IN, PEEK_OUT,
             };
             let at_least = |motion: Duration| (motion.as_micros() / FRAME.as_micros()) as usize;
             let closed = run.demand().layout_nodes_last_frame;
@@ -679,7 +680,8 @@ mod mac {
                 reveal.drawn,
                 PEEK_IN.as_millis()
             );
-            run.point_at_top(PEEK_TOP + PEEK_HEIGHT / 2.0, Duration::ZERO);
+            let peek_top = f32::from(ardia_theme::layout::PAGE_FRAME_DEFAULT);
+            run.point_at_top(peek_top + PEEK_HEIGHT / 2.0, Duration::ZERO);
             run.settle();
             let hide = run.point_at_top(STRIP_PEEK_AWAY_Y, Duration::from_secs(2));
             run.settle();
@@ -689,10 +691,10 @@ mod mac {
                 "strip peek hide {n}{suffix} left {left} layout nodes on screen, as many as the open peek's {open}; the peek is still drawn"
             );
             assert!(
-                hide.drawn >= at_least(PEEK_CLOSE_DELAY + PEEK_OUT),
+                hide.drawn >= at_least(PEEK_CLOSE_DEBOUNCE + PEEK_OUT),
                 "strip peek hide {n}{suffix} drew {} frames, fewer than its {} ms delay and slide; the open peek didn't close from there or skipped ahead",
                 hide.drawn,
-                (PEEK_CLOSE_DELAY + PEEK_OUT).as_millis()
+                (PEEK_CLOSE_DEBOUNCE + PEEK_OUT).as_millis()
             );
             for (name, frames) in [("strip peek reveal", reveal), ("strip peek hide", hide)] {
                 out.push(Interaction {
@@ -887,35 +889,148 @@ mod mac {
         }
     }
 
-    fn fixture(shape: Shape, name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ardia-scale-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("the fixture folder");
+    fn fixture(shape: Shape) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("the fixture folder");
         std::fs::write(
-            dir.join("session.json"),
+            dir.path().join("session.json"),
             serde_json::to_vec(&session(shape)).expect("the session serializes"),
         )
         .expect("the session is written");
         dir
     }
 
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct OwnerSummary {
+        steady_max_layout_nodes: usize,
+        tab_switch_nodes: usize,
+        profile_swipe_nodes: usize,
+        sidebar_toggle_nodes: usize,
+        problems: Vec<String>,
+    }
+
+    fn measure_owner(label: &str, dir: &Path) {
+        let report = measure(label, dir);
+        let summary = OwnerSummary {
+            steady_max_layout_nodes: report.steady.max_layout_nodes,
+            tab_switch_nodes: report.nodes("tab switch"),
+            profile_swipe_nodes: report.nodes("profile swipe"),
+            sidebar_toggle_nodes: report.nodes("sidebar toggle"),
+            problems: report_problems(&[report]),
+        };
+        std::fs::write(
+            dir.join("summary.json"),
+            serde_json::to_vec(&summary).expect("the owner summary serializes"),
+        )
+        .expect("the owner summary is written");
+    }
+
+    fn owner_problems() -> Vec<String> {
+        let exe = &std::env::current_exe().expect("the scale executable");
+        let slices = [
+            ("owner-sized", fixture(Shape::owner())),
+            ("4x owner", fixture(Shape::owner().times(4))),
+        ];
+        let outputs = std::thread::scope(|scope| {
+            let children = slices.each_ref().map(|(label, dir)| {
+                scope.spawn(move || {
+                    Command::new(exe)
+                        .env("ARDIA_SCALE_OWNER_SLICE", label)
+                        .env("ARDIA_SCALE_OWNER_DIR", dir.path())
+                        .output()
+                })
+            });
+            children.map(|child| child.join().expect("the owner worker"))
+        });
+        for output in outputs.iter().flatten() {
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let [small, large] = std::array::from_fn(|i| {
+            let (label, dir) = &slices[i];
+            let output = outputs[i].as_ref().expect("the owner slice starts");
+            assert!(output.status.success(), "{label} failed: {}", output.status);
+            serde_json::from_slice::<OwnerSummary>(
+                &std::fs::read(dir.path().join("summary.json")).expect("the owner summary exists"),
+            )
+            .expect("the owner summary parses")
+        });
+        let mut problems = small.problems;
+        problems.extend(large.problems);
+        let grow = |what: &str, small: usize, large: usize| {
+            (large > small + small / 4 + 64).then(|| {
+                format!(
+                    "{what}: {small} layout nodes at owner size became {large} at 4x; a frame must cost what is on screen, not the profile's size"
+                )
+            })
+        };
+        problems.extend(grow(
+            "redraw",
+            small.steady_max_layout_nodes,
+            large.steady_max_layout_nodes,
+        ));
+        problems.extend(grow(
+            "tab switch",
+            small.tab_switch_nodes,
+            large.tab_switch_nodes,
+        ));
+        problems.extend(grow(
+            "profile swipe",
+            small.profile_swipe_nodes,
+            large.profile_swipe_nodes,
+        ));
+        problems.extend(grow(
+            "sidebar toggle",
+            small.sidebar_toggle_nodes,
+            large.sidebar_toggle_nodes,
+        ));
+        problems
+    }
+
+    const SCALE_PARTS: &[&str] = &["owner", "auto-hiding-sidebar", "tabs-on-top"];
+
     pub fn main() {
         if let Some(dir) = std::env::var_os("ARDIA_SCALE_SESSION_DIR") {
             measure("session", Path::new(&dir));
             return;
         }
-        let small_dir = fixture(Shape::owner(), "1x");
-        let large_dir = fixture(Shape::owner().times(4), "4x");
-        let hiding_dir = fixture(Shape::owner().auto_hiding(), "1x-auto-hide");
-        let top_dir = fixture(Shape::owner().on_top(), "1x-top");
-        let small = measure("owner-sized", &small_dir);
-        let large = measure("4x owner", &large_dir);
-        let hiding = measure("owner-sized, auto-hiding sidebar", &hiding_dir);
-        let top = measure("owner-sized, auto-hiding tabs on top", &top_dir);
-        for dir in [&small_dir, &large_dir, &hiding_dir, &top_dir] {
-            let _ = std::fs::remove_dir_all(dir);
+        if let Ok(label) = std::env::var("ARDIA_SCALE_OWNER_SLICE") {
+            let dir = std::env::var_os("ARDIA_SCALE_OWNER_DIR").expect("the owner fixture");
+            measure_owner(&label, Path::new(&dir));
+            return;
+        }
+        let part = std::env::var("ARDIA_SCALE_PART").ok();
+        let wanted = |name: &str| part.as_deref().is_none_or(|only| only == name);
+        if part
+            .as_deref()
+            .is_some_and(|only| !SCALE_PARTS.contains(&only))
+        {
+            eprintln!("FAIL ARDIA_SCALE_PART={part:?} is none of {SCALE_PARTS:?}");
+            std::process::exit(1);
         }
         let mut problems = Vec::new();
-        for report in [&small, &large, &hiding, &top] {
+        if wanted("owner") {
+            problems.extend(owner_problems());
+        }
+        let mut reports = Vec::new();
+        if wanted("auto-hiding-sidebar") {
+            let dir = fixture(Shape::owner().auto_hiding());
+            reports.push(measure("owner-sized, auto-hiding sidebar", dir.path()));
+        }
+        if wanted("tabs-on-top") {
+            let dir = fixture(Shape::owner().on_top());
+            reports.push(measure("owner-sized, auto-hiding tabs on top", dir.path()));
+        }
+        problems.extend(report_problems(&reports));
+        if !problems.is_empty() {
+            for problem in &problems {
+                eprintln!("FAIL {problem}");
+            }
+            std::process::exit(1);
+        }
+    }
+
+    fn report_problems(reports: &[Report]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for report in reports {
             if report.idle.drawn > 0 {
                 problems.push(format!(
                     "{}: an idle window drew {} frames, requested by {}",
@@ -991,27 +1106,7 @@ mod mac {
                 }
             }
         }
-        let grow = |what: &str, small: usize, large: usize| {
-            (large > small + small / 4 + 64).then(|| {
-                format!(
-                    "{what}: {small} layout nodes at owner size became {large} at 4x; a frame must cost what is on screen, not the profile's size"
-                )
-            })
-        };
-        problems.extend(grow(
-            "redraw",
-            small.steady.max_layout_nodes,
-            large.steady.max_layout_nodes,
-        ));
-        for kind in ["tab switch", "profile swipe", "sidebar toggle"] {
-            problems.extend(grow(kind, small.nodes(kind), large.nodes(kind)));
-        }
-        if !problems.is_empty() {
-            for problem in &problems {
-                eprintln!("FAIL {problem}");
-            }
-            std::process::exit(1);
-        }
+        problems
     }
 }
 

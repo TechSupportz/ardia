@@ -92,6 +92,9 @@ test("a horizontal drag scrolls a card per spacing, rubber-bands past the ends a
   assert.equal(deckSettleTarget(pixel7, 1.2, -2000, 4), 3);
   assert.equal(deckSettleTarget(pixel7, 1.2, 2000, 4), 0);
   assert.equal(deckSettleTarget(pixel7, 9, 0, 4), 3);
+  assert.ok(deckSettleTarget(pixel7, 10, -3000, 40) - 10 >= 6, "a hard flick carries as far as a scroll view's deceleration would");
+  assert.equal(deckSettleTarget(pixel7, 10, -40000, 40), 18, "a flick never carries more than eight cards");
+  assert.equal(deckSettleTarget(pixel7, 10, 40000, 40), 2);
   assert.equal(deckSettleVelocity(pixel7, 2, 2, -500), 0);
   assert.ok(deckSettleVelocity(pixel7, 1.5, 2, -500) > 0);
 });
@@ -145,9 +148,9 @@ test("Android's page bar fades over the growing or shrinking card while the deck
   assert.ok(least >= 0.25, `at worst ${least.toFixed(2)} of a bar shows`);
 });
 
-test("the redesigned bars keep iPhone's place over a home indicator, and on Android sit above a gesture bar or a 3-button bar, where the browsing bar does", () => {
-  assert.equal(redesignedBarCenterFromBottom(34, "ios"), 45);
-  assert.equal(redesignedBarCenterFromBottom(48, "ios"), 59, "iPhone never lifts for a navigation bar");
+test("the redesigned bars share floatingBarCenter on iPhone and Android, so browsing, start and deck never jump vertically", () => {
+  assert.equal(redesignedBarCenterFromBottom(34, "ios"), floatingBarCenter(34, "ios"));
+  assert.equal(redesignedBarCenterFromBottom(48, "ios"), floatingBarCenter(48, "ios"), "iPhone never lifts for a navigation bar");
   assert.equal(redesignedBarCenterFromBottom(24, "android"), 52);
   assert.equal(redesignedBarCenterFromBottom(16, "android"), 45.5);
   for (const inset of [1, 16, 20, 24, 32]) assert.ok(redesignedBarCenterFromBottom(inset, "android") - 24 >= inset + 4, `a 48 point bar ends 4 points above a ${inset} point gesture bar, so its handle never sits on it`);
@@ -158,7 +161,7 @@ test("the redesigned bars keep iPhone's place over a home indicator, and on Andr
   assert.ok(redesignedBarCenterFromBottom(47.27, "android") - 24 >= 47.27, "a 48 point bar ends above the navigation bar");
   const iPhone = deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 48);
   const lifted = deckGeometry(393, 873, 29, 48, 0, "android", "redesigned", 48);
-  assert.equal(iPhone.barCenterY, 874 - 45);
+  assert.equal(iPhone.barCenterY, 874 - floatingBarCenter(34, "ios"));
   assert.equal(lifted.barCenterY, 873 - 80);
   assert.ok(lifted.cardCenterY + lifted.cardHeight / 2 < lifted.barCenterY - 24, "the cards stay above the lifted bar");
 });
@@ -260,18 +263,18 @@ test("a tab that arrives while the deck is open takes its place in the live orde
   assert.deepEqual(mergeDeckOrder(["a", "sel"], ["x", "a", "y", "z", "sel"]), ["x", "a", "y", "z", "sel"]);
 });
 
-test("in the redesign the cards sit under main's header, about 24 points lower, and the bar centres 11 points above max(safe bottom, 20), as main's TabsDeckGeometry", () => {
+test("in the redesign the cards sit under main's header and the bar aligns with floatingBarCenter on iPhone", () => {
   const original = deckGeometry(402, 874, 62, 34, 0, "ios");
   const header = deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 48);
-  assert.equal(header.barCenterY, 874 - 34 - 11);
-  assert.equal(header.cardCenterY, (62 + 48 + 21 + 20 + (874 - 34 - 67 + 24)) / 2);
-  assert.equal(header.cardCenterY - original.cardCenterY, 24);
+  const center = floatingBarCenter(34, "ios");
+  assert.equal(header.barCenterY, 874 - center);
+  assert.equal(header.cardCenterY, (62 + 48 + 21 + 20 + (874 - center + DECK_REDESIGN.barAboveSafeBottom - DECK_REDESIGN.barReserve + 24)) / 2);
   assert.ok(Math.abs(header.cardWidth - 402 * DECK_REDESIGN.cardWidthRatio) < 1e-9, "the redesign's cards are smaller than main's, so three or four read at once");
   assert.ok(header.cardWidth < original.cardWidth);
   const archive = deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 100);
   assert.equal(archive.cardCenterY - header.cardCenterY, 26);
   const homeButton = deckGeometry(375, 667, 20, 0, 0, "ios", "redesigned", 48);
-  assert.equal(homeButton.barCenterY, 667 - 20 - 11);
+  assert.equal(homeButton.barCenterY, 667 - floatingBarCenter(0, "ios"));
   assert.deepEqual(deckGeometry(412, 915, 48, 24, 0, "android", "original", 48), pixel7);
 });
 
@@ -413,21 +416,21 @@ test("on a Duo the arc stack fills the band between 110 below the safe top and 4
   near(closed.width, 299.87, "closed width");
   near(closed.height, 436.28, "closed height");
   near(closed.height / closed.width, 678 / 466, "closed aspect");
-  near(closed.top, 121.36, "closed top");
-  near(closed.bottom, 557.64, "closed bottom");
+  near(closed.top, 121.11, "closed top");
+  near(closed.bottom, 557.39, "closed bottom");
   near(closed.left, 41.07, "closed left");
   near(closed.right, 340.93, "closed right");
-  near(closed.rowGap, 51.36, "closed gap to the bottom row at 609");
+  near(closed.rowGap, 51.11, "closed gap to the bottom row");
   near(382 - closed.right, closed.left, "the closed card is centred in the 382 beside the strip");
   const open = frame(DUO_OPEN());
-  near(open.width, 639.69, "open width");
-  near(open.height, 450, "open height");
+  near(open.width, 638.98, "open width");
+  near(open.height, 449.5, "open height");
   near(open.height / open.width, 669 / 951, "open aspect");
   near(open.top, 110, "open top");
-  near(open.bottom, 560, "open bottom");
-  near(open.left, 113.66, "open left");
-  near(open.right, 753.34, "open right");
-  near(open.rowGap, 40, "open gap to the bottom row at 600");
+  near(open.bottom, 559.5, "open bottom");
+  near(open.left, 114.01, "open left");
+  near(open.right, 752.99, "open right");
+  near(open.rowGap, 40, "open gap to the bottom row");
   near(867 - open.right, open.left, "the open card is centred in the 867 beside the strip");
   assert.ok(closed.top - 28 > 0 && open.top - 28 > 0, "the title row above the card stays on screen");
 });
@@ -475,7 +478,8 @@ test("with no strip the stack keeps the whole screen, so a plain iPhone upright 
   const side = deckGeometry(852, 393, 0, 21, 59, "ios", "redesigned", 48, 55, "arc");
   assert.deepEqual([upright.cardsLeft, upright.cardsRight, side.cardsLeft, side.cardsRight], [0, 402, 0, 852]);
   assert.ok(Math.abs(deckLeading(side, 0) - Math.max((852 - side.spacing) / 2 - side.cardWidth * DECK_ARC.focusNudge, 59 + side.cardWidth * DECK_ARC.peek)) < 1e-9);
-  assert.ok(Math.abs(side.cardWidth - Math.min(852 * DECK_ARC.cardWidthRatio, (393 - 21 - 11 + 11 - 67 + 24 - (48 + 21 + 20)) / (393 / 852))) < 1e-9);
+  const sideBarCenter = floatingBarCenter(21, "ios");
+  assert.ok(Math.abs(side.cardWidth - Math.min(852 * DECK_ARC.cardWidthRatio, (393 - sideBarCenter + DECK_REDESIGN.barAboveSafeBottom - DECK_REDESIGN.barReserve + 24 - (48 + 21 + 20)) / (393 / 852))) < 1e-9);
   assert.deepEqual(deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 48, 55, "arc", null), upright);
 });
 

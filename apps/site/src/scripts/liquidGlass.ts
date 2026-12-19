@@ -1,3 +1,5 @@
+import { popoverChecks } from "./popovers";
+
 type GlassMode = "dark" | "light" | "dropdown" | "popover" | "popover-light" | "btn-primary" | "btn-secondary";
 
 type GlassPreset = {
@@ -1457,7 +1459,6 @@ class QuartzGlPipeline {
     mode: GlassMode,
     meadowEl: HTMLCanvasElement,
     outCanvas: HTMLCanvasElement,
-    sampleTone: boolean,
   ): boolean {
     if (!this.hasMeadowTex) return false;
     const rect = host.getBoundingClientRect();
@@ -1470,14 +1471,6 @@ class QuartzGlPipeline {
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const uOrigin = (rect.left - mr.left) / mr.width;
     const vOrigin = (mr.bottom - rect.bottom) / mr.height;
-
-    if (sampleTone && meadowEl.width > 0 && meadowEl.height > 0) {
-      const sx = ((rect.left - mr.left) / mr.width) * meadowEl.width;
-      const sy = ((rect.top - mr.top) / mr.height) * meadowEl.height;
-      const sw = (rect.width / mr.width) * meadowEl.width;
-      const sh = (rect.height / mr.height) * meadowEl.height;
-      this.updateToneFromSource(host, meadowEl, meadowEl.width, meadowEl.height, sx, sy, sw, sh);
-    }
 
     return this.renderQuad(
       rect,
@@ -1586,6 +1579,7 @@ export function initLiquidGlass() {
     return;
   }
 
+  const { isPopoverOpen, inOpenPopover } = popoverChecks(document.documentElement);
   let scene = buildSceneCache();
   const entries: GlassEntry[] = [];
   const meadowHost = scene.meadowHost;
@@ -1606,7 +1600,7 @@ export function initLiquidGlass() {
     clearTimeout(scrollResumeTimer);
     scrollResumeTimer = window.setTimeout(() => {
       scrollResumeTimer = 0;
-      if (entries.some((e) => e.dirty && (e.visible || e.isInfoCard || (e.isPopoverRoot && e.host.matches(":popover-open"))))) {
+      if (entries.some((e) => e.dirty && (e.visible || e.isInfoCard || (e.isPopoverRoot && isPopoverOpen(e.host))))) {
         schedule();
       }
     }, 200);
@@ -1623,7 +1617,7 @@ export function initLiquidGlass() {
   };
 
   const renderPopoverEntry = (entry: GlassEntry, liveMeadowSource: HTMLCanvasElement | null) => {
-    if (!entry.host.matches(":popover-open")) return;
+    if (!isPopoverOpen(entry.host)) return;
     entry.dirty = false;
     const ok = (entry.directPipeline ?? sharedPipeline).drawPopoverWithHtmlStrip(
       entry.host,
@@ -1706,7 +1700,7 @@ export function initLiquidGlass() {
     let wake = false;
     for (const item of items) {
       const entry = entries.find((e) => e.host === item.target);
-      if (entry && !entry.inMeadow && (entry.visible || (entry.isPopoverRoot && entry.host.matches(":popover-open")))) {
+      if (entry && !entry.inMeadow && (entry.visible || (entry.isPopoverRoot && isPopoverOpen(entry.host)))) {
         entry.dirty = true;
         wake = true;
       }
@@ -1786,10 +1780,10 @@ export function initLiquidGlass() {
   const onPopoverScroll = () => {
     let anyOpen = false;
     for (const entry of entries) {
-      if (entry.isPopoverRoot && entry.host.matches(":popover-open")) {
+      if (entry.isPopoverRoot && isPopoverOpen(entry.host)) {
         entry.dirty = true;
         anyOpen = true;
-      } else if (entry.isInfoCard && entry.host.closest("[popover]:popover-open")) {
+      } else if (entry.isInfoCard && inOpenPopover(entry.host)) {
         entry.dirty = true;
       }
     }
@@ -1797,7 +1791,7 @@ export function initLiquidGlass() {
   };
 
   const syncScrollListener = () => {
-    const hasOpen = entries.some((e) => e.isPopoverRoot && e.host.matches(":popover-open"));
+    const hasOpen = entries.some((e) => e.isPopoverRoot && isPopoverOpen(e.host));
     if (hasOpen && !scrollListening) {
       window.addEventListener("scroll", onPopoverScroll, { passive: true });
       scrollListening = true;
@@ -1836,19 +1830,13 @@ export function initLiquidGlass() {
           sharedPipeline.uploadMeadowDirect(source);
           uploadedShared = true;
         }
-        const ok = sharedPipeline.drawFromMeadowDirect(
-          entry.host,
-          entry.mode,
-          source,
-          entry.canvas,
-          shouldSampleTone || !entry.host.hasAttribute("data-lg-ready"),
-        );
+        const ok = sharedPipeline.drawFromMeadowDirect(entry.host, entry.mode, source, entry.canvas);
         if (ok) entry.host.setAttribute("data-lg-ready", "");
       }
 
       for (const entry of popoverEntries) {
         if (!entry.directPipeline) continue;
-        const isOpen = entry.host.matches(":popover-open");
+        const isOpen = isPopoverOpen(entry.host);
         const primed = entry.host.hasAttribute("data-lg-meadow-primed");
         if (!isOpen && primed) continue;
         const heroVisible = meadowHost.getBoundingClientRect().bottom > 0;
@@ -1866,7 +1854,7 @@ export function initLiquidGlass() {
 
   const prewarmDonatePopover = () => {
     for (const entry of popoverEntries) {
-      if (!entry.directPipeline || entry.host.matches(":popover-open")) continue;
+      if (!entry.directPipeline || isPopoverOpen(entry.host)) continue;
       const gutter = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--gutter")) || 32;
       const width = Math.min(440, window.innerWidth - 2 * gutter);
       const left = Math.max(gutter, window.innerWidth - gutter - width);
@@ -1902,7 +1890,7 @@ export function initLiquidGlass() {
         scene = buildSceneCache();
         for (const entry of entries) {
           entry.directPipeline?.invalidateStrip();
-          if (entry.visible || (entry.isPopoverRoot && entry.host.matches(":popover-open"))) entry.dirty = true;
+          if (entry.visible || (entry.isPopoverRoot && isPopoverOpen(entry.host))) entry.dirty = true;
         }
         schedule();
       }, 90);
@@ -1932,7 +1920,7 @@ export function initLiquidGlass() {
       const target = e.target as Element | null;
       if (!target) return;
       syncScrollListener();
-      if (target.matches(":popover-open")) {
+      if (isPopoverOpen(target)) {
         for (const entry of popoverEntries) {
           if (entry.host === target) renderPopoverEntry(entry, null);
         }
@@ -1989,7 +1977,7 @@ export function initLiquidGlass() {
 
   const floorObserver = new MutationObserver(() => {
     for (const entry of entries) {
-      if (entry.isPopoverRoot && entry.host.matches(":popover-open")) {
+      if (entry.isPopoverRoot && isPopoverOpen(entry.host)) {
         renderPopoverEntry(entry, null);
       } else if (entry.host.closest(".donate")) {
         entry.visible = true;

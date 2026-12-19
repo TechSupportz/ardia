@@ -96,7 +96,7 @@ function Lab() {
   const [showSystem, setShowSystem] = useState(false);
   const [showTelemetry, setShowTelemetry] = useState(false);
   const [showScan, setShowScan] = useState(false);
-  const [swipeNavigation, setSwipeNavigation] = useState<"anywhere" | "edges" | "off">("anywhere");
+  const [swipeNavigation, setSwipeNavigation] = useState<"anywhere" | "edges" | "off">("edges");
   const [pullToRefresh, setPullToRefresh] = useState(true);
   const [showVoice, setShowVoice] = useState(false);
   const [showLook, setShowLook] = useState(false);

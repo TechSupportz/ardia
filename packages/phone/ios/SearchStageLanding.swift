@@ -3,6 +3,13 @@ import QuartzCore
 import UIKit
 
 extension SearchStageView {
+  private static let anchorTouchSlop: CGFloat = 4
+
+  func anchorTakesTouch(at point: CGPoint) -> Bool {
+    guard let anchor = resolveAnchor() else { return false }
+    return convert(anchor.frame, from: nil).insetBy(dx: -Self.anchorTouchSlop, dy: -Self.anchorTouchSlop).contains(point)
+  }
+
   func traceOverAnchor(_ moment: String) {
     let anchorFrame = anchorNativeId.flatMap { id in window.flatMap { Self.find(nativeId: id, in: $0) } }.map { $0.convert($0.bounds, to: nil) }
     let pieces = subviews.map { piece -> String in
@@ -93,13 +100,15 @@ extension SearchStageView {
     let target = convert(anchor.frame, from: nil)
     if let panel { morph.restart(fromCard: card, of: panel, in: self) }
     let carried = face.flatMap { $0.fits(anchor) ? $0 : nil }
+    let direct = landsDirectly || StageMorph.landsOffCentre(from: morph.view.frame, to: target)
+    let interactive = anchorGlass?.interactive ?? false
     let arrival: TimeInterval
     if abs(velocity) < Self.stillReleaseSpeed, let clock = StageKeyboardClock(layer: keyboardSentinel.layer) {
-      arrival = morph.fly(to: target, style: anchor.style, carrying: carried, timing: clock.timing, duration: clock.duration, direct: landsDirectly)
+      arrival = morph.fly(to: target, style: anchor.style, tint: anchorTint, interactive: interactive, carrying: carried, timing: clock.timing, duration: clock.duration, direct: direct)
     } else {
       let distance = target.midY - morph.view.frame.midY
       let timing = Motion.smoothSpring.stageTimingParameters(initialVelocity: Motion.relativeVelocity(velocity, over: distance))
-      arrival = morph.fly(to: target, style: anchor.style, carrying: carried, timing: timing, duration: Motion.smoothSpring.settlingDuration, direct: landsDirectly)
+      arrival = morph.fly(to: target, style: anchor.style, tint: anchorTint, interactive: interactive, carrying: carried, timing: timing, duration: Motion.smoothSpring.settlingDuration, direct: direct)
     }
     reportArrival(after: arrival, of: morph)
     hidePanelUnderMorph()
@@ -125,6 +134,8 @@ extension SearchStageView {
   }
 
   func dropMorph() {
+    unglueLead("drop")
+    endLead()
     cancelPendingFlight()
     morph?.remove()
     morph = nil

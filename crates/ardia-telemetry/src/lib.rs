@@ -2,6 +2,7 @@ pub mod choice;
 pub mod client;
 pub mod consent;
 pub mod context;
+pub mod counted;
 pub mod counts;
 pub mod crash;
 pub mod daily;
@@ -16,6 +17,8 @@ pub mod sanitize;
 pub mod schema;
 pub mod scope;
 pub mod store;
+#[cfg(feature = "test-hooks")]
+pub mod test_client;
 pub mod wire;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -23,6 +26,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+pub use client::deferred::DeferredCapture;
 pub use client::{
     AskPlacement, CaptureOptions, Client, ClientSession, Config, PostKind, Poster, PreviousSession,
     SharingSource, client,
@@ -147,6 +151,64 @@ pub fn capture_for(
     client().is_some_and(|client| client.capture(event, &props, consent, CaptureOptions::default()))
 }
 
+pub fn capture_urgent_for(
+    event: &'static str,
+    props: Map<String, Value>,
+    consent: &Consent,
+) -> bool {
+    client().is_some_and(|client| {
+        client.capture(
+            event,
+            &props,
+            Some(consent),
+            CaptureOptions {
+                urgent: true,
+                ..Default::default()
+            },
+        )
+    })
+}
+
+pub fn capture_raw_for(
+    event: &'static str,
+    props: Map<String, Value>,
+    raw: Map<String, Value>,
+    consent: Option<&Consent>,
+) -> bool {
+    client().is_some_and(|client| {
+        client.capture(
+            event,
+            &props,
+            consent,
+            CaptureOptions {
+                raw: Some(raw),
+                ..CaptureOptions::default()
+            },
+        )
+    })
+}
+
+pub fn capture_raw_now_for(
+    event: &'static str,
+    props: Map<String, Value>,
+    raw: Map<String, Value>,
+    consent: Option<&Consent>,
+) -> bool {
+    client().is_some_and(|client| {
+        client.capture(
+            event,
+            &props,
+            consent,
+            CaptureOptions {
+                urgent: true,
+                persist: true,
+                raw: Some(raw),
+                ..CaptureOptions::default()
+            },
+        )
+    })
+}
+
 pub fn is_sharing() -> bool {
     client().is_some_and(|client| client.is_sharing())
 }
@@ -171,9 +233,10 @@ pub fn flush() {
 
 pub fn reset_anonymous_id(client: &Client) -> String {
     let began = consent_now();
+    let reset = client.resetting_identity();
     client.clear_local();
     let shared_throughout = still_valid(began.as_ref());
-    let install_id = client.replace_install_id();
+    let install_id = reset.replace_install_id();
     let consent = if shared_throughout {
         consent_now()
     } else {

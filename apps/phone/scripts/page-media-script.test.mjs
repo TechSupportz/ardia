@@ -90,6 +90,7 @@ function page({ keepsPlaying = true, android = false, sound = false } = {}) {
     }
   }
   class Media extends Target {
+    contains(element) { return element === this; }
     constructor(duration = 120) {
       super();
       this.stopped = true;
@@ -122,7 +123,7 @@ function page({ keepsPlaying = true, android = false, sound = false } = {}) {
       return this.finished === true;
     }
     get muted() {
-      return false;
+      return this.isMuted === true;
     }
     get volume() {
       return 1;
@@ -143,7 +144,10 @@ function page({ keepsPlaying = true, android = false, sound = false } = {}) {
       return this.length;
     }
     get playbackRate() {
-      return 1;
+      return this.rate ?? 1;
+    }
+    set playbackRate(value) {
+      this.rate = value;
     }
     webkitSupportsPresentationMode(mode) {
       return mode === "picture-in-picture";
@@ -240,7 +244,7 @@ function page({ keepsPlaying = true, android = false, sound = false } = {}) {
   const leave = () => {
     window.dispatchEvent(new Event("pagehide"));
   };
-  return { restore: () => window.dispatchEvent(new Event("pageshow", { persisted: true })), Media, Video, Event, flush, sent, posted, deliver, deliverRaw, command, now: () => clock, wait, mediaSession, show, hide, leave, tap: (name = "pointerdown", isTrusted = true, target) => window.dispatchEvent(new Event(name, { isTrusted, target })), remove: (element, removedNode = element) => { element.isConnected = false; mutationObservers.forEach((one) => one.callback([{ removedNodes: [removedNode] }])); }, observers: () => mutationObservers.length, pendingTimers: () => timers.length };
+  return { fullscreen: (video, webkit = false) => { if (webkit) { video.webkitDisplayingFullscreen = true; video.dispatchEvent(new Event("webkitbeginfullscreen")); document.dispatchEvent(new Event("webkitbeginfullscreen", { target: video })); } else { Media.fullscreen = video; document.dispatchEvent(new Event("fullscreenchange")); } }, endFullscreen: (video, webkit = false) => { Media.fullscreen = null; video.webkitDisplayingFullscreen = false; if (webkit) video.dispatchEvent(new Event("webkitendfullscreen")); else document.dispatchEvent(new Event("fullscreenchange")); }, restore: () => window.dispatchEvent(new Event("pageshow", { persisted: true })), Media, Video, Event, flush, sent, posted, deliver, deliverRaw, command, now: () => clock, wait, mediaSession, show, hide, leave, tap: (name = "pointerdown", isTrusted = true, target) => window.dispatchEvent(new Event(name, { isTrusted, target })), remove: (element, removedNode = element) => { element.isConnected = false; mutationObservers.forEach((one) => one.callback([{ removedNodes: [removedNode] }])); }, observers: () => mutationObservers.length, pendingTimers: () => timers.length };
 }
 
 async function retained(refs) {
@@ -1000,6 +1004,29 @@ test("a pause that names another playback does nothing", () => {
   one.deliver({ token: one.token, name: "pause", stamp: playback, answer: 7 });
   assert.equal(one.sent.filter((body) => body.type === "answer").at(-1).value, 1);
   assert.equal(one.video.paused, true);
+});
+
+test("a seek moves the playing video to the asked second, held inside its length, and refuses a negative or unreadable one", () => {
+  const one = androidPlaying(true);
+  one.video.length = 120;
+  one.deliver({ token: one.token, name: "seek", seconds: 42, answer: 8 });
+  assert.equal(one.video.currentTime, 42);
+  one.deliver({ token: one.token, name: "seek", seconds: 500, answer: 9 });
+  assert.equal(one.video.currentTime, 119.75);
+  one.deliver({ token: one.token, name: "seek", seconds: -3, answer: 10 });
+  assert.equal(one.sent.filter((body) => body.type === "answer").at(-1).value, 0);
+  one.deliver({ token: one.token, name: "seek", seconds: "soon", answer: 11 });
+  assert.equal(one.sent.filter((body) => body.type === "answer").at(-1).value, 0);
+  assert.equal(one.video.currentTime, 119.75);
+});
+
+test("a rate command sets the playing video's speed in hundredths and refuses one outside a quarter to four times", () => {
+  const one = androidPlaying(true);
+  one.deliver({ token: one.token, name: "rate", seconds: 150, answer: 12 });
+  assert.equal(one.video.playbackRate, 1.5);
+  one.deliver({ token: one.token, name: "rate", seconds: 500, answer: 13 });
+  assert.equal(one.sent.filter((body) => body.type === "answer").at(-1).value, 0);
+  assert.equal(one.video.playbackRate, 1.5);
 });
 
 const engineResumes = (one, ...elements) => elements.forEach((element) => browserResumes(one, element));
@@ -2248,4 +2275,115 @@ test("track controls reach the session handler only for the currently selected p
   assert.deepEqual(seen, []);
   for (const name of ["next", "previous"]) one.order(name, 2);
   assert.deepEqual(seen, ["nexttrack", "previoustrack"]);
+});
+
+
+test("fullscreen video reports and controls stay on the video while another audio element starts", () => {
+  for (const android of [false, true]) for (const webkit of [false, true]) {
+    const one = page({ android });
+    const video = new one.Video();
+    video.videoWidth = 640;
+    video.audioTracks = { length: 1 };
+    video.play();
+    one.fullscreen(video, webkit);
+    one.flush();
+    const report = () => one.sent.filter((body) => body.type === "media").at(-1);
+    const element = report().element;
+    const audio = new one.Media();
+    audio.play();
+    one.flush();
+    assert.equal(report().isFullscreen, true);
+    assert.equal(report().element, element);
+    video.pause();
+    one.flush();
+    assert.equal(report().element, element);
+    assert.equal(report().state, "paused");
+    if (android) one.deliver({ token: report().token, name: "seek", seconds: 42, stamp: report().playback });
+    else assert.equal(one.command("seek", 42, report().playback), true);
+    assert.equal(video.currentTime, 42);
+    assert.equal(audio.currentTime, 0);
+    one.endFullscreen(video, webkit);
+    one.flush();
+    assert.equal(report().hasVideo, false);
+    assert.equal(report().isFullscreen, false);
+  }
+});
+
+test("fullscreen selects muted, silent, short and never-played videos without audible eligibility", () => {
+  for (const android of [false, true]) for (const webkit of [false, true]) for (const kind of ["muted", "silent", "short", "paused"]) {
+    const one = page({ android });
+    const video = new one.Video(kind === "short" ? 3 : 120);
+    video.videoWidth = 640;
+    video.isMuted = kind === "muted";
+    if (kind !== "silent") video.audioTracks = { length: 1 };
+    video[Symbol.for("ardia.videoPlayer")] = true;
+    if (kind !== "paused") video.play();
+    one.fullscreen(video, webkit);
+    one.flush();
+    const report = one.sent.filter((body) => body.type === "media").at(-1);
+    assert.notEqual(report.state, "none", kind);
+    assert.equal(report.isFullscreen, true, kind);
+    assert.equal(report.inPlayer, true, kind);
+    const to = kind === "short" ? 1 : 42;
+    if (android) one.deliver({ token: report.token, name: "seek", seconds: to, stamp: report.playback });
+    else assert.equal(one.command("seek", to, report.playback), true, kind);
+    assert.equal(video.currentTime, to, kind);
+    one.remove(video);
+    one.flush(4000);
+    assert.equal(one.sent.filter((body) => body.type === "media").at(-1).state, "none", kind);
+  }
+});
+
+test("fullscreen containers select their playing video before a paused preview and keep it paused", () => {
+  for (const android of [false, true]) {
+    const one = page({ android });
+    const preview = new one.Video();
+    const video = new one.Video();
+    preview.videoWidth = video.videoWidth = 640;
+    one.Media.listed = [preview, video];
+    video.play();
+    one.fullscreen({ contains: (element) => element === preview || element === video });
+    one.flush();
+    const report = () => one.sent.filter((body) => body.type === "media").at(-1);
+    const selected = report().element;
+    assert.equal(report().state, "playing");
+    assert.equal(report().isFullscreen, true);
+    preview.play();
+    one.flush();
+    assert.equal(report().element, selected);
+    video.pause();
+    one.flush();
+    assert.equal(report().element, selected);
+    assert.equal(report().state, "paused");
+    if (android) one.deliver({ token: report().token, name: "fullscreen:seek", seconds: 42, stamp: report().playback });
+    else assert.equal(one.command("fullscreen:seek", 42, report().playback), true);
+    assert.equal(video.currentTime, 42);
+    assert.equal(preview.currentTime, 0);
+  }
+});
+
+test("fullscreen commands reject stale targets at dispatch while ordinary media commands still work", () => {
+  for (const android of [false, true]) for (const webkit of [false, true]) for (const removed of [false, true]) {
+    const one = page({ android });
+    const video = new one.Video();
+    video.videoWidth = 640;
+    video.play();
+    one.fullscreen(video, webkit);
+    one.flush();
+    const report = one.sent.filter((body) => body.type === "media").at(-1);
+    const audio = new one.Media();
+    audio.play();
+    if (removed) one.remove(video);
+    else one.endFullscreen(video, webkit);
+    const dispatch = (name, seconds, stamp) => android ? one.deliver({ token: report.token, name, seconds, stamp }) : one.command(name, seconds, stamp);
+    for (const [name, seconds] of [["seek", 42], ["skip", 15], ["pause", 0]]) {
+      const accepted = dispatch("fullscreen:" + name, seconds, report.playback);
+      if (!android) assert.equal(accepted, false);
+    }
+    assert.equal(video.currentTime, 0);
+    assert.equal(audio.currentTime, 0);
+    assert.equal(audio.paused, false);
+    dispatch("seek", 60, 0);
+    assert.equal(audio.currentTime, 60);
+  }
 });

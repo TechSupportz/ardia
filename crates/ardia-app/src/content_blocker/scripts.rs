@@ -1,12 +1,21 @@
 use serde_json::Value;
 
-pub const EXTENSION_ID: &str = "fajbdaomknpkicfjcpipdmcpoamdmilh";
+pub const EXTENSION_ID: &str = ardia_ui::settings::destination::BUNDLED_CONTENT_BLOCKER_ID;
 pub const OFF_DIRECTIVE: &str = "/^(?:ardia-blocking-off|)/";
 pub const PAGE_FILE: &str = "blank.html";
 pub const RELOAD_WAIT_MS: u64 = 4000;
 
 pub fn origin_of(extension_id: &str) -> String {
     format!("chrome-extension://{extension_id}/")
+}
+
+pub fn is_blocked_page(url: &str) -> bool {
+    url.strip_prefix(origin_of(EXTENSION_ID).as_str())
+        .is_some_and(|rest| rest.starts_with("document-blocked.html"))
+}
+
+pub fn opens_behind(disposition: &str, url: &str) -> bool {
+    matches!(disposition, "foreground_tab" | "popup") && is_blocked_page(url)
 }
 
 pub fn script_with(format: &str, args: &[Value]) -> String {
@@ -38,7 +47,8 @@ const withDeadline = (promise, what) => new Promise((resolve, reject) => {
 const ready = () => new Promise((resolve, reject) => {
   const look = () => {
     const ublock = chrome.extension.getBackgroundPage()?.µBlock;
-    if (ublock?.isReadyPromise) return ublock.isReadyPromise.then(resolve, reject);
+    if (ublock?.isReadyPromise) return ublock.isReadyPromise.then(resolve, (e) => ublock.readyToFilter ? resolve() : reject(e));
+    if (ublock?.readyToFilter) return resolve();
     if (left() === 0) return reject(new Error('uBlock Origin never started'));
     setTimeout(look, 10);
   };
@@ -51,8 +61,19 @@ const loadScript = (src) => new Promise((resolve, reject) => {
   element.onerror = () => reject(new Error(`${src} didn't load`));
   document.head.append(element);
 });
-const client = () => self.vAPI?.messaging ? Promise.resolve()
-  : ['js/vapi.js', 'js/vapi-common.js', 'js/vapi-client.js'].reduce((p, src) => p.then(() => loadScript(src)), Promise.resolve());
+let loadingClient = null;
+const client = () => {
+  if (self.vAPI?.messaging) {
+    if (self.vAPI.messaging.shuttingDown) return Promise.reject(new Error('no reply'));
+    return Promise.resolve();
+  }
+  if (!loadingClient) {
+    loadingClient = ['js/vapi.js', 'js/vapi-common.js', 'js/vapi-client.js']
+      .reduce((p, src) => p.then(() => loadScript(src)), Promise.resolve())
+      .catch((e) => { loadingClient = null; throw e; });
+  }
+  return loadingClient;
+};
 const send = (message) => {
   if (expired) return Promise.reject(new Error(`${message.what}: timed out`));
   if (failing) { failing = false; return Promise.reject(new Error(`${message.what}: failed (dev)`)); }
@@ -184,8 +205,6 @@ pub const REMOVE_LIST: &str = r#"lists().then((l) => {
   if (!l.available[id] || l.available[id].group !== 'custom') throw new Error(`no added list ${id}`);
   return applySelection({toRemove: [id]});
 })"#;
-
-pub const IS_ALLOWED: &str = "trusted().then((t) => t.whitelist.some((d) => covers(d, %@)))";
 
 pub const SET_ALLOWED: &str = r#"trusted().then((t) => {
   const [allowed, host] = [%@, %@];
@@ -462,9 +481,12 @@ mod tests {
         );
         let wrapped = prelude(false, EXTENSION_ID, 1500, "null");
         assert!(wrapped.contains("const deadline = Date.now() + 1500;"));
-        assert!(wrapped.contains("\"chrome-extension://fajbdaomknpkicfjcpipdmcpoamdmilh\""));
+        assert!(wrapped.contains("\"chrome-extension://blockjmkbacgjkknlgpkjjiijinjdanf\""));
         assert!(wrapped.contains("const offDirective = \"/^(?:ardia-blocking-off|)/\";"));
         assert!(wrapped.contains("(null)), 'the call'"));
+        assert!(wrapped.contains("let loadingClient = null;"));
+        assert!(wrapped.contains("self.vAPI.messaging.shuttingDown"));
+        assert!(wrapped.contains("ublock.readyToFilter ? resolve() : reject(e)"));
         assert!(!wrapped.contains('%'));
         assert!(with_hiding_rules(READ_HIDDEN).starts_with("(() => { const hidingRule"));
     }

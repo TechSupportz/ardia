@@ -2,9 +2,27 @@ use ardia_engine::{EngineBackend, EngineWindowId, TabOffer};
 use ardia_state::WindowId;
 use ardia_state::windows::WindowKind;
 
-use crate::coordinator::{AppCoordinator, ShellEffect};
+use crate::coordinator::AppCoordinator;
 
 const CHROMIUM_NEW_TAB_HOSTS: [&str; 3] = ["newtab", "new-tab-page", "new-tab-page-third-party"];
+
+fn adopts_engine_offers(backend: EngineBackend) -> bool {
+    matches!(backend, EngineBackend::Linux | EngineBackend::Windows)
+}
+
+fn adopted_count(backend: EngineBackend) -> &'static str {
+    match backend {
+        EngineBackend::Windows => "windows_engine_tabs_adopted",
+        _ => "linux_engine_tabs_adopted",
+    }
+}
+
+fn rerouted_count(backend: EngineBackend) -> &'static str {
+    match backend {
+        EngineBackend::Windows => "windows_chromium_new_tabs_rerouted",
+        _ => "linux_chromium_new_tabs_rerouted",
+    }
+}
 
 pub fn is_chromium_new_tab_page(url: &str) -> bool {
     if ardia_state::tabs::is_new_tab_address(url) {
@@ -34,13 +52,31 @@ enum OfferPrivacy {
 
 impl AppCoordinator {
     pub(crate) fn finish_adopting_offer(&self, tab: ardia_engine::EngineTabId, inserted: bool) {
-        if self.bridge.lock().adopting_offers.remove(&tab) && inserted {
-            ardia_telemetry::counts::count("linux_engine_tabs_adopted");
+        let (adopted, new_tab_page) = {
+            let mut bridge = self.bridge.lock();
+            let adopted = bridge.adopting_offers.remove(&tab);
+            let new_tab_page = if inserted {
+                bridge.new_tab_offers.contains(&tab)
+            } else {
+                bridge.new_tab_offers.remove(&tab)
+            };
+            (adopted, new_tab_page)
+        };
+        if adopted && inserted {
+            ardia_telemetry::counts::count(if new_tab_page {
+                rerouted_count(self.backend())
+            } else {
+                adopted_count(self.backend())
+            });
         }
     }
 
+    pub(crate) fn forget_new_tab_offer(&self, tab: ardia_engine::EngineTabId) {
+        self.bridge.lock().new_tab_offers.remove(&tab);
+    }
+
     pub(crate) fn take_tab_offer(&self, offer: TabOffer) {
-        if self.backend() != EngineBackend::Linux {
+        if !adopts_engine_offers(self.backend()) {
             log::info!(
                 "the engine offered a tab for {} that this host doesn't adopt",
                 offer.url
@@ -55,34 +91,33 @@ impl AppCoordinator {
                 log::debug!("an offered tab ({why}) couldn't be refused: {problem}");
             }
         };
-        if is_chromium_new_tab_page(&offer.url) {
-            refuse("Chromium's New Tab page");
-            if !offer.foreground {
-                log::info!("Chromium opened its New Tab page behind, so nothing opens");
-                return;
-            }
-            let Some(window) = self.window_for_new_tab_offer(&offer) else {
-                log::info!("Chromium opened its New Tab page while no browser window is open");
-                return;
-            };
-            ardia_telemetry::counts::count("linux_chromium_new_tabs_rerouted");
-            self.effect(ShellEffect::RunCommand {
-                window,
-                window_number: None,
-                command: "newTab".to_owned(),
-                mouse_flags: None,
-            });
-            return;
-        }
-        let Some((engine_window, window)) = self.window_for_offer(&offer) else {
+        let new_tab_page = is_chromium_new_tab_page(&offer.url);
+        let target = if new_tab_page {
+            self.window_for_new_tab_offer(&offer)
+                .and_then(|window| self.engine_window(&window).map(|engine| (engine, window)))
+        } else {
+            self.window_for_offer(&offer)
+        };
+        let Some((engine_window, window)) = target else {
             log::info!("the engine offered a tab while no Ardia window takes tabs");
             refuse("no window");
             return;
         };
         match engine.adopt_offer(engine_window, &offer.id) {
             Ok(tab) => {
-                self.bridge.lock().adopting_offers.insert(tab);
-                log::info!("{tab}, which Chromium opened on its own, is joining {window}");
+                let mut bridge = self.bridge.lock();
+                bridge.adopting_offers.insert(tab);
+                if new_tab_page {
+                    bridge.new_tab_offers.insert(tab);
+                }
+                drop(bridge);
+                if new_tab_page {
+                    log::info!(
+                        "{tab}, Chromium's New Tab page, is joining {window} as Ardia's New Tab"
+                    );
+                } else {
+                    log::info!("{tab}, which Chromium opened on its own, is joining {window}");
+                }
             }
             Err(problem) => {
                 log::warn!("a tab Chromium opened couldn't join {window}: {problem}");

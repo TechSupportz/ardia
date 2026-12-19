@@ -229,6 +229,7 @@ impl WindowsPlatform {
     }
 
     pub fn new(headless: bool) -> Result<Self> {
+        crate::fast::winrt_factory::keep_factories_loaded();
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
@@ -488,7 +489,17 @@ impl WindowsPlatform {
                     &directx_device.device,
                 );
                 while crate::fast::frame_schedule::Worker::wait(&fast_worker, &stop) {
-                    let signal_source = crate::fast::frame_schedule::next(&vsync_provider);
+                    let shown_demand = all_windows.upgrade().is_some_and(|windows| {
+                        crate::fast::frame_schedule::shown_demand(
+                            windows
+                                .read()
+                                .iter()
+                                .map(|window| (window.as_raw(), &*window.fast_frame_request)),
+                            is_shown_and_not_minimized,
+                        )
+                    });
+                    let signal_source =
+                        crate::fast::frame_schedule::next(&vsync_provider, shown_demand);
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -854,6 +865,17 @@ impl Platform for WindowsPlatform {
         system_appearance().log_err().unwrap_or_default()
     }
 
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        if !crate::window_frame::choose_chrome_appearance(appearance) {
+            return;
+        }
+        let system = system_appearance().log_err().unwrap_or_default();
+        let build = crate::window_frame::windows_build();
+        for window in self.raw_window_handles.read().iter() {
+            configure_dwm_dark_mode(window.handle.as_raw(), system, build);
+        }
+    }
+
     fn open_url(&self, url: &str) {
         if url.is_empty() {
             return;
@@ -881,7 +903,7 @@ impl Platform for WindowsPlatform {
             .and_then(|hwnd| self.window_from_hwnd(hwnd))
             .map(|window| window.dialog_owner.clone());
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
-            file_open_dialog(options, Some(window))
+            file_open_dialog(options, window)
         })
     }
 
@@ -897,7 +919,7 @@ impl Platform for WindowsPlatform {
             .and_then(|hwnd| self.window_from_hwnd(hwnd))
             .map(|window| window.dialog_owner.clone());
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
-            file_save_dialog(directory, suggested_name, Some(window))
+            file_save_dialog(directory, suggested_name, window)
         })
     }
 
@@ -969,6 +991,35 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn trim_memory(&self) {
+        if self.inner.state.draw_coordinator.is_drawing() {
+            return;
+        }
+        let handles: Vec<HWND> = self
+            .raw_window_handles
+            .read()
+            .iter()
+            .map(|window| window.as_raw())
+            .collect();
+        for hwnd in handles {
+            let Some(window) = window_from_hwnd(hwnd) else {
+                continue;
+            };
+            let Ok(mut renderer) = window.state.renderer.try_borrow_mut() else {
+                continue;
+            };
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                renderer.release_for_minimize();
+            } else {
+                renderer.release_cached_resources();
+            }
+        }
+        if let Some(devices) = self.inner.state.directx_devices.borrow().as_ref() {
+            unsafe { devices.device_context.Flush() };
+            crate::directx_renderer::trim_dxgi_device(&devices.device);
+        }
+    }
+
     fn on_power_mode_change(&self, callback: Box<dyn FnMut()>) {
         self.inner
             .state
@@ -1003,6 +1054,7 @@ impl Platform for WindowsPlatform {
         } {
             log::warn!("failed to set the process AppUserModelID: {error}");
         }
+        crate::taskbar_icon::use_app_id(identifier);
         *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
     }
 
@@ -1822,59 +1874,43 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
     })
 }
 
-fn file_open_dialog(
-    options: PathPromptOptions,
-    window: Option<HWND>,
-) -> Result<Option<Vec<PathBuf>>> {
-    let folder_dialog: IFileOpenDialog =
-        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)? };
-
-    let mut dialog_options = FOS_FILEMUSTEXIST;
+pub(crate) fn open_dialog_options(
+    defaults: FILEOPENDIALOGOPTIONS,
+    options: &PathPromptOptions,
+) -> FILEOPENDIALOGOPTIONS {
+    let mut dialog_options =
+        defaults | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR;
     if options.multiple {
         dialog_options |= FOS_ALLOWMULTISELECT;
     }
     if options.directories {
         dialog_options |= FOS_PICKFOLDERS;
     }
-
-    unsafe {
-        folder_dialog.SetOptions(dialog_options)?;
-
-        if let Some(prompt) = options.prompt {
-            let prompt: &str = &prompt;
-            folder_dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
-        }
-
-        if let Err(error) = folder_dialog.Show(window) {
-            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
-                return Ok(None);
-            }
-            return Err(error.into());
-        }
-    }
-
-    let results = unsafe { folder_dialog.GetResults()? };
-    let file_count = unsafe { results.GetCount()? };
-    if file_count == 0 {
-        return Ok(None);
-    }
-
-    let mut paths = Vec::with_capacity(file_count as usize);
-    for i in 0..file_count {
-        let item = unsafe { results.GetItemAt(i)? };
-        let path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)?.to_string()? };
-        paths.push(PathBuf::from(path));
-    }
-
-    Ok(Some(paths))
+    dialog_options
 }
 
-fn file_save_dialog(
-    directory: PathBuf,
-    suggested_name: Option<String>,
-    window: Option<HWND>,
-) -> Result<Option<PathBuf>> {
+pub(crate) fn save_dialog_options(defaults: FILEOPENDIALOGOPTIONS) -> FILEOPENDIALOGOPTIONS {
+    defaults | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR
+}
+
+pub(crate) fn new_open_dialog(options: &PathPromptOptions) -> Result<IFileOpenDialog> {
+    let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)? };
+    unsafe {
+        dialog.SetOptions(open_dialog_options(dialog.GetOptions()?, options))?;
+        if let Some(prompt) = options.prompt.as_ref() {
+            let prompt: &str = prompt;
+            dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
+        }
+    }
+    Ok(dialog)
+}
+
+pub(crate) fn new_save_dialog(
+    directory: &Path,
+    suggested_name: Option<&str>,
+) -> Result<IFileSaveDialog> {
     let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
+    unsafe { dialog.SetOptions(save_dialog_options(dialog.GetOptions()?))? };
     if !directory.to_string_lossy().is_empty()
         && let Some(full_path) = directory
             .canonicalize()
@@ -1907,21 +1943,63 @@ fn file_save_dialog(
             pszName: windows::core::w!("All files"),
             pszSpec: windows::core::w!("*.*"),
         }])?;
-        if let Err(error) = dialog.Show(window) {
-            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
-                return Ok(None);
-            }
-            return Err(error.into());
-        }
     }
-    let shell_item = unsafe { dialog.GetResult()? };
-    let file_path_string = unsafe {
-        let pwstr = shell_item.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let string = pwstr.to_string()?;
-        CoTaskMemFree(Some(pwstr.0 as _));
-        string
+    Ok(dialog)
+}
+
+pub(crate) fn show_file_dialog(dialog: &IFileDialog, owner: Option<HWND>) -> Result<bool> {
+    match unsafe { dialog.Show(owner) } {
+        Ok(()) => Ok(true),
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => Ok(false),
+        Err(error) => Err(error).context("showing the file dialog"),
+    }
+}
+
+fn file_system_path(item: &IShellItem) -> Result<PathBuf> {
+    let path = unsafe {
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0 as _));
+        path?
     };
-    Ok(Some(PathBuf::from(file_path_string)))
+    Ok(PathBuf::from(path))
+}
+
+pub(crate) fn file_open_dialog(
+    options: PathPromptOptions,
+    owner: Option<HWND>,
+) -> Result<Option<Vec<PathBuf>>> {
+    let dialog = new_open_dialog(&options)?;
+    if !show_file_dialog(&dialog, owner)? {
+        return Ok(None);
+    }
+
+    let results = unsafe { dialog.GetResults()? };
+    let file_count = unsafe { results.GetCount()? };
+    if file_count == 0 {
+        return Ok(None);
+    }
+
+    let mut paths = Vec::with_capacity(file_count as usize);
+    for i in 0..file_count {
+        let item = unsafe { results.GetItemAt(i)? };
+        paths.push(file_system_path(&item)?);
+    }
+
+    Ok(Some(paths))
+}
+
+pub(crate) fn file_save_dialog(
+    directory: PathBuf,
+    suggested_name: Option<String>,
+    owner: Option<HWND>,
+) -> Result<Option<PathBuf>> {
+    let dialog = new_save_dialog(&directory, suggested_name.as_deref())?;
+    if !show_file_dialog(&dialog, owner)? {
+        return Ok(None);
+    }
+    let item = unsafe { dialog.GetResult()? };
+    Ok(Some(file_system_path(&item)?))
 }
 
 fn load_icon() -> Result<HICON> {

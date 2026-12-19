@@ -88,11 +88,21 @@ export function pinnedKeyAt(tiles: readonly PinnedTile[], url: string): string |
   return null;
 }
 
+const bookmarkKeys = new WeakMap<readonly BookmarkItem[], ReadonlySet<string>>();
+
+function bookmarkedLandings(bookmarks: readonly BookmarkItem[]): ReadonlySet<string> {
+  let keys = bookmarkKeys.get(bookmarks);
+  if (!keys) {
+    keys = new Set(bookmarkUrls(bookmarks).map(landingKey));
+    bookmarkKeys.set(bookmarks, keys);
+  }
+  return keys;
+}
+
 export function isPinnedOnMac(profile: SyncedProfile | null, url: string, onTheirWay: readonly string[] = []): boolean {
   if (!profile) return false;
   if (onTheirWay.includes(pinKey(profile.syncId, url))) return true;
-  const key = landingKey(url);
-  return bookmarkUrls(profile.bookmarks).some((bookmark) => landingKey(bookmark) === key);
+  return bookmarkedLandings(profile.bookmarks).has(landingKey(url));
 }
 
 export function pinsStillOnTheirWay(onTheirWay: readonly string[], view: Pick<SyncedView, "profiles" | "pendingPins">): string[] {
@@ -206,4 +216,15 @@ export function spaceGroupColor(name: string | null): string | null {
   if (!key) return null;
   if (key.startsWith("#")) return /^#[0-9a-f]{6}$/.test(key) ? key.toUpperCase() : null;
   return SPACE_COLORS[key] ?? null;
+}
+
+const spaceNaming = (profile: SyncedProfile) => `${profile.syncId}\u0000${profile.name}\u0000${profile.icon ?? ""}`;
+let namedSpaces: { naming: string; profiles: readonly SyncedProfile[] } | null = null;
+
+export function spacesByName(profiles: readonly SyncedProfile[]): readonly SyncedProfile[] {
+  if (namedSpaces?.profiles === profiles) return profiles;
+  const naming = profiles.map(spaceNaming).join("\u0001");
+  if (namedSpaces?.naming === naming) return namedSpaces.profiles;
+  namedSpaces = { naming, profiles };
+  return profiles;
 }

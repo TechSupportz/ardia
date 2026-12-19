@@ -3,27 +3,34 @@ import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-const HELP = `Frees GitHub Actions cache space, which is capped at 10 GB a repository.
+const HELP = `Frees GitHub Actions cache space. A repository gets 10 GB free; above that GitHub bills the
+storage, and a $0 Actions budget turns the whole cache read-only (every save fails with "Unable
+to reserve cache") until usage drops back under 10 GB, since GitHub only evicts at the
+repository's configured storage limit.
 Deletes the caches of pull requests that are no longer open, for each --drop-prefix key
 prefix every cache on every branch (a key no workflow makes any more), for each --main-only
 key prefix every cache outside main (open pull requests too: a cache only main should save),
 and for each --newest-only key prefix every cache but the newest one of each branch, since
-a branch cannot restore another branch's cache.
+a branch cannot restore another branch's cache. With --max-total-gb, it then deletes caches
+until the rest fit in that many GB: other branches' first, since every branch restores main's,
+then main's ordinary keys, then main's --prefer-main keys, each least recently used first.
 
   scripts/ci/prune-caches.mjs [--dry-run] [--repo <owner/name>] [--drop-prefix <key prefix>]...
                               [--main-only <key prefix>]... [--newest-only <key prefix>]...
+                              [--prefer-main <key prefix>]... [--max-total-gb <GB>]
 
 --dry-run lists what would go and deletes nothing.`;
 
 const PULL_REF = /^refs\/pull\/(\d+)\/merge$/;
 export const MAIN_REF = "refs/heads/main";
+export const GB = 1e9;
 
 export function pullNumberOf(ref) {
   const found = PULL_REF.exec(ref || "");
   return found ? Number(found[1]) : null;
 }
 
-export function plan({ caches, openPulls, newestOnly, mainOnly = [], dropPrefixes = [] }) {
+export function plan({ caches, openPulls, newestOnly, mainOnly = [], preferMain = [], dropPrefixes = [], maxTotalBytes = Infinity }) {
   const open = new Set(openPulls);
   const doomed = new Map();
   for (const cache of caches) {
@@ -52,6 +59,24 @@ export function plan({ caches, openPulls, newestOnly, mainOnly = [], dropPrefixe
       refsWithANewerCache.add(cache.ref);
     }
   }
+  const kept = caches.filter((cache) => !doomed.has(cache.id));
+  let total = kept.reduce((sum, cache) => sum + cache.size, 0);
+  const priority = (cache) => {
+    if (cache.ref !== MAIN_REF) return 0;
+    return preferMain.some((prefix) => cache.key.startsWith(prefix)) ? 2 : 1;
+  };
+  const evictionOrder = kept.sort(
+    (one, other) =>
+      priority(one) - priority(other) ||
+      (one.lastAccessedAt || one.createdAt).localeCompare(other.lastAccessedAt || other.createdAt) ||
+      one.createdAt.localeCompare(other.createdAt) ||
+      one.id - other.id,
+  );
+  for (const cache of evictionOrder) {
+    if (total <= maxTotalBytes) break;
+    doomed.set(cache.id, { ...cache, why: `least recently used while caches exceed ${maxTotalBytes / GB} GB` });
+    total -= cache.size;
+  }
   return [...doomed.values()];
 }
 
@@ -70,7 +95,7 @@ export function sweep(doomed, remove) {
 }
 
 export function parse(argv, env = process.env) {
-  const options = { dryRun: false, repo: env.GITHUB_REPOSITORY || "", newestOnly: [], mainOnly: [], dropPrefixes: [], help: false };
+  const options = { dryRun: false, repo: env.GITHUB_REPOSITORY || "", newestOnly: [], mainOnly: [], preferMain: [], dropPrefixes: [], maxTotalBytes: Infinity, help: false };
   const valueAfter = (index, what) => {
     const value = argv[index + 1];
     if (!value || value.startsWith("-")) throw new Error(`${argv[index]} takes ${what}`);
@@ -82,8 +107,14 @@ export function parse(argv, env = process.env) {
     else if (word === "--dry-run") options.dryRun = true;
     else if (word === "--repo") options.repo = valueAfter(index++, "<owner/name>");
     else if (word === "--newest-only") options.newestOnly.push(valueAfter(index++, "a key prefix"));
+    else if (word === "--prefer-main") options.preferMain.push(valueAfter(index++, "a key prefix"));
     else if (word === "--main-only") options.mainOnly.push(valueAfter(index++, "a key prefix"));
     else if (word === "--drop-prefix") options.dropPrefixes.push(valueAfter(index++, "a key prefix"));
+    else if (word === "--max-total-gb") {
+      const value = valueAfter(index++, "a positive number of GB");
+      if (!/^\d+(\.\d+)?$/.test(value) || Number(value) <= 0) throw new Error(`--max-total-gb takes a positive number of GB, not ${value}`);
+      options.maxTotalBytes = Number(value) * GB;
+    }
     else throw new Error(`unknown option ${word} (--help)`);
   }
   return options;
@@ -99,7 +130,7 @@ function listCaches(repo) {
     .split("\n")
     .filter(Boolean)
     .map((row) => JSON.parse(row))
-    .map((cache) => ({ id: cache.id, ref: cache.ref, key: cache.key, size: cache.size_in_bytes, createdAt: cache.created_at }));
+    .map((cache) => ({ id: cache.id, ref: cache.ref, key: cache.key, size: cache.size_in_bytes, createdAt: cache.created_at, lastAccessedAt: cache.last_accessed_at }));
 }
 
 function listOpenPulls(repo) {
@@ -117,7 +148,15 @@ function main() {
   }
   if (!options.repo) options.repo = gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).trim();
   const caches = listCaches(options.repo);
-  const doomed = plan({ caches, openPulls: listOpenPulls(options.repo), newestOnly: options.newestOnly, mainOnly: options.mainOnly, dropPrefixes: options.dropPrefixes });
+  const doomed = plan({
+    caches,
+    openPulls: listOpenPulls(options.repo),
+    newestOnly: options.newestOnly,
+    mainOnly: options.mainOnly,
+    preferMain: options.preferMain,
+    dropPrefixes: options.dropPrefixes,
+    maxTotalBytes: options.maxTotalBytes,
+  });
   const total = caches.reduce((sum, cache) => sum + cache.size, 0);
   const sizeOf = (list) => list.reduce((sum, cache) => sum + cache.size, 0);
   for (const cache of doomed) console.log(`${options.dryRun ? "would delete" : "delete"} ${cache.key} (${megabytes(cache.size)}, ${cache.ref}): ${cache.why}`);

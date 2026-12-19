@@ -122,6 +122,7 @@ pub const MAC_ONLY_EVENTS: &[&str] = &[
     "windowClosed",
     "scrollAck",
     "overscroll",
+    "resizeAck",
 ];
 
 pub const APP_OWNED_EVENTS: &[&str] = &["started"];
@@ -165,6 +166,9 @@ pub fn decode_bridge_value(event: &Value) -> Option<EngineEvent> {
             profile,
             tab,
             prompt: typed(event, "prompt")?,
+        },
+        "extensionInstallDismissed" => EngineEvent::ExtensionInstallDismissed {
+            request_id: text(event, "requestId"),
         },
         "extensionInstallFailed" => EngineEvent::ExtensionInstallFailed {
             tab,
@@ -268,9 +272,7 @@ pub fn decode_bridge_value(event: &Value) -> Option<EngineEvent> {
         "continueActivity" => EngineEvent::ContinuedActivity {
             url: Some(text(event, "url")).filter(|url| !url.is_empty())?,
         },
-        "reopen" => EngineEvent::DockReopen {
-            has_visible_windows: flag(event, "visible"),
-        },
+        "reopen" => EngineEvent::DockReopen,
         "openWindow" => EngineEvent::WindowRequested,
         "menuCommand" => EngineEvent::MenuCommand {
             command: text(event, "command"),
@@ -328,6 +330,15 @@ fn shown_title(title: &str, url: &str, loading: bool) -> String {
     }
 }
 
+pub fn is_favicon_link(url: &str) -> bool {
+    const DATA_IMAGE: &str = "data:image/";
+    url.starts_with("https://")
+        || url.starts_with("http://")
+        || url
+            .get(..DATA_IMAGE.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DATA_IMAGE))
+}
+
 fn decode_tab_event(name: &str, tab: EngineTabId, event: &Value) -> Option<EngineEvent> {
     Some(match name {
         "title" => EngineEvent::TitleChanged {
@@ -368,6 +379,24 @@ fn decode_tab_event(name: &str, tab: EngineTabId, event: &Value) -> Option<Engin
                 final_update: flag(event, "final"),
             },
         },
+        "pageMessage" if event["kind"] == "faviconLinks" => {
+            if !flag(event, "main") {
+                return None;
+            }
+            let json = event["json"].as_str()?;
+            if json.len() > 64 * 1024 {
+                return None;
+            }
+            let data: Value = serde_json::from_str(json).ok()?;
+            let url = data["url"].as_str()?;
+            if !url.is_empty() && !is_favicon_link(url) {
+                return None;
+            }
+            EngineEvent::FaviconChanged {
+                tab,
+                url: optional_text(&data, "url"),
+            }
+        }
         "pageMessage" => EngineEvent::PageMessage {
             tab,
             message: PageMessage {
@@ -425,6 +454,13 @@ fn decode_tab_event(name: &str, tab: EngineTabId, event: &Value) -> Option<Engin
                 width: number(event, "width"),
                 height: number(event, "height"),
             },
+        },
+        "resizeAck" => EngineEvent::ResizeAcked {
+            tab,
+            latency_ms: event
+                .get("ms")
+                .and_then(Value::as_f64)
+                .filter(|ms| ms.is_finite() && *ms >= 0.0)?,
         },
         "externalApp" => EngineEvent::ExternalAppRequest {
             tab,
@@ -604,6 +640,33 @@ mod tests {
     }
 
     #[test]
+    fn favicon_link_reports_require_a_primary_frame_and_an_image_address_or_clear() {
+        let report = |main: bool, url: &str| {
+            decode_bridge_value(&json!({
+                "event": "pageMessage", "tab": 1, "kind": "faviconLinks", "main": main,
+                "json": json!({"url": url}).to_string()
+            }))
+        };
+        assert!(report(false, "").is_none());
+        assert!(report(true, "file:///private").is_none());
+        assert!(report(true, "data:TEXT/plain,hello").is_none());
+        assert!(matches!(
+            report(true, ""),
+            Some(EngineEvent::FaviconChanged { url: None, .. })
+        ));
+        for icon in [
+            "https://chat.test/icon.png",
+            "data:image/png;base64,AAAA",
+            "data:ImAgE/PNG;base64,aBcD",
+        ] {
+            assert!(matches!(
+                report(true, icon),
+                Some(EngineEvent::FaviconChanged { url: Some(url), .. }) if url == icon
+            ));
+        }
+    }
+
+    #[test]
     fn tab_events_decode_every_delegate_callback() {
         let cases = [
             (
@@ -686,9 +749,26 @@ mod tests {
                 json!({"event": "willClose", "tab": 9}),
                 EngineEvent::TabWillClose { tab: tab(9) },
             ),
+            (
+                json!({"event": "resizeAck", "tab": 4, "ms": 412.5}),
+                EngineEvent::ResizeAcked {
+                    tab: tab(4),
+                    latency_ms: 412.5,
+                },
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(decoded(input.clone()), Some(expected), "{input}");
+        }
+        for malformed in [
+            json!({"event": "resizeAck", "tab": 4}),
+            json!({"event": "resizeAck", "tab": 4, "ms": null}),
+            json!({"event": "resizeAck", "tab": 4, "ms": "412"}),
+            json!({"event": "resizeAck", "tab": 4, "ms": -1.0}),
+            json!({"event": "resizeAck", "tab": 4, "ms": [1]}),
+            json!({"event": "resizeAck", "ms": 12.0}),
+        ] {
+            assert_eq!(decoded(malformed.clone()), None, "{malformed}");
         }
         assert_eq!(decoded(json!({"event": "title", "title": "no tab"})), None);
         assert_eq!(decoded(json!({"event": "nonsense", "tab": 1})), None);

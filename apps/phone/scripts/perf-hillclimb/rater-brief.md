@@ -45,7 +45,8 @@ How to read the numbers:
   last change, so motion = settle − response. Every input has a motion figure on both platforms, and the transition
   anchors below are for motion; on iPhone a tap has no response or settle, only motion, and motion marked
   "ambiguous" couldn't be told from motion before the tap. An input marked "not settled" was still moving when the
-  next one came. Keystrokes on both platforms are timed from when the app received each one. `held` is how long
+  next one came. Keystrokes on both platforms are timed from when the app received each one, and the Typing echo
+  table times the address field's own change apart from the suggestion rows'. `held` is how long
   the finger was on the screen and `after release` runs from the release to the last change, so a drag's own
   length is kept apart from the motion left running after it.
 - **Time to a usable page** (cold start, warm start, tab switch): the first frame from which the page's own area
@@ -77,9 +78,11 @@ How to read the numbers:
 - **Start times**: Android's `am start -W` TotalTime in ms, and on both platforms the per-input response and settle
   from the launch or resume. Warm start sends the app to the background behind another app and brings the same
   process back.
-- **Host conditions**: `summary.md` names the capture host. A scenario whose note says "host under load" ran while
+- **Host conditions**: `summary.md` names the capture host. Every table has a host column: a row marked
+  "LOADED" (with the reason) ran while
   that host's load was over its core count or its swap was growing, so its timings may be slower than the app is;
-  say so where it matters rather than counting it either way.
+  say so where it matters rather than counting it either way. Otherwise the column says "calm" when a load reading
+  exists, or "not sampled" when no load reading is available. "not sampled" does not establish a calm host.
 - **Resource use**: app CPU over each window as a percentage of one core (with its scope), the idle-baseline window
   for the cost of doing nothing, and memory in MB for the app and its web content processes (on the iPhone
   simulator as phys_footprint, with RSS beside it as a secondary figure that the Mac's memory pressure moves), each

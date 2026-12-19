@@ -1,3 +1,4 @@
+import { clampText, LONGEST_TITLE } from "../../lib/inputLimits.ts";
 import { TAB_ORIGINS, type BrowserTab, type TabOrigin } from "../tabs/tabModels.ts";
 import type { SqlDatabase, SqlValue } from "../../lib/sqlDatabase.ts";
 import { PENDING_CRASH_KEY } from "../../lib/crashReports.ts";
@@ -20,7 +21,7 @@ const tabOf = (row: TabRow): BrowserTab => ({ ...row, origin: originOf(row.origi
 const tabValues = (tab: BrowserTab): SqlValue[] => [
   tab.id,
   tab.url,
-  tab.title,
+  clampText(tab.title, LONGEST_TITLE),
   tab.created,
   tab.lastActive,
   tab.archivedAt,
@@ -84,13 +85,19 @@ export function archivedIdsAmong(db: SqlDatabase, ids: readonly string[]): Set<s
   return found;
 }
 
-export type TabCommit = { clearArchived: boolean; put: readonly BrowserTab[]; remove: readonly string[]; states?: readonly (readonly [string, string | null])[] };
+export type TabCommit = {
+  clearArchived: boolean;
+  put: readonly BrowserTab[];
+  remove: readonly string[];
+  states?: readonly (readonly [string, string | null])[];
+  removedShareKeys?: ReadonlySet<string>;
+};
 
 export function commitTabChanges(db: SqlDatabase, commit: TabCommit): string[] {
   const stored = commit.put.filter((tab) => !tab.isPrivate);
   let cleared: string[] = [];
   const states = commit.states ?? [];
-  if (!commit.clearArchived && !stored.length && !commit.remove.length && !states.length) return cleared;
+  if (!commit.clearArchived && !stored.length && !commit.remove.length && !states.length && !commit.removedShareKeys?.size) return cleared;
   const kept = new Set(stored.map((tab) => tab.id));
   db.transaction(() => {
     if (commit.clearArchived) {
@@ -106,6 +113,9 @@ export function commitTabChanges(db: SqlDatabase, commit: TabCommit): string[] {
     for (const id of commit.remove) {
       db.run("DELETE FROM tabs WHERE id = ?", [id]);
       db.run("DELETE FROM tab_state WHERE id = ?", [id]);
+    }
+    for (const key of commit.removedShareKeys ?? []) {
+      db.run("INSERT OR IGNORE INTO share_add_acknowledgements (key) VALUES (?)", [key]);
     }
     for (const [id, data] of states) {
       if (data === null) db.run("DELETE FROM tab_state WHERE id = ?", [id]);
@@ -168,10 +178,45 @@ export const searchVisits = (db: SqlDatabase, text: string, limit: number) => {
   );
 };
 
-export const deleteVisitsBefore = (db: SqlDatabase, cutoff: number) => db.run("DELETE FROM visits WHERE visitedAt < ?", [cutoff]);
+export type VisitCursor = Pick<Visit, "visitedAt" | "id">;
+
+export function readVisitsBefore(db: SqlDatabase, before: VisitCursor | null, limit: number): Promise<Visit[]> {
+  if (!before) return db.read<Visit>(`SELECT ${VISIT_COLUMNS} FROM visits ORDER BY visitedAt DESC, id DESC LIMIT ?`, [limit]);
+  return db.read<Visit>(
+    `SELECT ${VISIT_COLUMNS} FROM visits WHERE visitedAt <= ? AND (visitedAt < ? OR id < ?) ORDER BY visitedAt DESC, id DESC LIMIT ?`,
+    [before.visitedAt, before.visitedAt, before.id, limit],
+  );
+}
+
+export function deleteVisitsBefore(db: SqlDatabase, cutoff: number): number {
+  db.run("DELETE FROM visits WHERE visitedAt < ?", [cutoff]);
+  return db.first<{ deleted: number }>("SELECT changes() AS deleted")?.deleted ?? 0;
+}
 
 export const deleteVisitsSince = (db: SqlDatabase, since: number | null) =>
   since === null ? db.run("DELETE FROM visits") : db.run("DELETE FROM visits WHERE visitedAt >= ?", [since]);
+
+export const pendingShareAddAcknowledgements = (db: SqlDatabase) =>
+  db.all<{ key: string }>("SELECT key FROM share_add_acknowledgements WHERE acknowledgedAt IS NULL").map((row) => row.key);
+
+export const shareAddAcknowledgement = (db: SqlDatabase, key: string) =>
+  db.first<{ acknowledgedAt: number | null }>("SELECT acknowledgedAt FROM share_add_acknowledgements WHERE key = ?", [key]);
+
+const SHARE_ADD_RECEIPT_LIMIT = 4096;
+const SHARE_ADD_REPLAY_WINDOW_MS = 60_000;
+const SHARE_ADD_RECEIPT_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function recordShareAddAcknowledgement(db: SqlDatabase, key: string, now: number) {
+  db.transaction(() => {
+    db.run("UPDATE share_add_acknowledgements SET acknowledgedAt = ? WHERE key = ? AND acknowledgedAt IS NULL", [now, key]);
+    db.run("DELETE FROM share_add_acknowledgements WHERE acknowledgedAt < ?", [now - SHARE_ADD_RECEIPT_AGE_MS]);
+    db.run(
+      "DELETE FROM share_add_acknowledgements WHERE acknowledgedAt < ? AND key IN " +
+        "(SELECT key FROM share_add_acknowledgements WHERE acknowledgedAt IS NOT NULL ORDER BY acknowledgedAt DESC, rowid DESC LIMIT -1 OFFSET ?)",
+      [now - SHARE_ADD_REPLAY_WINDOW_MS, SHARE_ADD_RECEIPT_LIMIT],
+    );
+  });
+}
 
 export function knownReceivedKeys(db: SqlDatabase, keys: readonly string[]): Set<string> {
   if (!keys.length) return new Set();
@@ -185,6 +230,9 @@ export function deleteVisitsFor(db: SqlDatabase, urls: readonly string[], profil
   if (profileSyncId === null) db.run(`DELETE FROM visits WHERE url IN (${marks}) AND profileSyncId IS NULL`, [...urls]);
   else db.run(`DELETE FROM visits WHERE url IN (${marks}) AND profileSyncId = ?`, [...urls, profileSyncId]);
 }
+
+export const visitProfiles = (db: SqlDatabase, url: string) =>
+  db.all<Pick<Visit, "profileSyncId">>("SELECT DISTINCT profileSyncId FROM visits WHERE url = ?", [url]).map((row) => row.profileSyncId);
 
 export const distinctVisitUrls = (db: SqlDatabase) => db.all<{ url: string }>("SELECT DISTINCT url FROM visits").map((row) => row.url);
 

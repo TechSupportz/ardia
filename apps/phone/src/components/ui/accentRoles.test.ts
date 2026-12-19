@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { luminance } from "../../lib/color.ts";
+import { luminance, mixColors } from "../../lib/color.ts";
 import { lookOf, presetLook, windowTintStops, type PresetSpec, type ProfileLook } from "../../lib/profileLook.ts";
 import { spaceAccentFor } from "./accentRoles.ts";
 import { contrastMinimum, neutralFills, PROFILE_COLORS, type ProfileColor } from "./paletteTokens.ts";
@@ -20,6 +20,11 @@ const customLooks: [string, ProfileLook][] = [
   ["two-scheme theme", lookOf({ color: null, theme: { colors: ["#FFE082", "#FFAB91"], darkColors: ["#4A148C", "#311B92"] } }, presets, "plum")],
 ];
 
+const ADDRESS_GLASS_TINT_SHARE = 0.15;
+
+const addressGlass = (look: ProfileLook, dark: boolean): string[] =>
+  (dark ? ["#000000", "#1C1C1E", "#2C2C2E", "#3A3A3C"] : ["#FFFFFF", "#F2F2F7", "#E5E5EA"]).flatMap((page) => (look.isNeutral ? [page] : [page, mixColors(page, look.tint, ADDRESS_GLASS_TINT_SHARE)]));
+
 const looks: [string, ProfileLook][] = [...presets.map((preset): [string, ProfileLook] => [PROFILE_COLORS[preset.key as ProfileColor].name, presetLook(preset)]), ...customLooks];
 
 for (const [name, look] of looks) {
@@ -32,6 +37,13 @@ for (const [name, look] of looks) {
     test(`${name} in ${scheme}: text on the accent fill reads at ${contrastMinimum.text}:1`, () => {
       const measured = ratio(accent.onSpaceAccent, accent.spaceAccent);
       assert.ok(measured >= contrastMinimum.text, `${accent.onSpaceAccent} on ${accent.spaceAccent} is ${measured.toFixed(2)}:1`);
+    });
+
+    test(`${name} in ${scheme}: the loading line shows at ${contrastMinimum.glyph}:1 on the address glass over any page`, () => {
+      for (const glass of addressGlass(look, dark)) {
+        const measured = ratio(accent.spaceAccentInk, glass);
+        assert.ok(measured >= contrastMinimum.glyph, `${accent.spaceAccentInk} on ${glass} is ${measured.toFixed(2)}:1`);
+      }
     });
 
     for (const [backdrop, fill] of Object.entries(backdrops)) {

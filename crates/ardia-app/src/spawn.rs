@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+pub mod pty;
+
 use std::io::{ErrorKind, Result};
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -14,7 +17,11 @@ const BUSY_WAITS: [Duration; 8] = [
 ];
 
 pub fn spawn(command: &mut Command) -> Result<Child> {
-    retry_busy(|| command.spawn(), std::thread::sleep)
+    spawn_pausing(command, std::thread::sleep)
+}
+
+pub fn spawn_pausing(command: &mut Command, pause: impl FnMut(Duration)) -> Result<Child> {
+    retry_busy(|| command.spawn(), pause)
 }
 
 fn retry_busy<T>(

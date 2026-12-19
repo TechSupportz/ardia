@@ -166,12 +166,6 @@ pub fn watch_menu_picks(me: std::sync::Weak<AppCoordinator>) {
 
     static WATCHING: Once = Once::new();
     WATCHING.call_once(|| unsafe {
-        let center: Option<Retained<AnyObject>> =
-            msg_send![class!(NSNotificationCenter), defaultCenter];
-        let queue: Option<Retained<AnyObject>> = msg_send![class!(NSOperationQueue), mainQueue];
-        let (Some(center), Some(queue)) = (center, queue) else {
-            return;
-        };
         let block = RcBlock::new(move |note: NonNull<AnyObject>| {
             let info: Option<Retained<AnyObject>> = msg_send![note.as_ptr(), userInfo];
             let Some(info) = info else {
@@ -198,17 +192,12 @@ pub fn watch_menu_picks(me: std::sync::Weak<AppCoordinator>) {
                 coordinator.hide_element_menu_picked();
             }
         });
-        let name = NSString::from_str("NSMenuDidSendActionNotification");
-        let nothing: *const AnyObject = std::ptr::null();
-        let observer: Option<Retained<AnyObject>> = msg_send![
-            &*center,
-            addObserverForName: &*name,
-            object: nothing,
-            queue: &*queue,
-            usingBlock: &*block
-        ];
-        std::mem::forget(observer);
-        std::mem::forget(block);
+        crate::note_center::observe_forever(
+            crate::note_center::Center::App,
+            "NSMenuDidSendActionNotification",
+            crate::note_center::Queue::Main,
+            &block,
+        );
     });
 }
 
@@ -378,12 +367,7 @@ mod tests {
         std::sync::Arc<ardia_engine::MockBrowserEngine>,
         ardia_state::TabId,
     ) {
-        use ardia_state::persistence::session::{LoadOptions, SessionData};
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(
             ardia_state::ids::IdGen::with_launch("menu-pick"),
         ));
         let mock = std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());

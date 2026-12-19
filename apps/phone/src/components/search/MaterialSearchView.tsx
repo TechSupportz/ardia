@@ -3,13 +3,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Keyboard, StyleSheet, Text, useWindowDimensions, View, type ViewInstance } from "react-native";
 import Animated, { useAnimatedKeyboard, useAnimatedReaction, useAnimatedScrollHandler, useAnimatedStyle, useDerivedValue, useSharedValue, type SharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { boundedBottomBarSide } from "../../lib/bottomBarSpan";
 import { inlineOffer } from "../../lib/inlineOffer";
 import { trayMaxHeight } from "../../lib/trayMotion";
+import { androidSheetLayout } from "../../lib/sheetFrame";
 import { MaterialSearchBar, type MaterialSearchBarHandle } from "../../platform/completingField";
 import { activateRow, cancelSearch, submitSearch, toggleTrayIncognito } from "../../state/browse/store";
 import { menuOpenedHaptic, trayRowActions, trayRowHoldAction } from "../../state/browse/tabMenus";
 import { rowMenuItems, useRowConfirm } from "./rowConfirm";
-import { useSurface } from "../../state/browse/hooks";
+import { usePageInsecure, useSurface } from "../../state/browse/hooks";
 import { useSearchCompletedFor, useSearchCompletion, useSearchFieldVersion, useSearchFromDockedMenu, useSearchInitialText, useSearchOpen, useSearchRows, useSearchSession, useSearchText, useSearchToneCoverage } from "../../state/search/hooks";
 import { refinedText, type TrayRow } from "../../state/search/omnibox";
 import { searchState, setSearchText, typeSearch } from "../../state/search/store";
@@ -76,7 +78,7 @@ export function useMaterialSheetSearch(searching: boolean): MaterialSheetSearch 
   });
   const voice = useVoice((state) => state.presented);
   const covered = useTrayCovers((state) => state.covers > 0);
-  const barSide = Math.max(insets.left, insets.right) + materialBottomBar.edge + materialBottomBar.pad + (surface === "start" ? 0 : materialSize.touchTarget + materialBottomBar.gap);
+  const barSide = boundedBottomBarSide(width, insets, materialBottomBar.edge) + materialBottomBar.pad + (surface === "start" ? 0 : materialSize.touchTarget + materialBottomBar.gap);
   return { height: sheetHeight, keyboard: keyboard.height, barSide, claimsBack: !voice && !covered, incognito, onBackSwipe: countSearchBackSwipe };
 }
 
@@ -122,6 +124,7 @@ export function MaterialSearchField({ open, dockedMenu = false, spread }: { open
   const fieldWidth = useRef(0);
   const surface = useSurface();
   const tab = useSelectedTab();
+  const tabInsecure = usePageInsecure(tab?.id ?? null, tab?.url ?? null);
   const editingStyle = useAnimatedStyle(() => ({ opacity: spread ? Math.max(0, 2 * spread.value - 1) : 1 }));
   const landingStyle = useAnimatedStyle(() => ({ opacity: spread ? Math.max(0, 1 - 2 * spread.value) : 0 }));
   const openedAt = useRef(Date.now());
@@ -177,7 +180,7 @@ export function MaterialSearchField({ open, dockedMenu = false, spread }: { open
         <Animated.View testID="materialSearchLanding" pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={[styles.landing, landingStyle]}>
           {surface === "browsing" && tab ? (
             <>
-              <MaterialAddressContent address={barAddress(tab)} scheme={scheme} testID="materialSearchLandingHost" />
+              <MaterialAddressContent address={barAddress(tab, tabInsecure)} scheme={scheme} testID="materialSearchLandingHost" />
               <View style={styles.landingAction}><Symbol name="ellipsis" size={20} color={scheme.onSurfaceVariant} /></View>
             </>
           ) : (
@@ -200,6 +203,8 @@ export function MaterialSearchResults({ scrollY }: { scrollY: SharedValue<number
   const { scheme } = useMaterialTheme(incognito);
   const theme = useTheme();
   const { width } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const { docked, compactFrame } = androidSheetLayout(width, insets.left, insets.right);
   const rows = useSearchRows();
   const typed = useSearchText();
   const [menu, setMenu] = useState<{ row: TrayRow; at: Point } | null>(null);
@@ -228,7 +233,7 @@ export function MaterialSearchResults({ scrollY }: { scrollY: SharedValue<number
   return (
     <View testID="materialSearchResults" style={styles.results}>
       <Animated.ScrollView bounces={false} overScrollMode="never" testID="materialSearchRows" onScroll={onScroll} scrollEventThrottle={16} keyboardShouldPersistTaps="handled" keyboardDismissMode="none">
-        <NewTabPins />
+        <NewTabPins availableWidth={docked ? compactFrame.width : undefined} />
         {rows.length ? (
           <View testID="materialSearchGroup" style={[styles.group, styles.segments]}>
             {rows.map((row, index) => (

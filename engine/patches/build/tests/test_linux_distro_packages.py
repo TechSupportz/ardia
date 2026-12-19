@@ -7,7 +7,9 @@ import io
 import json
 import os
 import pathlib
+import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -107,8 +109,42 @@ class DebDependsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'libnew.so.1'):
                 formats.deb_depends(runtime)
 
+    def test_aarch64_glibc_loader_is_recognised(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            runtime = self.runtime(scratch, {'ardia': ['libc.so.6', 'ld-linux-aarch64.so.1', 'libnss3.so']})
+            packages = formats.deb_depends(runtime)
+        self.assertIn('libnss3', packages)
+        self.assertRegex(packages[0], r'^libc6 \(>= 2\.[0-9]+\)$')
+
 
 class PkgbuildTests(unittest.TestCase):
+    def test_nginx_serves_signed_arch_databases_and_versioned_packages(self):
+        nginx = (REPO / 'infra/site/nginx.conf').read_text()
+        routes = re.findall(r'location ~ "\^/arch/(.+?)\$" \{(.*?)\n  \}', nginx, re.S)
+
+        def redirect(path):
+            for pattern, block in routes:
+                match = re.fullmatch(pattern.replace('(?<', '(?P<'), path)
+                if match:
+                    self.assertIn('add_header Cache-Control "no-store" always;', block)
+                    target = re.search(r'return 302 (\S+);', block)[1]
+                    return re.sub(r'\$(\w+)', lambda m: match[m[1]], target)
+
+        for channel, repo in [('stable', 'ardia'), ('nightly', 'ardia-nightly')]:
+            for suffix in ('', '.sig'):
+                for kind in ('db', 'files'):
+                    path = f'{channel}/x86_64/{repo}.{kind}{suffix}'
+                    self.assertEqual(redirect(path), f'https://raw.githubusercontent.com/ardia-browser/ardia/arch-repo/{path}')
+                for version in ('0.2.51', '0.2.51-nightly.12'):
+                    package = f'ardia-bin-{version.replace("-nightly", "nightly")}-1-x86_64.pkg.tar.zst{suffix}'
+                    target = f'https://github.com/ardia-browser/ardia/releases/download/v{version}/{package}'
+                    if channel == 'stable' and 'nightly' in version:
+                        target = None
+                    self.assertEqual(redirect(f'{channel}/x86_64/{package}'), target)
+        for path in ('nightly/x86_64/ardia.db', 'stable/x86_64/ardia-nightly.files', 'stable/aarch64/ardia.db',
+                     'stable/x86_64/ardia.db.extra', 'nightly/x86_64/ardia-bin-0.2.51nightly-1-x86_64.pkg.tar.zst'):
+            self.assertIsNone(redirect(path), path)
+
     def test_committed_srcinfo_matches_the_pkgbuild(self):
         result = run(ARCH / 'update-pkgbuild.sh', '--check')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -160,6 +196,24 @@ class PkgbuildTests(unittest.TestCase):
         self.assertEqual(run(ARCH / 'update-pkgbuild.sh', '0.2', '--sha256', DIGEST).returncode, 1)
         self.assertEqual(run(ARCH / 'update-pkgbuild.sh', '0.2.48', '--sha256', 'SKIP').returncode, 1)
         self.assertEqual(run(ARCH / 'update-pkgbuild.sh', '0.2.48').returncode, 1)
+        self.assertEqual(run(ARCH / 'update-pkgbuild.sh', '0.2.48', '--sha256', DIGEST, '--arm64-sha256', 'SKIP').returncode, 1)
+
+    def test_multiarch_pkgbuild_pins_x86_64_and_aarch64(self):
+        arm64_digest = 'cd' * 32
+        with tempfile.TemporaryDirectory() as scratch:
+            result = run(ARCH / 'update-pkgbuild.sh', '0.2.48', '--sha256', DIGEST, '--arm64-sha256', arm64_digest, '--out', scratch)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pkgbuild = (pathlib.Path(scratch) / 'PKGBUILD').read_text()
+            srcinfo = (pathlib.Path(scratch) / '.SRCINFO').read_text()
+            self.assertIn("arch=('x86_64' 'aarch64')\n", pkgbuild)
+            self.assertIn(f"sha256sums_x86_64=('{DIGEST}')\n", pkgbuild)
+            self.assertIn(f"sha256sums_aarch64=('{arm64_digest}')\n", pkgbuild)
+            self.assertIn('\tarch = x86_64\n\tarch = aarch64\n', srcinfo)
+            self.assertIn('Ardia-0.2.48-linux-arm64.tar.xz\n', srcinfo)
+            self.assertIn(f'\tsha256sums_aarch64 = {arm64_digest}\n', srcinfo)
+            if shutil.which('makepkg'):
+                printed = subprocess.run(['makepkg', '--printsrcinfo'], cwd=scratch, capture_output=True, text=True)
+                self.assertEqual(printed.stdout, srcinfo)
 
 
 class RpmTests(unittest.TestCase):
@@ -217,6 +271,10 @@ class RpmTests(unittest.TestCase):
         self.assertLess(postun.index('if [ "$1" = 0 ]; then'), postun.index('rm -f /etc/apparmor.d/ardia'))
         self.assertNotIn('#!', spec)
 
+    def test_arm64_rpm_spec_uses_aarch64(self):
+        spec = formats.rpm_spec('0.2.48', [], pathlib.Path('/tmp/tree'), self.DATE, cpu='arm64')
+        self.assertIn('BuildArch: aarch64\n', spec)
+
     def test_the_policy_leaves_updates_to_rpm(self):
         policy = (LINUX / 'dev.ardia.linux.policy').read_text()
         kept = formats.without_update_action(policy)
@@ -237,6 +295,7 @@ class RpmTests(unittest.TestCase):
                 shutil.copyfile(ELF, runtime / name)
                 (runtime / name).chmod(0o755)
             (runtime / 'ardia-launch').write_text('#!/usr/bin/env bash\n')
+            shutil.copyfile(ELF, runtime / formats.APP_LIBRARY_NAME)
             (root / 'share/applications').mkdir(parents=True)
             for name, entry in formats.desktop_entries().items():
                 (root / 'share/applications' / name).write_text(entry)
@@ -246,7 +305,9 @@ class RpmTests(unittest.TestCase):
             shutil.copyfile(LINUX / 'dev.ardia.linux.policy', root / 'share/polkit-1/actions/dev.ardia.linux.policy')
             (root / 'share/apparmor.d').mkdir(parents=True)
             shutil.copyfile(LINUX / 'ardia.apparmor', root / 'share/apparmor.d/ardia')
-            built = formats.build_rpm(root, pathlib.Path(scratch) / 'ardia.rpm', '0.2.48-nightly.1', 'w1.gzdio')
+            cpu = 'arm64' if platform.machine() in ('arm64', 'aarch64') else 'x64'
+            built = formats.build_rpm(root, pathlib.Path(scratch) / 'ardia.rpm', '0.2.48-nightly.1', 'w1.gzdio', cpu=cpu)
+            self.assertEqual(run('rpm', '-qp', '--qf', '%{ARCH}', built).stdout, formats.RPM_ARCH[cpu])
             requires = run('rpm', '-qpR', built).stdout
             listing = run('rpm', '-qplv', built).stdout
             configs = run('rpm', '-qpc', built).stdout
@@ -255,6 +316,7 @@ class RpmTests(unittest.TestCase):
         self.assertIn('libsecret-1.so.0()(64bit)', requires)
         self.assertRegex(listing, r'-rwsr-xr-x\s+1 root\s+root .* /usr/lib/ardia/chrome-sandbox\n')
         self.assertRegex(listing, r'/usr/bin/ardia -> \.\./lib/ardia/ardia-launch\n')
+        self.assertRegex(listing, r'-rw-r--r--\s+1 root\s+root .* /usr/lib/ardia/package-manager\n')
         self.assertNotRegex(listing, r'(?m)^\S+\s+\d+ (?!root\s+root)')
         for name in formats.desktop_entries():
             self.assertRegex(listing, rf'-rw-r--r--\s+1 root\s+root .* /usr/share/applications/{re.escape(name)}\n')
@@ -282,7 +344,7 @@ class RpmRepositoryTests(unittest.TestCase):
         self.assertEqual(sorted(formats.RPM_REPO_FILES.values()), ['ardia-zypper.repo', 'ardia.repo'])
         for name in formats.RPM_REPO_FILES.values():
             repository = self.repository(name)
-            self.assertEqual(repository['baseurl'], 'https://ardia.dev/rpm/stable/', name)
+            self.assertEqual(repository['baseurl'], 'https://ardia.dev/rpm/stable/$basearch/', name)
             self.assertEqual(repository['gpgkey'], 'https://ardia.dev/rpm/ardia.asc', name)
             for option in ('enabled', 'gpgcheck', 'repo_gpgcheck'):
                 self.assertEqual(repository[option], '1', f'{name} {option}')
@@ -402,6 +464,75 @@ class RpmRepositoryTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in keys.iterdir()), ['first.asc'])
 
 
+class PackageManagerMarkerTests(unittest.TestCase):
+    def staged_root(self, scratch, app=True):
+        root = pathlib.Path(scratch) / 'ardia'
+        runtime = root / 'lib/ardia'
+        runtime.mkdir(parents=True)
+        if app:
+            (runtime / formats.APP_LIBRARY_NAME).write_bytes(b'\x7fELF')
+        (root / 'share/applications').mkdir(parents=True)
+        for name, entry in formats.desktop_entries().items():
+            (root / 'share/applications' / name).write_text(entry)
+        (root / 'share/polkit-1/actions').mkdir(parents=True)
+        shutil.copyfile(LINUX / 'dev.ardia.linux.policy', root / 'share/polkit-1/actions/dev.ardia.linux.policy')
+        (root / 'share/apparmor.d').mkdir(parents=True)
+        shutil.copyfile(LINUX / 'ardia.apparmor', root / 'share/apparmor.d/ardia')
+        return root
+
+    def test_the_rpm_tree_tells_the_app_rpm_installed_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = pathlib.Path(scratch) / 'tree'
+            formats.stage_rpm_tree(self.staged_root(scratch), tree, '0.2.48')
+            marker = tree / 'usr/lib/ardia/package-manager'
+            self.assertEqual(marker.read_text(), 'rpm\n')
+            self.assertEqual(marker.stat().st_mode & 0o777, 0o644)
+
+    def test_an_rpm_tree_without_the_app_fails_instead_of_shipping_unmarked(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            with self.assertRaisesRegex(ValueError, 'has no libardia_app.so to mark as installed by rpm'):
+                formats.stage_rpm_tree(self.staged_root(scratch, app=False), pathlib.Path(scratch) / 'tree', '0.2.48')
+
+    def test_the_flatpak_build_tells_the_app_flatpak_installed_it_and_fails_without_the_app(self):
+        ardia = formats.flatpak_manifest(FlatpakTests.SOURCE)['modules'][1]
+        [command] = [line for line in ardia['build-commands'] if formats.PACKAGE_MANAGER_MARKER in line]
+        with tempfile.TemporaryDirectory() as scratch:
+            app = pathlib.Path(scratch) / 'app'
+            local = command.replace('/app/', shlex.quote(str(app)) + '/')
+            (app / 'lib/ardia').mkdir(parents=True)
+            self.assertNotEqual(subprocess.run(['sh', '-ec', local]).returncode, 0)
+            self.assertFalse((app / 'lib/ardia/package-manager').exists())
+            (app / 'lib/ardia' / formats.APP_LIBRARY_NAME).write_bytes(b'\x7fELF')
+            self.assertEqual(subprocess.run(['sh', '-ec', local]).returncode, 0)
+            self.assertEqual((app / 'lib/ardia/package-manager').read_text(), 'flatpak\n')
+
+    def test_only_the_release_bundle_is_marked_and_the_flathub_manifest_is_left_unmarked(self):
+        def marker_lines(manifest):
+            return [line for line in manifest['modules'][1]['build-commands'] if formats.PACKAGE_MANAGER_MARKER in line]
+        self.assertIn(' echo flatpak > ', marker_lines(formats.flatpak_manifest(FlatpakTests.SOURCE))[0])
+        self.assertEqual(marker_lines(formats.flatpak_manifest(FlatpakTests.SOURCE, bundle=False)), [])
+        with tempfile.TemporaryDirectory() as scratch:
+            result = run(sys.executable, LINUX / 'linux_formats.py', 'flathub', '--version', '0.2.49', '--sha256', DIGEST, '--out', scratch)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads((pathlib.Path(scratch) / 'dev.ardia.Ardia.json').read_text())
+        self.assertEqual(marker_lines(manifest), [])
+
+    def test_the_arch_package_writes_the_same_marker_the_formats_write(self):
+        line = f"""  printf '%s\\n' {formats.package_manager_line('pacman')} > "$pkgdir/usr/lib/ardia/{formats.PACKAGE_MANAGER_MARKER}"\n"""
+        self.assertIn(line, (ARCH / 'PKGBUILD').read_text())
+
+    def test_the_app_reads_the_marker_the_packages_write(self):
+        reader = (REPO / 'crates/ardia-app/src/linux_update_kind.rs').read_text()
+        self.assertIn(f'pub const MARKER_NAME: &str = "{formats.PACKAGE_MANAGER_MARKER}";', reader)
+        for manager in formats.PACKAGE_MANAGERS:
+            self.assertIn(f'"{manager}" => ', reader)
+
+    def test_only_managers_ardia_packages_for_are_written(self):
+        for manager in ('dpkg', '', 'pacman; rm -rf /', None):
+            with self.assertRaisesRegex(ValueError, 'no package manager named'):
+                formats.package_manager_line(manager)
+
+
 class FlatpakTests(unittest.TestCase):
     SOURCE = {'url': 'https://github.com/ardia-browser/ardia/releases/download/v0.2.48/Ardia-0.2.48-linux-x64.tar.xz', 'sha256': DIGEST}
 
@@ -476,7 +607,8 @@ class FlatpakTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             folder = pathlib.Path(scratch)
             manifest = json.loads((folder / 'dev.ardia.Ardia.json').read_text())
-            self.assertEqual(sorted(path.name for path in folder.iterdir()), ['cobalt.ini', 'dev.ardia.Ardia.json', 'dev.ardia.Ardia.metainfo.xml', 'flathub.json'])
+            self.assertEqual(sorted(path.name for path in folder.iterdir()), [
+                'cobalt.ini', 'dev.ardia.Ardia.json', 'dev.ardia.Ardia.metainfo.xml', 'flathub.json', 'zypak-bus-wait.patch'])
             self.assertEqual(json.loads((folder / 'flathub.json').read_text()), {'only-arches': ['x86_64']})
             images = [image.text for image in ElementTree.parse(folder / 'dev.ardia.Ardia.metainfo.xml').getroot().iter('image')]
         self.assertEqual(manifest['modules'][1]['sources'][0], {
@@ -484,6 +616,14 @@ class FlatpakTests(unittest.TestCase):
             'url': 'https://github.com/ardia-browser/ardia/releases/download/v0.2.48-nightly.1/Ardia-0.2.48-nightly.1-linux-x64.tar.xz',
             'x-checker-data': formats.RELEASE_CHECKER})
         self.assertTrue(images and all(image.startswith('https://raw.githubusercontent.com/ardia-browser/ardia/v0.2.48-nightly.1/') for image in images), images)
+        with tempfile.TemporaryDirectory() as scratch:
+            arm64 = run(sys.executable, LINUX / 'linux_formats.py', 'flathub', '--version', '0.2.48', '--sha256', DIGEST, '--cpu', 'arm64', '--out', scratch)
+            self.assertEqual(arm64.returncode, 0, arm64.stderr)
+            self.assertEqual(json.loads((pathlib.Path(scratch) / 'flathub.json').read_text()), {'only-arches': ['aarch64']})
+            arm64_manifest = json.loads((pathlib.Path(scratch) / 'dev.ardia.Ardia.json').read_text())
+        self.assertIn('linux-arm64.tar.xz', arm64_manifest['modules'][1]['sources'][0]['x-checker-data']['url-query'])
+        self.assertEqual(arm64_manifest['modules'][1]['sources'][0]['url'],
+                         'https://github.com/ardia-browser/ardia/releases/download/v0.2.48/Ardia-0.2.48-linux-arm64.tar.xz')
         self.assertNotEqual(run(sys.executable, LINUX / 'linux_formats.py', 'flathub', '--version', '0.2', '--sha256', DIGEST, '--out', '/tmp/x').returncode, 0)
         with tempfile.TemporaryDirectory() as scratch:
             commit = 'c' * 40

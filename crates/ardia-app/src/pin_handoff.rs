@@ -6,6 +6,7 @@ use ardia_state::pin_handoff::{CAPTURE_DEADLINE, HandoffRequest, PAINT_DEADLINE,
 use ardia_state::{Action, BrowserState, TabId, WindowId};
 use ardia_ui::host_data::HostTopics;
 use base64::Engine as _;
+use futures::channel::oneshot;
 use gpui::{Image, ImageFormat};
 use serde_json::{Value, json};
 
@@ -88,6 +89,7 @@ impl AppCoordinator {
     ) {
         if !self.still_current(&request, &begun) {
             self.bridge.lock().pin_handoffs.settle(&request);
+            self.pin_moved();
             return;
         }
         if let Some(picture) = picture {
@@ -143,6 +145,25 @@ impl AppCoordinator {
             .unbridge(&request.source, &request.copy);
         if unbridged {
             self.signal.emit(HostTopics::PAGE);
+        }
+        self.pin_moved();
+    }
+
+    pub(crate) fn pin_moving(&self, tab: &TabId) -> Option<oneshot::Receiver<()>> {
+        let state = self.store.snapshot();
+        let mut bridge = self.bridge.lock();
+        if !bridge.pin_handoffs.is_moving(&state, tab) {
+            return None;
+        }
+        let (moved, waiting) = oneshot::channel();
+        bridge.pin_moves.push(moved);
+        Some(waiting)
+    }
+
+    fn pin_moved(&self) {
+        let waiting = std::mem::take(&mut self.bridge.lock().pin_moves);
+        for moved in waiting {
+            let _ = moved.send(());
         }
     }
 

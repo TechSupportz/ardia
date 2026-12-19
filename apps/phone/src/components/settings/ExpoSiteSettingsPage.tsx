@@ -6,7 +6,7 @@ import { bottomBarCollapses } from "../../lib/barCollapse";
 import { permissionSummary, PERMISSION_NAMES, sortedPermissions } from "../../lib/sitePermissionNames";
 import { setBlockingCategory, setCollapsesBottomBar, setDefaultNightShade, setSwipeNavigation, useBlocking, useEngines } from "../../state/settings/actions";
 import { usePreferences } from "../../state/settings/hooks";
-import { settingsRouteKey } from "../../state/settings/nav";
+import { settingsRouteKey, type SettingsRoute } from "../../state/settings/nav";
 import { formatNumber } from "../../state/settings/settingsRules";
 import { refreshSitePermissions, revokeSiteAccess, useSitePermissions } from "../../state/settings/sitePermissions";
 import type { SitePermissionGrant } from "../../platform/pages";
@@ -20,6 +20,15 @@ const FILL = Number.MAX_SAFE_INTEGER;
 
 export function ExpoSiteSettingsPage() {
   const opened = useContext(SettingsPageOpenedContext);
+  return (
+    <Form modifiers={modifierList(navigationTitle("Site Settings"), navigationBarTitleDisplayMode("inline"), tint(PlatformColor("systemBlue")), settingsChrome(), neverBounces(), contentMargins({ edges: "top", length: settingsLayout.expoListTop }))}>
+      <ExpoSiteSettingsSections />
+      {opened ? <AllowedSites /> : null}
+    </Form>
+  );
+}
+
+function ExpoSiteSettingsSections() {
   const design = useDesign();
   const state = useBlocking((s) => s.state);
   const nightShade = useEngines((s) => s.nightShade);
@@ -28,7 +37,7 @@ export function ExpoSiteSettingsPage() {
   const enabledLists = state?.lists.filter((list) => list.isEnabled).length ?? 0;
   const trusted = state?.exemptHosts.length ?? 0;
   return (
-    <Form modifiers={modifierList(navigationTitle("Site settings"), navigationBarTitleDisplayMode("inline"), tint(PlatformColor("systemBlue")), settingsChrome(), neverBounces(), contentMargins({ edges: "top", length: settingsLayout.expoListTop }))}>
+    <>
       <Section title="Content blocking">
         <Toggle isOn={state?.blocksAds ?? true} onIsOnChange={(on) => setBlockingCategory("ads", on)} modifiers={modifierList(settingsSwitchStyle())}>
           <ExpoRowText title="Block ads" />
@@ -39,16 +48,8 @@ export function ExpoSiteSettingsPage() {
         <Toggle isOn={state?.hidesCookieBanners ?? true} onIsOnChange={(on) => setBlockingCategory("cookieBanners", on)} modifiers={modifierList(settingsSwitchStyle())}>
           <ExpoRowText title="Block cookie banners" />
         </Toggle>
-        <NavigationLink value={settingsRouteKey({ page: "filterLists" })}>
-          <LabeledContent label={<ExpoRowText title="Filter lists" />}>
-            <Text>{formatNumber(enabledLists)}</Text>
-          </LabeledContent>
-        </NavigationLink>
-        <NavigationLink value={settingsRouteKey({ page: "trustedSites" })}>
-          <LabeledContent label={<ExpoRowText title="Trusted sites" />}>
-            <Text>{trusted ? formatNumber(trusted) : "None"}</Text>
-          </LabeledContent>
-        </NavigationLink>
+        <RouteRow route={{ page: "filterLists" }} title="Filter lists" value={formatNumber(enabledLists)} />
+        <RouteRow route={{ page: "trustedSites" }} title="Trusted sites" value={trusted ? formatNumber(trusted) : "None"} />
       </Section>
       <Section title="Browsing">
         <Picker label={<ExpoRowText title="Night Shade" />} selection={nightShade} onSelectionChange={setDefaultNightShade} modifiers={[pickerStyle("menu"), tint("secondary")]}>
@@ -69,8 +70,17 @@ export function ExpoSiteSettingsPage() {
           <ExpoRowText title="Collapse bottom bar" />
         </Toggle>
       </Section>
-      {opened ? <AllowedSites /> : null}
-    </Form>
+    </>
+  );
+}
+
+function RouteRow({ route, title, value }: { route: SettingsRoute; title: string; value: string }) {
+  return (
+    <NavigationLink value={settingsRouteKey(route)}>
+      <LabeledContent label={<ExpoRowText title={title} />}>
+        <Text>{value}</Text>
+      </LabeledContent>
+    </NavigationLink>
   );
 }
 

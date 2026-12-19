@@ -123,6 +123,10 @@ unsafe extern "C" fn native_notice(_context: *mut c_void, json: *const c_char) {
     }
 }
 
+pub(crate) fn clipboard_write_args(text: &str) -> String {
+    json!({ "op": "writeClipboardText", "text": text }).to_string()
+}
+
 pub(crate) fn place_args(view: u64, placement: &NativeViewFrame, seq: u64) -> String {
     json!({
         "view": view.to_string(),
@@ -179,6 +183,23 @@ unsafe extern "C" fn run_display_dispatch(_context: *mut c_void) {
 }
 
 unsafe extern "C" fn ignore_reply(_context: *mut c_void, _json: *const c_char) {}
+
+pub(crate) fn clipboard_write_refusal(json: &str) -> Option<String> {
+    serde_json::from_str::<Value>(json)
+        .ok()?
+        .get("error")
+        .map(Value::to_string)
+}
+
+unsafe extern "C" fn clipboard_written(_context: *mut c_void, json: *const c_char) {
+    if json.is_null() {
+        return;
+    }
+    let json = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+    if let Some(error) = clipboard_write_refusal(&json) {
+        log::warn!("the engine did not put the app's copy on the clipboard: {error}");
+    }
+}
 
 fn context(id: u64) -> *mut c_void {
     id as usize as *mut c_void
@@ -531,6 +552,18 @@ impl HostLoop for TableLoop {
         self.call_host("page.attached", &args.to_string(), window, ignore_reply);
     }
 
+    fn write_clipboard_text(&self, text: String) {
+        if self.wayland_display.is_none() {
+            return;
+        }
+        self.call_host(
+            "engine.op",
+            &clipboard_write_args(&text),
+            0,
+            clipboard_written,
+        );
+    }
+
     fn window_closing(&self, window: u64) {
         let Some(detach_window) = self.detach_window else {
             return;
@@ -545,6 +578,23 @@ impl HostLoop for TableLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_on_a_shared_display_asks_the_engine_to_write_its_clipboard() {
+        let args: Value =
+            serde_json::from_str(&clipboard_write_args("a\u{0}b \"quoted\"\nline")).unwrap();
+        assert_eq!(
+            args,
+            json!({ "op": "writeClipboardText", "text": "a\u{0}b \"quoted\"\nline" })
+        );
+        assert!(!clipboard_write_args("a\u{0}b").contains('\u{0}'));
+        assert_eq!(clipboard_write_refusal(r#"{"ok":true}"#), None);
+        assert_eq!(
+            clipboard_write_refusal(r#"{"error":"unsupported"}"#).as_deref(),
+            Some("\"unsupported\"")
+        );
+        assert_eq!(clipboard_write_refusal("garbage"), None);
+    }
 
     #[test]
     fn engine_notices_name_a_page_and_what_happened_to_it() {

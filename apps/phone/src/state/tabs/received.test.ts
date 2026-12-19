@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { historyCuts, receiveTabs, withoutOwnTabs, type IncomingTab } from "./received.ts";
+import { addSharedTab, historyCuts, receiveTabs, withoutOwnTabs, type IncomingTab } from "./received.ts";
 import { emptyTabs, openTab } from "./tabsState.ts";
 
 const incoming = (key: string, url: string, sentAt: number): IncomingTab => ({ key, url, title: `Sent ${key}`, fromDevice: "Mac Studio", sentAt, profileSyncId: "work" });
@@ -45,4 +45,18 @@ test("a received tab this phone sent itself is set aside, and every tab is kept 
   const tabs = [{ key: "a", fromDeviceId: "phone-1" }, { key: "b", fromDeviceId: "mac-1" }, { key: "c" }];
   assert.deepEqual(withoutOwnTabs(tabs, "phone-1"), { kept: [tabs[1], tabs[2]], own: [tabs[0]] });
   assert.deepEqual(withoutOwnTabs(tabs, null), { kept: tabs, own: [] });
+});
+
+test("a page added from the share sheet lands in its Space behind the front tab, once", () => {
+  const start = openTab(emptyTabs(), { url: "https://front.example/", origin: "typed", isPrivate: false }, 1, "front").change.data;
+  const shared = { key: "share-1", url: "https://lisbon.example/", title: "Lisbon", profileSyncId: "work" };
+  const made = addSharedTab(start, shared, new Set(), 5, "s1");
+  assert.ok(made);
+  assert.equal(made.change.data.selectedId, "front");
+  assert.equal(made.tab.origin, "share");
+  assert.equal(made.tab.profileSyncId, "work");
+  assert.equal(made.tab.receivedKey, "share-1");
+  assert.equal(addSharedTab(made.change.data, shared, new Set(), 6, "s2"), null);
+  assert.equal(addSharedTab(start, shared, new Set(["share-1"]), 6, "s3"), null);
+  assert.equal(addSharedTab(start, { ...shared, key: "share-2", url: "javascript:alert(1)" }, new Set(), 6, "s4"), null);
 });

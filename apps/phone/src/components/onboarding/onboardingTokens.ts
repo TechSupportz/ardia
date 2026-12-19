@@ -1,6 +1,6 @@
 import { Easing } from "react-native-reanimated";
 import { departBezier, easeOutBezier, font, motionAliases, shape, space, tabsMotion } from "../ui";
-import type { Motion } from "../ui/motion";
+import { fadeMotion, type Motion } from "../ui/motion";
 
 type Curve = readonly [number, number, number, number];
 
@@ -57,7 +57,7 @@ export const onboardingMotion = {
   step: motionAliases.onboardingStep,
   stepReduced: motionAliases.onboardingStepReduced,
   rise: timing(360, onboardingCurves.rise),
-  riseReduced: timing(300, onboardingCurves.easeOut),
+  riseReduced: fadeMotion(300, Easing.bezier(...onboardingCurves.easeOut)),
   connectRise: tabsMotion.sheetRise,
   welcomeTilt: { fromDegrees: -18, travelDegrees: 12, reducedDegrees: -6, fromScale: 0.7, wordsRise: 16 },
 } as const;

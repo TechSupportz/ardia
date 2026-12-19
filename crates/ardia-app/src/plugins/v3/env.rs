@@ -2,7 +2,7 @@ use std::any::Any;
 use std::sync::{Arc, Weak};
 
 use ardia_state::windows::{Toast, ToastKind};
-use ardia_state::{Action, BrowserState, TabId};
+use ardia_state::{Action, BrowserState, ProfileId, TabId};
 use serde_json::{Value, json};
 
 use ardia_ui::UiHost as _;
@@ -12,6 +12,14 @@ use crate::coordinator::AppCoordinator;
 pub type Done = Box<dyn FnOnce(Result<Value, String>) + Send>;
 pub type Guard = Box<dyn Any + Send>;
 pub type Watcher = Box<dyn Fn(Arc<BrowserState>) + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub struct StateUpdate {
+    pub state: Arc<BrowserState>,
+    pub history_deleted_profiles: Vec<ProfileId>,
+}
+
+pub type UpdateWatcher = Box<dyn Fn(StateUpdate) + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DevtoolsOp {
@@ -39,13 +47,42 @@ pub trait V3Env: Send + Sync {
 
     fn watch(&self, changed: Watcher) -> Option<Guard>;
 
+    fn watch_updates(&self, changed: UpdateWatcher) -> Option<Guard> {
+        self.watch(Box::new(move |state| {
+            changed(StateUpdate {
+                state,
+                history_deleted_profiles: Vec::new(),
+            });
+        }))
+    }
+
     fn dispatch(&self, action: Action) -> Result<Option<TabId>, String>;
+
+    fn dispatch_outcome(&self, action: Action) -> Result<ardia_state::actions::Outcome, String> {
+        self.dispatch(action)
+            .map(|tab| ardia_state::actions::Outcome {
+                tab,
+                ..Default::default()
+            })
+    }
 
     fn control(&self, method: &str, params: Value, done: Done);
 
     fn devtools(&self, op: DevtoolsOp, done: Done);
 
     fn changed(&self);
+
+    fn restore_migrated_control(&self) -> Result<(), String> {
+        Err("Command Line control is unavailable".into())
+    }
+
+    fn turn_on_control(&self) -> Result<(), String> {
+        Err("Command Line control is unavailable".into())
+    }
+
+    fn theme_stale(&self) {}
+
+    fn official_updated(&self, _name: &str) {}
 
     fn toast(&self, title: &str, message: &str);
 
@@ -55,10 +92,6 @@ pub trait V3Env: Send + Sync {
 
     fn extension_profiles(&self) -> Vec<String> {
         Vec::new()
-    }
-
-    fn engine_wait(&self) -> std::time::Duration {
-        super::lane::ENGINE_WAIT
     }
 
     fn theme_overlay(&self, _overlay: Option<ardia_theme::plugin_overlay::Overlay>) {}
@@ -245,11 +278,51 @@ impl V3Env for CoordinatorV3Env {
         })
     }
 
+    fn watch_updates(&self, changed: UpdateWatcher) -> Option<Guard> {
+        self.with(|c| {
+            let topics = ardia_state::Topics::PROFILES
+                | ardia_state::Topics::WINDOWS
+                | ardia_state::Topics::TABS
+                | ardia_state::Topics::GROUPS
+                | ardia_state::Topics::SPLITS
+                | ardia_state::Topics::CLOSED
+                | ardia_state::Topics::SETTINGS
+                | ardia_state::Topics::FOCUS
+                | ardia_state::Topics::PINS
+                | ardia_state::Topics::DOWNLOADS
+                | ardia_state::Topics::HISTORY
+                | ardia_state::Topics::BOOKMARKS
+                | ardia_state::Topics::LIVE
+                | ardia_state::Topics::CHROME;
+            let subscription =
+                c.store()
+                    .subscribe(ardia_state::Interest::Topics(topics), move |update| {
+                        changed(StateUpdate {
+                            state: Arc::clone(&update.state),
+                            history_deleted_profiles: update
+                                .changes
+                                .history_deleted_profiles
+                                .clone(),
+                        });
+                    });
+            Box::new(subscription) as Guard
+        })
+    }
+
     fn dispatch(&self, action: Action) -> Result<Option<TabId>, String> {
         self.with(|c| {
             c.store()
                 .dispatch(action)
                 .map(|outcome| outcome.tab)
+                .map_err(|error| error.to_string())
+        })
+        .unwrap_or_else(|| Err("Ardia is closing".into()))
+    }
+
+    fn dispatch_outcome(&self, action: Action) -> Result<ardia_state::actions::Outcome, String> {
+        self.with(|c| {
+            c.store()
+                .dispatch(action)
                 .map_err(|error| error.to_string())
         })
         .unwrap_or_else(|| Err("Ardia is closing".into()))
@@ -338,11 +411,50 @@ impl V3Env for CoordinatorV3Env {
         });
     }
 
+    fn restore_migrated_control(&self) -> Result<(), String> {
+        self.with(|c| c.restore_migrated_control())
+            .unwrap_or_else(|| Err("Ardia is closing".into()))
+    }
+
+    fn turn_on_control(&self) -> Result<(), String> {
+        self.with(|c| {
+            let on = ardia_state::settings::SettingsPatch::new()
+                .set(crate::program_control::CONTROL_KEY, true);
+            c.store()
+                .dispatch_if(
+                    Action::UpdateSettings {
+                        patch: on,
+                        from_sync: false,
+                    },
+                    |state| !state.settings.cli_control,
+                )
+                .map_err(|problem| problem.to_string())?;
+            c.restore_migrated_control()
+        })
+        .unwrap_or_else(|| Err("Ardia is closing".into()))
+    }
+
     fn changed(&self) {
         self.with(|c| {
             c.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
             c.wake();
         });
+    }
+
+    fn theme_stale(&self) {
+        self.with(|c| c.theme_stale());
+    }
+
+    fn official_updated(&self, name: &str) {
+        if name == super::CONTROL_PLUGIN {
+            self.with(|c| {
+                c.post(|c| {
+                    if c.program_control_on() {
+                        c.sync_control_server();
+                    }
+                })
+            });
+        }
     }
 
     fn engine_call(&self, profile: &str, service: &str, args: Value, done: Done) {
@@ -354,7 +466,18 @@ impl V3Env for CoordinatorV3Env {
             let Some(engine) = c.engine() else {
                 return done(Err(NO_ENGINE.into()));
             };
-            let reply = engine.call_service(&service, &profile, &args.to_string());
+            let state = c.store().snapshot();
+            let directory = state
+                .profile_order
+                .iter()
+                .filter(|id| !id.is_incognito() && state.profiles.contains_key(*id))
+                .filter(|id| c.engine_profile(id).is_some())
+                .find(|id| crate::reconcile::canonical_profile_folder(&state, id) == profile)
+                .and_then(|id| c.service_profile_dir(id));
+            let Some(directory) = directory else {
+                return done(Err("the extension's profile is no longer loaded".into()));
+            };
+            let reply = engine.call_service(&service, &directory, &args.to_string());
             c.spawn(async move { done(reply.await.map_err(|error| error.to_string())) });
         });
     }
@@ -378,8 +501,9 @@ impl V3Env for CoordinatorV3Env {
 
     fn theme_overlay(&self, overlay: Option<ardia_theme::plugin_overlay::Overlay>) {
         if ardia_theme::plugin_overlay::set_overlay(overlay) {
-            super::window_opened();
+            crate::config_theme::publish_font_and_symbols();
             self.with(|c| {
+                c.theme_stale();
                 c.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
                 c.wake();
             });
@@ -446,157 +570,5 @@ impl V3Env for CoordinatorV3Env {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ardia_state::tabs::Tab;
-    use ardia_state::{ProfileId, WindowId};
-
-    fn tab(profile: ProfileId, url: &str) -> Tab {
-        Tab::new(TabId::new("t1"), WindowId::new("w1"), profile, url, 0)
-    }
-
-    #[test]
-    fn an_engine_that_does_not_confirm_a_file_free_session_has_it_closed() {
-        for reply in [
-            json!({ "session": 7, "targetId": "t" }),
-            json!({ "session": 7, "targetId": "t", "localFiles": true }),
-            json!({ "session": 7, "targetId": "t", "localFiles": "false" }),
-            json!({ "session": 7, "targetId": "t", "localFiles": false }),
-            json!({ "session": 7, "targetId": "t", "localFiles": false, "visibleUrl": "https://example.com/" }),
-            json!({ "session": 7, "targetId": "t", "localFiles": false, "committedUrl": "https://example.com/" }),
-        ] {
-            let mut closed = None;
-            let shaped = shape_opened(&reply, "p".into(), |session| closed = Some(session));
-            assert_eq!(shaped, Err(FILE_ACCESS_UNCONFIRMED.to_owned()), "{reply}");
-            assert_eq!(
-                closed,
-                Some(7),
-                "the unconfirmed session is closed: {reply}"
-            );
-        }
-        let mut closed = None;
-        let shaped = shape_opened(
-            &json!({
-                "session": 7,
-                "targetId": "t",
-                "localFiles": false,
-                "visibleUrl": "https://example.com/",
-                "committedUrl": "https://example.com/"
-            }),
-            "p".into(),
-            |session| closed = Some(session),
-        );
-        assert_eq!(
-            shaped,
-            Ok(json!({ "session": 7, "targetId": "t", "profile": "p" }))
-        );
-        assert_eq!(closed, None);
-        let mut closed = None;
-        assert!(shape_opened(&json!({}), "p".into(), |session| closed = Some(session)).is_err());
-        assert_eq!(closed, None);
-    }
-
-    #[test]
-    fn stale_tab_state_still_closes_and_refuses_privileged_or_file_live_targets() {
-        let normal = ProfileId::default_profile();
-        let stale = tab(normal, "https://example.com/");
-        assert_eq!(open_refusal(Some(&stale)), None);
-
-        for (visible, committed, expected) in [
-            (
-                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/bg.html",
-                "https://example.com/",
-                PRIVILEGED_PAGE_TAB,
-            ),
-            (
-                "https://example.com/",
-                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/bg.html",
-                PRIVILEGED_PAGE_TAB,
-            ),
-            (
-                "ardia://settings",
-                "https://example.com/",
-                PRIVILEGED_PAGE_TAB,
-            ),
-            (
-                "https://example.com/",
-                "devtools://devtools/bundled/inspector.html",
-                PRIVILEGED_PAGE_TAB,
-            ),
-            ("https://example.com/", "file:///etc/passwd", LOCAL_FILE_TAB),
-            ("file:///etc/passwd", "https://example.com/", LOCAL_FILE_TAB),
-        ] {
-            let mut closed = None;
-            let reply = json!({
-                "session": 11,
-                "targetId": "t",
-                "localFiles": false,
-                "visibleUrl": visible,
-                "committedUrl": committed,
-            });
-            let shaped = shape_opened(&reply, "p".into(), |session| closed = Some(session));
-            assert_eq!(shaped, Err(expected.to_owned()), "{visible} / {committed}");
-            assert_eq!(
-                closed,
-                Some(11),
-                "stale tab attach must close refused live target: {visible} / {committed}"
-            );
-        }
-    }
-
-    #[test]
-    fn plugin_devtools_never_open_on_a_tab_showing_a_local_file() {
-        let normal = ProfileId::default_profile();
-        for url in [
-            "file:///etc/passwd",
-            "  FILE:///Users/me/.ssh/id_ed25519",
-            "File://localhost/tmp/x.html",
-        ] {
-            assert_eq!(
-                open_refusal(Some(&tab(normal.clone(), url))),
-                Some(LOCAL_FILE_TAB),
-                "{url}"
-            );
-        }
-        assert_eq!(
-            open_refusal(Some(&tab(normal.clone(), "https://example.com/"))),
-            None
-        );
-        assert_eq!(
-            open_refusal(Some(&tab(normal.clone(), "https://example.com/file:x"))),
-            None
-        );
-        assert_eq!(
-            open_refusal(Some(&tab(normal.clone(), "data:text/html,hello"))),
-            None
-        );
-        assert_eq!(
-            open_refusal(Some(&tab(normal.clone(), "blob:https://example.com/1234"))),
-            None
-        );
-        for url in [
-            "ardia://settings",
-            "ARDIA://plugins",
-            "ardia://newtab",
-            "chrome://settings",
-            "chrome-untrusted://terminal",
-            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/bg.html",
-            "blob:chrome-extension://abcdefghijklmnopabcdefghijklmnop/1234",
-            "blob:file:///etc/passwd",
-            "devtools://devtools/bundled/inspector.html",
-            "view-source:https://example.com/",
-        ] {
-            assert_eq!(
-                open_refusal(Some(&tab(normal.clone(), url))),
-                Some(PRIVILEGED_PAGE_TAB),
-                "{url}"
-            );
-        }
-        let private = ProfileId::incognito(&WindowId::new("w1"), &normal);
-        assert_eq!(
-            open_refusal(Some(&tab(private, "https://example.com/"))),
-            Some(PRIVATE_OR_MISSING)
-        );
-        assert_eq!(open_refusal(None), Some(PRIVATE_OR_MISSING));
-    }
-}
+#[path = "env_tests.rs"]
+mod tests;

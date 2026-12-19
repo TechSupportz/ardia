@@ -27,6 +27,15 @@
   "synced": false
  },
  {
+  "key": "restoreTabsUnloaded",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": false,
+  "writable": true,
+  "synced": false
+ },
+ {
   "key": "separateDownloadFolders",
   "schema": {
    "type": "boolean"
@@ -362,6 +371,19 @@
   "synced": true
  },
  {
+  "key": "tabSwitcherProfiles",
+  "schema": {
+   "type": "string",
+   "enum": [
+    "current",
+    "all"
+   ]
+  },
+  "default": "current",
+  "writable": true,
+  "synced": true
+ },
+ {
   "key": "tabSwitcherView",
   "schema": {
    "type": "string",
@@ -372,15 +394,6 @@
    ]
   },
   "default": "thumbnails",
-  "writable": true,
-  "synced": true
- },
- {
-  "key": "keepTopAppsRunning",
-  "schema": {
-   "type": "boolean"
-  },
-  "default": false,
   "writable": true,
   "synced": true
  },
@@ -846,13 +859,36 @@
   "synced": false
  },
  {
-  "key": "sidebarTextSize",
+  "key": "language",
   "schema": {
    "type": "string",
    "enum": [
-    "default",
-    "large",
-    "larger"
+    "system",
+    "en",
+    "zh-Hans"
+   ]
+  },
+  "default": "system",
+  "writable": true,
+  "synced": false
+ },
+ {
+  "key": "sidebarTextSize",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "string",
+     "enum": [
+      "default",
+      "large",
+      "larger"
+     ]
+    },
+    {
+     "type": "integer",
+     "minimum": 11,
+     "maximum": 20
+    }
    ]
   },
   "default": "default",
@@ -942,6 +978,15 @@
   "default": 0.8,
   "writable": true,
   "synced": true
+ },
+ {
+  "key": "appIconTintWithTheme",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": true,
+  "writable": true,
+  "synced": false
  },
  {
   "key": "fadeUnloadedTabs",
@@ -1103,9 +1148,19 @@
   "schema": {
    "type": "boolean"
   },
-  "default": false,
+  "default": true,
   "writable": false,
   "why": "cliControl is set with nothing: the ardia command can't switch its own control",
+  "synced": false
+ },
+ {
+  "key": "cliPrivateWindows",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": false,
+  "writable": false,
+  "why": "cliPrivateWindows is set with nothing: a program can't let itself into private windows",
   "synced": false
  },
  {
@@ -1116,15 +1171,6 @@
   "default": true,
   "writable": false,
   "why": "showCliPill is set with nothing: the ardia command can't hide its own control pill",
-  "synced": true
- },
- {
-  "key": "compactCliPill",
-  "schema": {
-   "type": "boolean"
-  },
-  "default": false,
-  "writable": true,
   "synced": true
  },
  {
@@ -1160,6 +1206,16 @@
   "synced": false
  },
  {
+  "key": "copyUrlHintsShown",
+  "schema": {
+   "type": "integer",
+   "minimum": 0
+  },
+  "default": 0,
+  "writable": true,
+  "synced": false
+ },
+ {
   "key": "appearance",
   "schema": {
    "type": "string",
@@ -1170,6 +1226,27 @@
    ]
   },
   "default": "auto",
+  "writable": true,
+  "synced": true
+ },
+ {
+  "key": "adaptiveDarkMode",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": false,
+  "writable": true,
+  "synced": true
+ },
+ {
+  "key": "adaptiveDarkModeSites",
+  "schema": {
+   "type": "object",
+   "additionalProperties": {
+    "type": "boolean"
+   }
+  },
+  "default": {},
   "writable": true,
   "synced": true
  },
@@ -1218,6 +1295,21 @@
    ]
   },
   "default": "hover",
+  "writable": true,
+  "synced": true
+ },
+ {
+  "key": "addressBarAction",
+  "schema": {
+   "type": "string",
+   "enum": [
+    "copyLink",
+    "bookmark",
+    "share",
+    "findOnPage"
+   ]
+  },
+  "default": "copyLink",
   "writable": true,
   "synced": true
  },
@@ -1301,6 +1393,24 @@
    "type": "boolean"
   },
   "default": false,
+  "writable": true,
+  "synced": true
+ },
+ {
+  "key": "dragWindowFromAnySite",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": false,
+  "writable": true,
+  "synced": true
+ },
+ {
+  "key": "slidingTabHighlight",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": true,
   "writable": true,
   "synced": true
  },
@@ -1474,6 +1584,15 @@
   "synced": true
  },
  {
+  "key": "middleClickAutoscroll",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": false,
+  "writable": true,
+  "synced": true
+ },
+ {
   "key": "openLinksInLittleArdia",
   "schema": {
    "type": "boolean"
@@ -1481,6 +1600,15 @@
   "default": true,
   "writable": true,
   "synced": false
+ },
+ {
+  "key": "openLinksInApps",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": true,
+  "writable": true,
+  "synced": true
  },
  {
   "key": "littleArdiaOpensNewTabLinks",

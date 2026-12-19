@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { IDLE_WASH, IDLE_WASH_INPUT, LOAD_WASH, snappedWash, stepWash, washCeiling, washRests, type WashInput, type WashState } from "./loadWash.ts";
+import {
+  createNativeLoadRevealTracker,
+  IDLE_WASH,
+  IDLE_WASH_INPUT,
+  LOAD_WASH,
+  snappedWash,
+  stepWash,
+  washCeiling,
+  washRests,
+  watchNativeLoadReveal,
+  type NativeLoadRevealKey,
+  type NativeLoadRevealTimer,
+  type WashInput,
+  type WashState,
+} from "./loadWash.ts";
 
 const FRAME = 1000 / 60;
 
@@ -93,13 +107,19 @@ test("a new load during the finish fades out fast under the old fill and starts 
   let state = run(IDLE_WASH, loading(0.5), 800);
   state = run(state, done(), LOAD_WASH.finishMs + 3 * FRAME);
   assert.equal(state.phase, "fading");
+  let interrupted = run(state, loading(0), 3 * FRAME);
+  interrupted = stepWash(interrupted, done(), FRAME);
+  interrupted = run(interrupted, loading(0), LOAD_WASH.revealDelayMs);
+  assert.equal(interrupted.phase, "waiting");
+  assert.equal(interrupted.alpha, 0);
+  assert.equal(stepWash(interrupted, loading(0), FRAME).phase, "showing");
   const seen: WashState[] = [];
   state = run(state, loading(0), LOAD_WASH.clearMs + 2 * FRAME, seen);
   for (const frame of seen) if (frame.phase === "clearing") assert.equal(frame.fill, 1);
   for (let i = 1; i < seen.length; i++) if (seen[i]!.fill < seen[i - 1]!.fill) assert.equal(seen[i]!.alpha, 0);
   assert.equal(state.phase, "waiting");
   assert.equal(state.fill < 0.1, true);
-  state = run(state, loading(0.1), LOAD_WASH.revealDelayMs + 2 * FRAME);
+  state = run(state, loading(0.1), LOAD_WASH.revealDelayMs - LOAD_WASH.clearMs);
   assert.equal(state.phase, "showing");
 });
 
@@ -172,4 +192,290 @@ test("a finished load rests only once it is idle, never mid-sweep or mid-fade", 
   state = run(state, done(), LOAD_WASH.finishMs + LOAD_WASH.fadeOutMs + 4 * FRAME);
   assert.equal(state.phase, "idle");
   assert.equal(washRests(state, done()), true);
+});
+
+function createFakeRevealClock() {
+  let now = 0;
+  let nextId = 1;
+  const scheduled = new Map<number, { at: number; run: () => void }>();
+  const timer: NativeLoadRevealTimer = {
+    schedule: (run, ms) => {
+      const id = nextId++;
+      scheduled.set(id, { at: now + ms, run });
+      return id;
+    },
+    cancel: (handle) => {
+      scheduled.delete(handle as number);
+    },
+  };
+  const advance = (ms: number) => {
+    now += ms;
+    while (true) {
+      let earliest: [number, { at: number; run: () => void }] | null = null;
+      for (const entry of scheduled.entries()) {
+        if (entry[1].at <= now && (!earliest || entry[1].at < earliest[1].at)) earliest = entry;
+      }
+      if (!earliest) break;
+      scheduled.delete(earliest[0]);
+      earliest[1].run();
+    }
+  };
+  return { timer, advance, pendingCount: () => scheduled.size };
+}
+
+test("native reveal telemetry counts a fresh tab once past 120 ms and again on a later load", () => {
+  const clock = createFakeRevealClock();
+  const tracker = createNativeLoadRevealTracker();
+  let emit: ((progress: number, isLoading: boolean, loadId?: NativeLoadRevealKey) => void) | null = null;
+  let count = 0;
+  const stop = watchNativeLoadReveal(
+    "tab-1",
+    (show) => {
+      emit = show;
+      show(0, true, 0);
+      return () => {
+        emit = null;
+      };
+    },
+    () => {
+      count += 1;
+    },
+    clock.timer,
+    tracker,
+  );
+  clock.advance(LOAD_WASH.revealDelayMs - 1);
+  assert.equal(count, 0);
+  clock.advance(1);
+  assert.equal(count, 1);
+  emit!(0.4, true, 0);
+  emit!(0.8, true, 0);
+  clock.advance(500);
+  assert.equal(count, 1);
+  emit!(0, false, 0);
+  assert.equal(tracker.size(), 0);
+  emit!(0, true, 1);
+  clock.advance(LOAD_WASH.revealDelayMs);
+  assert.equal(count, 2);
+  stop();
+  assert.equal(clock.pendingCount(), 0);
+});
+
+test("native reveal telemetry counts a fresh load first observed at 10% lasting past 120 ms", () => {
+  const clock = createFakeRevealClock();
+  const tracker = createNativeLoadRevealTracker();
+  let emit: ((progress: number, isLoading: boolean, loadId?: NativeLoadRevealKey) => void) | null = null;
+  let count = 0;
+  const stop = watchNativeLoadReveal(
+    "tab-fresh-10",
+    (show) => {
+      emit = show;
+      show(0.1, true, 0);
+      return () => {
+        emit = null;
+      };
+    },
+    () => {
+      count += 1;
+    },
+    clock.timer,
+    tracker,
+  );
+  clock.advance(LOAD_WASH.revealDelayMs - 1);
+  assert.equal(count, 0);
+  clock.advance(1);
+  assert.equal(count, 1);
+  emit!(0.6, true, 0);
+  emit!(0.9, true, 0);
+  clock.advance(1000);
+  assert.equal(count, 1);
+  emit!(0, false, 0);
+  assert.equal(tracker.size(), 0);
+  emit!(0.1, true, 1);
+  clock.advance(LOAD_WASH.revealDelayMs - 20);
+  emit!(0, false, 1);
+  clock.advance(200);
+  assert.equal(count, 1);
+  stop();
+});
+
+test("native reveal telemetry does not double-count when leaving and returning to the same low-progress load", () => {
+  const clock = createFakeRevealClock();
+  const tracker = createNativeLoadRevealTracker();
+  let emit: ((progress: number, isLoading: boolean, loadId?: NativeLoadRevealKey) => void) | null = null;
+  let count = 0;
+
+  const stopFirst = watchNativeLoadReveal(
+    "tab-low",
+    (show) => {
+      emit = show;
+      show(0.02, true, 0);
+      return () => {
+        emit = null;
+      };
+    },
+    () => {
+      count += 1;
+    },
+    clock.timer,
+    tracker,
+  );
+  clock.advance(LOAD_WASH.revealDelayMs);
+  assert.equal(count, 1);
+  stopFirst();
+  assert.equal(tracker.size(), 1);
+
+  const stopSecond = watchNativeLoadReveal(
+    "tab-low",
+    (show) => {
+      emit = show;
+      show(0.05, true, 0);
+      return () => {
+        emit = null;
+      };
+    },
+    () => {
+      count += 1;
+    },
+    clock.timer,
+    tracker,
+  );
+  clock.advance(500);
+  assert.equal(count, 1);
+  emit!(0.07, true, 0);
+  clock.advance(500);
+  assert.equal(count, 1);
+
+  emit!(0, false, 0);
+  assert.equal(tracker.size(), 0);
+  emit!(0.03, true, 1);
+  clock.advance(LOAD_WASH.revealDelayMs);
+  assert.equal(count, 2);
+  stopSecond();
+
+  let unkeyedCount = 0;
+  const unkeyedTracker = createNativeLoadRevealTracker();
+  const stopUnkeyedFirst = watchNativeLoadReveal(
+    "tab-unkeyed",
+    (show) => {
+      show(0.02, true);
+      return () => undefined;
+    },
+    () => {
+      unkeyedCount += 1;
+    },
+    clock.timer,
+    unkeyedTracker,
+  );
+  clock.advance(LOAD_WASH.revealDelayMs);
+  assert.equal(unkeyedCount, 1);
+  stopUnkeyedFirst();
+
+  const stopUnkeyedSecond = watchNativeLoadReveal(
+    "tab-unkeyed",
+    (show) => {
+      show(0.04, true);
+      return () => undefined;
+    },
+    () => {
+      unkeyedCount += 1;
+    },
+    clock.timer,
+    unkeyedTracker,
+  );
+  clock.advance(500);
+  assert.equal(unkeyedCount, 1);
+  stopUnkeyedSecond();
+});
+
+test("native reveal telemetry drops fast cached loads and cancels pending timers on unmount", () => {
+  const clock = createFakeRevealClock();
+  const tracker = createNativeLoadRevealTracker();
+  let emit: ((progress: number, isLoading: boolean, loadId?: NativeLoadRevealKey) => void) | null = null;
+  let count = 0;
+  const stop = watchNativeLoadReveal(
+    "tab-fast",
+    (show) => {
+      emit = show;
+      show(0, false, 0);
+      return () => {
+        emit = null;
+      };
+    },
+    () => {
+      count += 1;
+    },
+    clock.timer,
+    tracker,
+  );
+  emit!(0, true, 1);
+  clock.advance(LOAD_WASH.revealDelayMs - 20);
+  emit!(0, false, 1);
+  clock.advance(200);
+  assert.equal(count, 0);
+  emit!(0, true, 2);
+  clock.advance(LOAD_WASH.revealDelayMs - 20);
+  stop();
+  assert.equal(clock.pendingCount(), 0);
+  clock.advance(200);
+  assert.equal(count, 0);
+});
+
+test("native reveal telemetry still counts a slow load if the tab unmounts after 120 ms before finishing", () => {
+  const clock = createFakeRevealClock();
+  const tracker = createNativeLoadRevealTracker();
+  let count = 0;
+  const stop = watchNativeLoadReveal(
+    "tab-slow-unmount",
+    (show) => {
+      show(0, true, 0);
+      return () => undefined;
+    },
+    () => {
+      count += 1;
+    },
+    clock.timer,
+    tracker,
+  );
+  clock.advance(LOAD_WASH.revealDelayMs);
+  stop();
+  assert.equal(count, 1);
+});
+
+test("native reveal telemetry clears on background finish, tab close, new load identity, and bounds tracked tabs", () => {
+  const clock = createFakeRevealClock();
+  const tracker = createNativeLoadRevealTracker(2);
+  let count = 0;
+
+  const stopA1 = watchNativeLoadReveal("tab-a", (show) => (show(0.1, true, 0), () => undefined), () => { count += 1; }, clock.timer, tracker);
+  clock.advance(LOAD_WASH.revealDelayMs);
+  stopA1();
+  assert.equal(count, 1);
+  assert.equal(tracker.size(), 1);
+
+  tracker.finish("tab-a");
+  assert.equal(tracker.size(), 0);
+
+  const stopA2 = watchNativeLoadReveal("tab-a", (show) => (show(0.1, true, 1), () => undefined), () => { count += 1; }, clock.timer, tracker);
+  clock.advance(LOAD_WASH.revealDelayMs);
+  stopA2();
+  assert.equal(count, 2);
+
+  const stopA3 = watchNativeLoadReveal("tab-a", (show) => (show(0.1, true, 2), () => undefined), () => { count += 1; }, clock.timer, tracker);
+  clock.advance(LOAD_WASH.revealDelayMs);
+  stopA3();
+  assert.equal(count, 3);
+
+  const stopB = watchNativeLoadReveal("tab-b", (show) => (show(0.1, true, 0), () => undefined), () => { count += 1; }, clock.timer, tracker);
+  clock.advance(LOAD_WASH.revealDelayMs);
+  stopB();
+  assert.equal(tracker.size(), 2);
+
+  const stopC = watchNativeLoadReveal("tab-c", (show) => (show(0.1, true, 0), () => undefined), () => { count += 1; }, clock.timer, tracker);
+  clock.advance(LOAD_WASH.revealDelayMs);
+  stopC();
+  assert.equal(tracker.size(), 2);
+
+  tracker.forget("tab-b");
+  tracker.forget("tab-c");
+  assert.equal(tracker.size(), 0);
 });

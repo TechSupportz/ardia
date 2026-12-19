@@ -1,13 +1,17 @@
 import { useMemo, type ReactNode } from "react";
 import { Platform, StyleSheet, type StyleProp, type ViewStyle } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
-import Animated, { runOnJS, useAnimatedReaction, useAnimatedStyle, useDerivedValue } from "react-native-reanimated";
+import Animated, { runOnJS, useAnimatedReaction, useAnimatedStyle, useDerivedValue, type SharedValue } from "react-native-reanimated";
+import { foldDropShift } from "../../lib/barCollapse";
 import { DECK, DECK_REDESIGN } from "../../lib/deckGeometry";
 import { pullBarGhosts, pullBarGlyphs, pullBarShift, pullClearsBar, pullPagePose, pullRise } from "../../lib/deckPull";
-import { deckLivePreview, deckLivePreviewShrink, deckPull, hurryDeckPull, liveDeckPreview, PULL_STAGE, pullFades, reportDeckOwnsBar } from "../../state/browse/deckPull";
+import { deckLivePreview, deckLivePreviewShrink, deckPull, growingPageIsLive, hurryDeckPull, landGrowingPage, liveDeckPreview, PULL_STAGE, pullFades, reportDeckOwnsBar } from "../../state/browse/deckPull";
+import { useDeckOpeningPage } from "../../state/browse/hooks";
 import { deckLive } from "../../state/browse/deckTurn";
 import { deckPullSettled, noteDeckTapWhileLanding } from "../../state/browse/store";
 import { tabsInk, usesGlass, useTheme } from "../ui";
+import { markTiming } from "../../state/app/interactionPerf";
+import { notePageTouched } from "./PageCover";
 
 const PULL_OFFSTAGE = 100_000;
 const OTHER_PAGE_POSE = { dx: 0, dy: 0, scale: 1, corner: 0, shadow: 0, seen: 0 };
@@ -75,6 +79,31 @@ export function PagePull({ tabId, barTop, children }: { tabId: string; barTop: n
   );
 }
 
+function growingPageTouched(tabId: string, at: number) {
+  markTiming("page touch", at);
+  notePageTouched(tabId);
+}
+
+export function usePageTouch(tabId: string) {
+  const opening = useDeckOpeningPage(tabId);
+  return useMemo(
+    () =>
+      Gesture.Manual()
+        .withTestId("pageTouch")
+        .onTouchesDown((_event, manager) => {
+          if (opening && growingPageIsLive(tabId)) {
+            if (deckPull.touchPending.value) {
+              deckPull.touchPending.value = false;
+              runOnJS(growingPageTouched)(tabId, Date.now());
+            }
+            landGrowingPage(tabId);
+          }
+          manager.fail();
+        }),
+    [opening, tabId],
+  );
+}
+
 const LANDING_TAP_MS = 500;
 
 export function PullBlocker() {
@@ -104,14 +133,20 @@ export function PullBlocker() {
 
 type GlyphsProps = { style?: StyleProp<ViewStyle>; children: ReactNode };
 
-export function usePullBarShift(barTop: number, drop: number) {
+export type BarFoldDrop = { progress: SharedValue<number>; drop: number; steps: boolean };
+
+export function usePullBarShift(barTop: number, drop: number, fold: BarFoldDrop | null = null) {
+  const foldProgress = fold?.progress ?? null;
+  const foldDrop = fold?.drop ?? 0;
+  const foldSteps = fold?.steps ?? false;
   return useAnimatedStyle(() => {
+    const folded = foldProgress ? foldDropShift(foldProgress.value, foldDrop, foldSteps) : 0;
     const target = deckPull.target.value;
     const stage = deckPull.stage.value;
-    if (stage === PULL_STAGE.growing) return { transform: [{ translateY: drop * (deckPull.pageLive.value ? 1 - deckPull.barBack.value : 1) }] };
+    if (stage === PULL_STAGE.growing) return { transform: [{ translateY: drop * (deckPull.pageLive.value ? 1 - deckPull.barBack.value : 1) + folded }] };
     const rise = stage === PULL_STAGE.idle || !target ? 0 : pullFades(stage) ? FADE_RISE : pullRise(target, deckPull.shrink.value);
-    return { transform: [{ translateY: pullBarShift(rise, barTop, drop) }] };
-  }, [barTop, drop]);
+    return { transform: [{ translateY: pullBarShift(rise, barTop, drop) + folded }] };
+  }, [barTop, drop, foldProgress, foldDrop, foldSteps]);
 }
 
 export function PullGlyphs({ style, children }: GlyphsProps) {

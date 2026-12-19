@@ -1,16 +1,10 @@
-import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from support import ROOT, REPO, LINUX, DESKTOP, run_ok_program
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'src'
-DESKTOP_SOURCE = SOURCE.parents[1] / 'ardiacore-desktop' / 'src'
-LINUX = SOURCE / 'ardia/linux'
-DESKTOP = LINUX.parents[3] / 'ardiacore-desktop' / 'src' / 'ardia' / 'desktop'
-REPO = ROOT.parents[1]
 PATCHES = ROOT.parent / 'patches'
 PATCH = PATCHES / 'chromium-linux-unhandled-key.patch'
 DELEGATE = 'chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc'
@@ -30,16 +24,7 @@ bool BrowserWebContentsDelegate::HandleKeyboardEvent(
 
 class PageKeysTests(unittest.TestCase):
     def test_only_a_plain_or_shifted_escape_key_down_in_a_showing_page_counts(self):
-        with tempfile.TemporaryDirectory(prefix='ardia-page-keys-') as directory:
-            binary = Path(directory) / 'page-keys'
-            subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', '-g',
-                            '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-I', str(SOURCE), '-I', str(DESKTOP_SOURCE),
-                            str(ROOT / 'tests/page_keys_test.cc'), '-o', str(binary)],
-                           check=True, text=True, timeout=180)
-            result = subprocess.run([str(binary)], text=True, timeout=60, capture_output=True,
-                                    env={**os.environ, 'UBSAN_OPTIONS': 'halt_on_error=1'})
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stdout, 'ok\n')
+        run_ok_program(self, 'page_keys_test.cc')
 
     def test_the_event_is_the_one_the_shared_page_handles(self):
         core = (DESKTOP / 'ac_desktop_page_keys.h').read_text()
@@ -72,11 +57,11 @@ class PageKeysTests(unittest.TestCase):
         self.assertIn('kPageKeyCapabilities[] = {"tab.unhandledEscape"}', (DESKTOP / 'ac_desktop_page_keys.h').read_text())
         self.assertIn('"ac_desktop_page_keys.h"', (DESKTOP / 'BUILD.gn').read_text())
 
-    def test_the_hook_patch_is_linux_only_and_after_the_scroll_bar_patch(self):
+    def test_the_hook_patch_is_for_linux_and_windows_and_after_the_scroll_bar_patch(self):
         steps = [line.split() for line in (PATCHES / 'series').read_text().splitlines() if line.startswith('chromium ')]
         names = [step[1] for step in steps]
         at = names.index('chromium-linux-unhandled-key.patch')
-        self.assertEqual(steps[at], ['chromium', 'chromium-linux-unhandled-key.patch', 'linux'])
+        self.assertEqual(steps[at], ['chromium', 'chromium-linux-unhandled-key.patch', 'linux,win'])
         self.assertGreater(at, names.index('chromium-linux-thin-scroll-bars.patch'))
         self.assertEqual(names.count('chromium-linux-unhandled-key.patch'), 1)
 

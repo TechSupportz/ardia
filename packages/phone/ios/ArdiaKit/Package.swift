@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "ArdiaKit",
-  platforms: [.iOS("27.0"), .macOS("27.0")],
+  platforms: [.iOS("26.0"), .macOS("26.0")],
   products: [
     .library(name: "ArdiaShared", targets: ["ArdiaShared"]),
     .library(name: "ArdiaSync", targets: ["ArdiaSync"]),
@@ -21,7 +21,7 @@ let package = Package(
     .target(name: "ArdiaBrowser", dependencies: ["ArdiaShared", "ArdiaSync"], resources: [.copy("Blocking/FilterListCatalog.json"), .copy("Blocking/Scriptlets/ardia-scriptlets.js")]),
     .target(name: "ArdiaDesign", dependencies: ["ArdiaBrowser", "ArdiaSync"]),
     .testTarget(name: "ArdiaSharedTests", dependencies: ["ArdiaShared"]),
-    .testTarget(name: "ArdiaSyncTests", dependencies: ["ArdiaSync", "ArdiaPasswords", .product(name: "ArdiaSyncCore", package: "ArdiaSyncCore")]),
+    .testTarget(name: "ArdiaSyncTests", dependencies: ["ArdiaDesign", "ArdiaSync", "ArdiaPasswords", .product(name: "ArdiaSyncCore", package: "ArdiaSyncCore")]),
     .testTarget(name: "ArdiaPasswordsTests", dependencies: ["ArdiaPasswords"]),
     .testTarget(name: "ArdiaBrowserTests", dependencies: ["ArdiaBrowser"]),
     .testTarget(name: "ArdiaDesignTests", dependencies: ["ArdiaDesign"]),

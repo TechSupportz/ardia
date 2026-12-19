@@ -8,6 +8,14 @@ export type DuoStrip = { side: "left" | "right"; centerX: number; plus: number; 
 
 export type BottomBarLayout = { span: BarSpan; strip: DuoStrip | null };
 
+export const ANDROID_BOTTOM_BAR_MAX_WIDTH = 720;
+
+export function boundedBottomBarSide(width: number, insets: { left: number; right: number }, side: number, maxWidth = ANDROID_BOTTOM_BAR_MAX_WIDTH): number {
+  const safe = Math.max(insets.left, insets.right) + side;
+  const available = Math.max(width - 2 * safe, 0);
+  return available > maxWidth ? safe + (available - maxWidth) / 2 : safe;
+}
+
 export const DUO_BAR = { openFrom: 600, openWidth: 400, stripGap: 12, button: FLOATING_BAR_PLACE.control, axis: 48, buttonGap: 7, menuGap: 8 } as const;
 
 export const DUO_PLUS_ABOVE = DUO_BAR.button + DUO_BAR.buttonGap;
@@ -16,11 +24,11 @@ export const isOpenDuo = (width: number, hinge: ScreenHinge) => (hinge === "full
 
 export const incognitoInHeader = (syncEnabled: boolean, layout: BottomBarLayout) => syncEnabled && layout.strip === null;
 
-export function bottomBarLayout(width: number, insets: { left: number; right: number }, hinge: ScreenHinge, side: number): BottomBarLayout {
+export function bottomBarLayout(width: number, insets: { left: number; right: number }, hinge: ScreenHinge, side: number, maxWidth?: number): BottomBarLayout {
   const stripLeft = insets.left > insets.right;
   const inset = stripLeft ? insets.left : insets.right;
   if (hinge === "none" || inset < DUO_BAR.button) {
-    const safe = inset + side;
+    const safe = maxWidth !== undefined ? boundedBottomBarSide(width, insets, side, maxWidth) : inset + side;
     return { span: { left: safe, right: safe }, strip: null };
   }
   const fromEdge = Math.min(DUO_BAR.axis, inset - DUO_BAR.button / 2);

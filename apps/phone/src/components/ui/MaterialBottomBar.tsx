@@ -1,10 +1,11 @@
 import { useRef, type ComponentProps, type ReactNode } from "react";
 import { StyleSheet, Text, TextInput, View, type ViewInstance } from "react-native";
+import { GestureDetector, type Gesture } from "react-native-gesture-handler";
 import { GesturePressable as Pressable } from "./GesturePressable";
 import Animated from "react-native-reanimated";
 import { withAlpha } from "../../lib/color";
-import type { MaterialScheme } from "../../lib/material/schemes";
-import { haptics } from "../../state/app/haptics";
+import type { MaterialScheme } from "@ardia/phone-native/src/materialSchemes.ts";
+import { usePageInsecure } from "../../state/browse/hooks";
 import { newTab, switchDeckIncognito } from "../../state/browse/store";
 import { menuOpenedHaptic } from "../../state/browse/tabMenus";
 import type { BrowserTab } from "../../state/tabs/tabModels";
@@ -13,7 +14,7 @@ import { NotSecureLock } from "../browsing/NotSecureLock";
 import { DownloadIndicator } from "../browsing/DownloadIndicator";
 import { openPageMenuFrom } from "../browsing/pageMenuOpener";
 import { TabsMenuTrigger } from "../browsing/tabsMenu";
-import { AddressMenuTrigger, BrowsingPlusMenuTrigger } from "../browsing/addressMenu";
+import { AddressMenuTrigger } from "../browsing/addressMenu";
 import { plusMenuItems } from "../tabs/ChromeButtons";
 import type { SearchTabs } from "../tabs/DeckBottomBar";
 import { MATERIAL_DECK } from "../tabs/MaterialDeckLayout";
@@ -29,14 +30,17 @@ import { actionWords, incognitoWords } from "../../lib/sharedWords";
 export type MaterialPageBarProps = {
   tab: BrowserTab;
   order: BrowserTab[];
-  showsPlus: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
   addressDocked?: boolean;
+  addressGesture?: ReturnType<typeof Gesture.Pan>;
   wash?: LoadWashValues | null;
   onTabs: () => void;
   onTabsMenu: () => void;
   onStep: (delta: -1 | 1) => void;
   onAddress: () => void;
-  onPlus: () => void;
+  onBack: () => void;
+  onForward: () => void;
   onMore: () => void;
   onSiteSettings: () => void;
 };
@@ -57,7 +61,9 @@ export type MaterialStartBarProps = {
   onSearch: () => void;
 };
 
-export type MaterialBottomBarProps = { scheme: MaterialScheme; container?: ComponentProps<typeof Animated.View> } & (
+type BarGesture = ReturnType<typeof Gesture.Pan> | ReturnType<typeof Gesture.Race>;
+
+export type MaterialBottomBarProps = { scheme: MaterialScheme; container?: ComponentProps<typeof Animated.View>; gesture?: BarGesture } & (
   | ({ isTabOverview: false; isStart?: false } & MaterialPageBarProps)
   | ({ isTabOverview: true; isStart?: false } & OverviewProps)
   | ({ isStart: true; isTabOverview?: false } & MaterialStartBarProps)
@@ -70,59 +76,38 @@ const MAX_COUNT = 99;
 export const tabCountLabel = (count: number) => (count > MAX_COUNT ? `${MAX_COUNT}+` : String(count));
 
 export function MaterialBottomBar(props: MaterialBottomBarProps) {
-  const { scheme, container } = props;
+  const { scheme, container, gesture } = props;
   return (
-    <MaterialBottomBarSurface scheme={scheme} container={container}>
+    <MaterialBottomBarSurface scheme={scheme} container={container} gesture={gesture}>
       {props.isStart ? <StartControls {...props} /> : props.isTabOverview ? <OverviewControls {...props} /> : <PageControls {...props} />}
     </MaterialBottomBarSurface>
   );
 }
 
-export function MaterialBottomBarSurface({ scheme, container, children }: { scheme: MaterialScheme; container?: ComponentProps<typeof Animated.View>; children: ReactNode }) {
-  return (
+export function MaterialBottomBarSurface({ scheme, container, gesture, children }: { scheme: MaterialScheme; container?: ComponentProps<typeof Animated.View>; gesture?: BarGesture; children: ReactNode }) {
+  const surface = (
     <Animated.View {...container} style={[styles.row, { backgroundColor: scheme.surfaceContainer }, container?.style]}>
       {children}
     </Animated.View>
   );
+  return gesture ? <GestureDetector gesture={gesture}>{surface}</GestureDetector> : surface;
 }
 
-function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTabs, onTabsMenu, onStep, onAddress, onPlus, onMore, onSiteSettings }: MaterialPageBarProps & { scheme: MaterialScheme }) {
+function PageControls({ scheme, tab, order, canGoBack = false, canGoForward = false, addressDocked, addressGesture, wash, onTabs, onTabsMenu, onStep, onAddress, onBack, onForward, onMore, onSiteSettings }: MaterialPageBarProps & { scheme: MaterialScheme }) {
   const field = useMaterialRipple();
-  const address = barAddress(tab);
+  const insecure = usePageInsecure(tab.id, tab.url);
+  const address = barAddress(tab, insecure);
   const count = order.length;
   const addressField = useRef<ViewInstance>(null);
   const menuButton = useRef<ViewInstance>(null);
   const openMenuFromField = () => openPageMenuFrom(() => addressField.current, onMore);
-  return (
-    <>
-      <TabsMenuTrigger order={order} onTabsMenu={onTabsMenu} style={styles.iconSlot}>
-        {({ onLongPress, screenReaderActions: menuActions }) => (
-          <MaterialIconButton
-            testID="materialBarTabs"
-            label="Tabs"
-            value={{ text: `${count} ${count === 1 ? "tab" : "tabs"}` }}
-            hint="Touch and hold for recent tabs."
-            scheme={scheme}
-            {...screenReaderActions([
-              { name: "activate", run: onTabs },
-              ...menuActions,
-              { name: "previousTab", label: "Previous Tab", run: () => onStep(-1) },
-              { name: "nextTab", label: "Next Tab", run: () => onStep(1) },
-            ])}
-            onPress={onTabs}
-            onLongPress={onLongPress ? () => onLongPress() : undefined}
-          >
-            <View testID="materialTabCount" style={[styles.countBox, { borderColor: scheme.onSurfaceVariant }]}>
-              <Text style={[materialType.labelSmall, styles.count, { color: scheme.onSurfaceVariant }]}>{tabCountLabel(count)}</Text>
-            </View>
-          </MaterialIconButton>
-        )}
-      </TabsMenuTrigger>
+  const addressContainer = (
       <View style={styles.fieldContainer}>
         <AddressMenuTrigger tab={tab} onMore={openMenuFromField} style={styles.fieldContainer}>
           {({ onLongPress, screenReaderActions: addressActions }) => (
             <Pressable
               testID="materialAddressField"
+              longPressLabel={onLongPress ? "Link Options" : "Page Menu"}
               accessibilityRole="button"
               accessibilityLabel="Address"
               accessibilityValue={{ text: spokenAddress(address) }}
@@ -152,21 +137,56 @@ function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTa
           )}
         </AddressMenuTrigger>
       </View>
-      {showsPlus ? (
-        <BrowsingPlusMenuTrigger incognito={tab.isPrivate} style={styles.iconSlot}>
-          {({ onLongPress }) => (
-            <MaterialIconButton
-              testID="materialBarPlus"
-              icon="plus"
-              label={tab.isPrivate ? actionWords.newIncognitoTab : actionWords.newTab}
-              hint="Touch and hold for more options."
-              scheme={scheme}
-              onPress={onPlus}
-              onLongPress={onLongPress ? () => onLongPress() : undefined}
-            />
-          )}
-        </BrowsingPlusMenuTrigger>
-      ) : null}
+  );
+  return (
+    <>
+      <TabsMenuTrigger order={order} onTabsMenu={onTabsMenu} style={styles.iconSlot}>
+        {({ onLongPress, screenReaderActions: menuActions }) => (
+          <MaterialIconButton
+            testID="materialBarTabs"
+            label="Tabs"
+            value={{ text: `${count} ${count === 1 ? "tab" : "tabs"}` }}
+            hint="Touch and hold for recent tabs."
+            longPressLabel={onLongPress ? "Recent Tabs" : undefined}
+            scheme={scheme}
+            {...screenReaderActions([
+              { name: "activate", run: onTabs },
+              ...menuActions,
+              { name: "previousTab", label: "Previous Tab", run: () => onStep(-1) },
+              { name: "nextTab", label: "Next Tab", run: () => onStep(1) },
+            ])}
+            onPress={onTabs}
+            onLongPress={onLongPress ? () => onLongPress() : undefined}
+          >
+            <View testID="materialTabCount" style={[styles.countBox, { borderColor: scheme.onSurfaceVariant }]}>
+              <Text style={[materialType.labelSmall, styles.count, { color: scheme.onSurfaceVariant }]}>{tabCountLabel(count)}</Text>
+            </View>
+          </MaterialIconButton>
+        )}
+      </TabsMenuTrigger>
+      {addressGesture ? <GestureDetector gesture={addressGesture}>{addressContainer}</GestureDetector> : addressContainer}
+      <View testID="materialBarNav" style={styles.navGroup}>
+        <MaterialIconButton
+          testID="materialBarBack"
+          icon="chevronLeft"
+          label="Back"
+          scheme={scheme}
+          size={canGoForward ? "narrow" : undefined}
+          enabled={canGoBack}
+          onPress={onBack}
+        />
+        {canGoForward ? (
+          <MaterialIconButton
+            testID="materialBarForward"
+            icon="chevronRight"
+            label="Forward"
+            scheme={scheme}
+            size="narrow"
+            enabled={canGoForward}
+            onPress={onForward}
+          />
+        ) : null}
+      </View>
     </>
   );
 }
@@ -174,11 +194,10 @@ function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTa
 export function MaterialAddressContent({ address, scheme, testID }: { address: ReturnType<typeof barAddress>; scheme: MaterialScheme; testID: string }) {
   return (
     <>
-      {address.isPrivate ? (
-        <Symbol name="eyes" size={materialSize.icon} color={scheme.onSurfaceVariant} />
-      ) : address.insecure ? (
+      {address.isPrivate ? <Symbol name="eyes" size={materialSize.icon} color={scheme.onSurfaceVariant} /> : null}
+      {address.insecure ? (
         <NotSecureLock testID="materialBarNotSecure" size={FIELD_ICON} color={scheme.error} />
-      ) : address.pageUrl ? (
+      ) : address.isPrivate ? null : address.pageUrl ? (
         <Favicon iconUrl={address.iconUrl} pageUrl={address.pageUrl} size={FIELD_ICON} />
       ) : (
         <Symbol name="magnifyingglass" size={materialSize.icon} color={scheme.onSurfaceVariant} />
@@ -215,9 +234,9 @@ function OverviewControls({ scheme, search, incognito, privateCount = 0, onClose
             value={{ text: incognito ? "On" : "Off" }}
             hint={incognito ? "Shows your tabs." : "Shows your Incognito tabs."}
             scheme={scheme}
-            onPressIn={haptics.barPress}
             onPress={switchDeckIncognito}
             onLongPress={closesIncognito && onLongPress ? () => onLongPress() : undefined}
+            longPressLabel={closesIncognito ? incognitoWords.closeIncognitoTabs : undefined}
           >
             <IncognitoEyes incognito={incognito} size={materialSize.icon} color={scheme.onSurfaceVariant} />
           </MaterialIconButton>
@@ -264,11 +283,11 @@ function OverviewControls({ scheme, search, incognito, privateCount = 0, onClose
             testID="materialDeckFab"
             icon="plus"
             label={fabLabel}
-            hint="Touch and hold for more options."
+            hint={menusShown ? "Touch and hold for more options." : undefined}
+            longPressLabel={menusShown && onLongPress ? "More Options" : undefined}
             scheme={scheme}
-            onPressIn={haptics.barPress}
             onPress={newTab}
-            onLongPress={onLongPress ? () => onLongPress() : undefined}
+            onLongPress={menusShown && onLongPress ? () => onLongPress() : undefined}
           />
         )}
       </MenuTrigger>
@@ -299,7 +318,7 @@ function StartControls({ scheme, incognito, onSearch }: MaterialStartBarProps & 
 }
 
 export function MaterialBarIconButton({ testID, icon, label, hint, scheme, turned = false, onPress }: { testID: string; icon: SymbolName; label: string; hint?: string; scheme: MaterialScheme; turned?: boolean; onPress: () => void }) {
-  return <MaterialIconButton testID={testID} icon={icon} label={label} hint={hint} scheme={scheme} turned={turned} onPressIn={haptics.barPress} onPress={onPress} />;
+  return <MaterialIconButton testID={testID} icon={icon} label={label} hint={hint} scheme={scheme} turned={turned} onPress={onPress} />;
 }
 
 const styles = StyleSheet.create({
@@ -312,6 +331,7 @@ const styles = StyleSheet.create({
   host: { flex: 1 },
   docked: { opacity: 0 },
   iconSlot: { width: materialSize.touchTarget, height: materialSize.touchTarget },
+  navGroup: { flexDirection: "row", alignItems: "center", height: materialSize.touchTarget },
   countBox: { minWidth: TAB_COUNT_BOX, height: TAB_COUNT_BOX, borderWidth: 2, borderRadius: materialShape.extraSmall, alignItems: "center", justifyContent: "center", paddingHorizontal: 2 },
   count: { textAlign: "center" },
 });

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("hillclimb", HERE / "hillclimb.py")
@@ -212,6 +213,56 @@ class Records(unittest.TestCase):
         for path in self.folder.rglob("*"):
             path.chmod(stat.S_IRWXU)
         shutil.rmtree(self.folder, ignore_errors=True)
+
+    def test_version_15_and_older_bundles_are_reanalysed_but_version_16_is_reused(self):
+        out = self.folder / "ios" / "label"
+        (out / "frames" / "pinch-zoom" / "main").mkdir(parents=True)
+        part = {"part": "main", "recording": "main.mp4", "capture_id": "capture"}
+        (out / "raw.json").write_text(json.dumps({"scenarios": {"pinch-zoom": [part]}}))
+        for version, reanalysed in ((14, True), (15, True), (16, False)):
+            with self.subTest(version=version):
+                cached = {"analysis_version": version, "capture_id": "capture", "frames_extracted": 0, "gesture_telemetry_sha1": None}
+                (out / "summary.json").write_text(json.dumps({"scenarios": {"pinch-zoom": [{**part, "recording_analysis": cached}]}}))
+                with patch.object(hillclimb, "OUT_ROOT", self.folder), patch.object(hillclimb, "analyse_part") as analyse:
+                    hillclimb.build_bundle("ios", "label")
+                if reanalysed:
+                    analyse.assert_called_once()
+                else:
+                    analyse.assert_not_called()
+                    summary = json.loads((out / "summary.json").read_text())
+                    self.assertEqual(summary["scenarios"]["pinch-zoom"][0]["recording_analysis"], cached)
+
+    def test_typing_cache_retries_failed_or_missing_measurements_and_reuses_success(self):
+        event = {"kind": "keystroke received by the app", "response_ms": None, "settle_ms": None, "settled_before_next_input": False}
+        success = {"keystrokes": [{"at_s": 0.3, "echo_ms": 200, "suggestions_ms": 200}], "echoes_seen": "1 of 1"}
+        for platform in ("android", "ios"):
+            out = self.folder / platform / "label"
+            (out / "frames" / "typing" / "main").mkdir(parents=True)
+            for source in ("raw", "cached"):
+                for echo in (None, {"error": "typing echo unmeasured: failed region pass"}, success):
+                    with self.subTest(platform=platform, source=source, echo=echo):
+                        part = {"part": "main", "recording": "main.mp4", "capture_id": "capture"}
+                        cached = {"analysis_version": 16, "capture_id": "capture", "frames_extracted": 0, "gesture_telemetry_sha1": None}
+                        if source == "raw":
+                            part["inputs_epoch"] = [{"kind": event["kind"], "epoch": 1000.3}]
+                        else:
+                            cached["inputs"] = [event]
+                        if echo is not None:
+                            cached["typing_echo"] = echo
+                        (out / "raw.json").write_text(json.dumps({"scenarios": {"typing": [part]}}))
+                        (out / "summary.json").write_text(json.dumps({"scenarios": {"typing": [{**part, "recording_analysis": cached}]}}))
+                        refreshed = {**cached, "typing_echo": success}
+                        with patch.object(hillclimb, "OUT_ROOT", self.folder), patch.object(hillclimb, "analyse_part", side_effect=lambda platform, out, name, part: part.update(recording_analysis=refreshed)) as analyse:
+                            hillclimb.build_bundle(platform, "label")
+                            if echo == success:
+                                analyse.assert_not_called()
+                            else:
+                                analyse.assert_called_once()
+                            summary = json.loads((out / "summary.json").read_text())
+                            self.assertEqual(summary["scenarios"]["typing"][0]["recording_analysis"], refreshed)
+                            analyse.reset_mock()
+                            hillclimb.build_bundle(platform, "label")
+                            analyse.assert_not_called()
 
     def test_an_unreadable_telemetry_file_is_a_cache_miss_not_a_crash(self):
         telemetry = self.folder / "main.gesture-telemetry.json"
@@ -517,7 +568,7 @@ class HostLoad(unittest.TestCase):
                "host": {"host": "shiv", "model": "Mac18,5", "cores": 12}, "device": {"simulator": "PerfHillclimb (UDID) (Booted)", "udid": "UDID", "host": "mini"}}
         text = hillclimb.markdown("ios", "label", raw)
         self.assertIn("**capture host:** shiv (Mac18,5, 12 cores)", text)
-        self.assertIn("host under load: load 13.5 on 12 cores", text)
+        self.assertIn("| tab-switch | main | LOADED: load 13.5 on 12 cores |", text)
 
     def test_a_capture_with_require_calm_refuses_before_any_scenario_on_a_busy_host(self):
         folder = Path(tempfile.mkdtemp(prefix="hillclimb-test-"))
@@ -635,7 +686,7 @@ STUB_PHONE = r"""#!/bin/bash
 refuse() { echo "f4-adb: not your turn (deck holds the F4)" >&2; exit 3; }
 case "$*" in
   get-state) echo device ;;
-  *"pkill -INT screenrecord"*) [ -f "$STUB_LOG.rec" ] && kill "$(cat "$STUB_LOG.rec")" 2>/dev/null; rm -f "$STUB_LOG.rec" ;;
+  *"pkill -INT screenrecord"*) [ "$STUB_REFUSE" = pkill ] && refuse; [ -f "$STUB_LOG.rec" ] && kill "$(cat "$STUB_LOG.rec")" 2>/dev/null; rm -f "$STUB_LOG.rec" ;;
   *"screenrecord"*) [ "$STUB_REFUSE" = screenrecord ] && refuse; echo $$ > "$STUB_LOG.rec"; trap 'exit 0' INT TERM; while :; do sleep 0.2; done ;;
   *"framestats"*) [ "$STUB_REFUSE" = framestats ] && refuse; echo "---PROFILEDATA---"; echo "---PROFILEDATA---" ;;
   *"dumpsys window"*) echo "mRotation=ROTATION_0" ;;
@@ -682,6 +733,33 @@ class WindowRefusals(unittest.TestCase):
             self.phone.window("idle-baseline", "main", self.action, settle=0.1)
         self.assertEqual(self.ran, [])
 
+    def test_a_refused_teardown_still_stops_the_recorder_before_the_refusal_propagates(self):
+        handle = self.phone.start_recording("idle-baseline-main")
+        os.environ["STUB_REFUSE"] = "pkill"
+        with self.assertRaisesRegex(SystemExit, "not your turn"):
+            self.phone.stop_recording(handle, self.folder / "main.mp4")
+        self.assertIsNotNone(handle[0].poll())
+
+    def test_a_refused_teardown_survives_local_wait_failures(self):
+        for problem in (subprocess.TimeoutExpired("screenrecord", 15), OSError("wait failed")):
+            with self.subTest(problem=type(problem).__name__):
+                handle = self.phone.start_recording("idle-baseline-main")
+                process = handle[0]
+                os.environ["STUB_REFUSE"] = "pkill"
+                try:
+                    with patch.object(process, "wait", side_effect=problem) as wait, patch.object(process, "kill", wraps=process.kill) as kill:
+                        with self.assertRaisesRegex(SystemExit, "not your turn") as refusal:
+                            self.phone.stop_recording(handle, self.folder / "main.mp4")
+                        self.assertEqual(refusal.exception.code, self.phone.refusal)
+                        kill.assert_called_once_with()
+                        wait.assert_called_once_with(timeout=15)
+                    self.assertIsNotNone(process.wait(timeout=5))
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait(timeout=5)
+                    process.stderr.close()
+
     def test_a_refusal_in_the_frame_poller_stops_the_window(self):
         os.environ["STUB_REFUSE"] = "framestats"
         with self.assertRaisesRegex(SystemExit, "during the window"):
@@ -697,6 +775,146 @@ class WindowRefusals(unittest.TestCase):
     def test_an_agentos_window_has_no_schedule_to_count_against(self):
         part = self.phone.window("pinch-zoom", "main", self.action, settle=0.1, scheduled=False)
         self.assertNotIn("touch_paths", part)
+
+
+class LoadedHostColumn(unittest.TestCase):
+    def test_unread_load_is_not_calm_but_measured_calm_and_loaded_hosts_keep_their_marks(self):
+        calm = {"cores": 12, "load1": 3.0, "swap_used_mb": 100.0}
+        for before, after, expected in (
+            (None, None, "not sampled"),
+            ({}, {}, "not sampled"),
+            ({"error": "unread"}, {"load1": None}, "not sampled"),
+            (calm, calm, "calm"),
+            (calm, None, "calm"),
+            (None, dict(calm, load1=0.0), "calm"),
+            (calm, dict(calm, load1=13.5), "LOADED: load 13.5 on 12 cores"),
+            ({"swap_used_mb": 100}, {"swap_used_mb": 563}, "LOADED: swap grew 463 MB during it"),
+        ):
+            with self.subTest(before=before, after=after):
+                host = hillclimb.host_verdict(before, after, 1.0)
+                self.assertEqual(hillclimb.host_mark({"host": host}), expected)
+
+    def test_every_table_says_beside_the_numbers_whether_the_host_was_loaded(self):
+        def part(name, host, inputs):
+            return {"part": name, "host": host, "recording_analysis": {"inputs": inputs}}
+        tap = {"kind": "touch down", "rec_s": 1.0, "response_ms": 20, "settle_ms": 300, "motion_ms": 280, "settled_before_next_input": True}
+        launch = {"kind": "launch", "rec_s": 1.0, "response_ms": 10, "settle_ms": 900, "motion_ms": 890, "settled_before_next_input": True, "usable_ms": 800, "usable_note": None}
+        raw = {"scenarios": {
+            "cold-start": [part("run1", {"under_load": True, "why": "swap grew 463 MB during it"}, [launch])],
+            "deck-open-close": [part("main", hillclimb.host_verdict({"cores": 12, "load1": 3.0}, None, 1.0), [tap])],
+            "pinch-zoom": [part("main", None, [tap])]}}
+        typing = part("typing", {"under_load": True, "why": "load 20 on 16 cores"}, [])
+        typing["recording_analysis"]["typing_echo"] = {"echoes_seen": "4 of 4", "echo_ms_p50": 20, "echo_ms_p90": 30, "echo_ms_max": 40,
+                                                   "suggestions_ms_p50": 50, "suggestions_ms_max": 60}
+        raw["scenarios"]["search-tray-type"] = [typing]
+        text = hillclimb.markdown("android", "label", raw)
+        self.assertIn("| scenario | part | host |", text)
+        self.assertIn("| cold-start | run1 | LOADED: swap grew 463 MB during it | 1 |", text)
+        self.assertIn("| deck-open-close | main | calm |", text)
+        self.assertIn("| pinch-zoom | main | not sampled |", text)
+        typing_table = text.split("## Typing echo (the address field only)\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("| scenario | part | host | keystrokes echoed | echo p50 / p90 / max ms | suggestions p50 / max ms | note |", typing_table)
+        self.assertIn("|---|---|---|---|---|---|---|", typing_table)
+        self.assertIn("| search-tray-type | typing | LOADED: load 20 on 16 cores | 4 of 4 | 20 / 30 / 40 | 50 / 60 |  |", typing_table)
+        rows = [line for line in text.splitlines() if line.startswith("| cold-start | run1 |")]
+        self.assertGreaterEqual(len(rows), 3)
+        self.assertTrue(all(line.startswith("| cold-start | run1 | LOADED") for line in rows))
+
+@unittest.skipUnless(FFMPEG, "ffmpeg isn't installed, so the typing echo check can't run here")
+class TypingEcho(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="hillclimb-test-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def clip(self, name, boxes):
+        draw = "".join(f",drawbox=x=iw*{x1}:y=ih*{y1}:w=iw*{x2 - x1}:h=ih*{y2 - y1}:color=black:t=fill" for x1, y1, x2, y2 in boxes)
+        path = self.folder / f"{name}.mp4"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c=white:s=540x1200:r=10:d=0.5{draw}",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0", str(path)], check=True)
+        return path
+
+    def test_field_echo_and_suggestions_are_timed_apart(self):
+        field_x1, field_y1, field_x2, field_y2 = hillclimb.TYPING_BOXES["android"]["field"]
+        rows_x1, rows_y1, rows_x2, rows_y2 = hillclimb.TYPING_BOXES["android"]["rows"]
+        glyph = (field_x1 + 0.01, field_y1 + 0.005, field_x1 + 0.08, field_y2 - 0.005)
+        row = (rows_x1 + 0.02, rows_y1 + 0.01, rows_x2 - 0.1, rows_y1 + 0.05)
+        parts = [self.clip("a", []), self.clip("b", [glyph]), self.clip("c", [glyph, row])]
+        listing = self.folder / "parts.txt"
+        listing.write_text("".join(f"file '{path}'\n" for path in parts))
+        video = self.folder / "video.mp4"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(video)], check=True)
+        field, rows = hillclimb.typing_regions(video, "android")
+        times = [index / 10 for index in range(len(field))]
+        inputs = [{"kind": "keystroke received by the app", "rec_s": 0.3}, {"kind": "tap", "rec_s": 1.4}]
+        found = hillclimb.typing_echo(inputs, times, field, rows, 1.5)
+        self.assertEqual(found["keystrokes"], [{"at_s": 0.3, "echo_ms": 200, "suggestions_ms": 700}])
+        self.assertEqual(found["echoes_seen"], "1 of 1")
+        self.assertNotIn("check", found)
+
+    def test_final_frame_is_included_but_the_next_input_boundary_is_exclusive(self):
+        times = [0.0, 0.3, 0.5]
+        field = [0, 0, hillclimb.TYPING_FIELD_POINTS]
+        rows = [0, 0, hillclimb.TYPING_ROWS_POINTS]
+        inputs = [{"kind": "keystroke received by the app", "rec_s": 0.3}]
+        for following in (None, {"kind": "tap", "rec_s": 0.5}, {"kind": "tap", "request_s": 0.5, "rec_s": 0.6}):
+            with self.subTest(following=following):
+                events = inputs + ([following] if following else [])
+                found = hillclimb.typing_echo(events, times, field, rows, 0.5)
+                expected = None if following else 200
+                self.assertEqual(found["keystrokes"], [{"at_s": 0.3, "echo_ms": expected, "suggestions_ms": expected}])
+
+    def test_keystrokes_the_field_box_never_shows_are_flagged(self):
+        times = [index / 10 for index in range(20)]
+        inputs = [{"kind": "keystroke received by the app", "rec_s": 0.2 + index * 0.3} for index in range(4)]
+        found = hillclimb.typing_echo(inputs, times, [0] * 20, [0] * 20, 2.0)
+        self.assertEqual(found["echoes_seen"], "0 of 4")
+        self.assertIn("field box", found["check"])
+
+
+class GesturePlacement(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="hillclimb-test-"))
+        self.telemetry = self.folder / "main.gesture-telemetry.json"
+        self.telemetry.write_text(json.dumps({"events": [
+            {"kind": "pinch", "tMs": 6529.6, "durationMs": 870}, {"kind": "pinch", "tMs": 9368.5, "durationMs": 831},
+            {"kind": "pinch", "tMs": 12140.3, "durationMs": 840}, {"kind": "pinch", "tMs": 14918.0, "durationMs": 827}]}))
+        start = 1000.0
+        self.calls = [{"kind": "gesture", "request_epoch": start + request, "epoch": start + returned}
+                      for request, returned in ((5.933, 7.783), (8.983, 10.58), (11.78, 13.361), (14.561, 16.127))]
+        self.true_start = start - 0.4
+
+    def tearDown(self):
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def test_a_telemetry_start_that_puts_gestures_before_their_calls_isnt_used(self):
+        part = {"inputs_epoch": self.calls, "telemetry_base_mac_epoch": self.true_start - 1.8, "record_start_epochs": [990.0, 1000.5]}
+        placed, how, _ = hillclimb.place_gestures(part, self.telemetry)
+        for gesture, call in zip(placed, self.calls):
+            self.assertIn("request_epoch", gesture)
+            self.assertGreaterEqual(gesture["request_epoch"], call["request_epoch"])
+            self.assertLessEqual(gesture["epoch"], call["epoch"])
+        self.assertIn("isn't used", how)
+
+    def test_conflicting_record_start_and_gesture_bounds_keep_the_original_call_window(self):
+        self.telemetry.write_text(json.dumps({"events": [{"kind": "pinch", "tMs": 6000}]}))
+        calls = [{"kind": "gesture", "request_epoch": 1005, "epoch": 1006}]
+        part = {"inputs_epoch": calls, "telemetry_base_mac_epoch": 997.5, "record_start_epochs": [997, 998]}
+        placed, how, note = hillclimb.place_gestures(part, self.telemetry)
+        self.assertEqual(placed, calls)
+        self.assertGreaterEqual(placed[0]["request_epoch"], calls[0]["request_epoch"])
+        self.assertLessEqual(placed[0]["epoch"], calls[0]["epoch"])
+        self.assertIn("conflict", how)
+        self.assertIn("isn't used", how)
+        self.assertIsNone(note)
+
+    def test_a_telemetry_start_the_calls_agree_with_gives_exact_times(self):
+        part = {"inputs_epoch": self.calls, "telemetry_base_mac_epoch": self.true_start + 0.3, "record_start_epochs": [990.0, 1000.5]}
+        placed, how, _ = hillclimb.place_gestures(part, self.telemetry)
+        self.assertAlmostEqual(placed[0]["epoch"], self.true_start + 0.3 + 6.5296, places=3)
+        self.assertNotIn("request_epoch", placed[0])
+        self.assertIn("checked against", how)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import { lookIsNative, MaterialMenuView, materialMenuIsNative, type MaterialMenu
 import Animated, { Easing, runOnJS, useAnimatedStyle, useSharedValue, withDelay, withSpring, withTiming } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { withAlpha } from "../../lib/color";
+import { menuTint } from "../../lib/menuTint";
 import { insetRect, keepAbove, MENU_MARGIN, menuAt, menuHeight, menuOnTrigger, menuShrink, roomAbove, type MenuAlign, type MenuLimits, type Point, type Rect } from "../../lib/menuPlace";
 import { useReduceMotion } from "./contrast";
 import { focusForScreenReader } from "./coverFocus";
@@ -67,12 +68,13 @@ export const useMenuFloor = () => useContext(MenuFloorContext);
 const PRESS = menuLook.pressInset;
 
 const MATERIAL = !menuLook.frosted;
+const FROSTED = Platform.OS !== "android" && menuLook.frosted;
 
 export const menuDrawsGlass = (frost: "thin" | "glass", source: string | null, nativeLook: boolean, nativeGlass: boolean, solidChrome: boolean) => frost === "glass" && source !== null && nativeLook && nativeGlass && !solidChrome;
 
 function useMenuGlass(source: string | null) {
   const solidChrome = useSolidChrome();
-  return !MATERIAL && menuDrawsGlass(menuLook.frost, source, lookIsNative(), usesGlass(), solidChrome);
+  return FROSTED && menuDrawsGlass(menuLook.frost, source, lookIsNative(), usesGlass(), solidChrome);
 }
 
 const CHECK_TRAILING = menuLook.checkSide === "trailing";
@@ -80,7 +82,7 @@ const CHECK_TRAILING = menuLook.checkSide === "trailing";
 const SCRIM_ACCESSIBILITY = Platform.OS === "android" ? ({ accessible: false, importantForAccessibility: "no" } as const) : ({ accessibilityLabel: "Dismiss" } as const);
 const CHECK_SHIFT = CHECK_TRAILING ? 0 : menuLook.labelInsetChecked - menuLook.labelInset;
 
-type Props = { items: MenuItem[]; place?: ViewStyle; placer?: MenuPlacer; anchorRect?: Rect | null; onDismiss: (chosen?: boolean) => void; dimmed?: boolean; origin?: string; frost?: string | null; glassSource?: string; shown?: boolean; privately?: boolean };
+type Props = { items: MenuItem[]; place?: ViewStyle; placer?: MenuPlacer; anchorRect?: Rect | null; onDismiss: (chosen?: boolean) => void; dimmed?: boolean; origin?: string; frost?: string | null; glassSource?: string; shown?: boolean; privately?: boolean; spaceTint?: string | null };
 
 const menuDot = { width: startLayout.pageDot, height: startLayout.pageDot, borderRadius: startLayout.pageDot / 2 } as const;
 
@@ -360,10 +362,12 @@ function MaterialMenu({ items, place, placer, onDismiss, origin = "top", shown =
   );
 }
 
-function ClassicMenu({ items, place, placer, onDismiss, dimmed = false, origin = "top", frost, glassSource, shown = true, privately = false }: Props) {
+function ClassicMenu({ items, place, placer, onDismiss, dimmed = false, origin = "top", frost, glassSource, shown = true, privately = false, spaceTint }: Props) {
   const theme = useTheme();
   const menuDark = theme.dark;
-  const paint = menuDark ? menuInk.dark : menuInk.light;
+  const tint = spaceTint && !privately ? menuTint(spaceTint, menuDark) : null;
+  const basePaint = menuDark ? menuInk.dark : menuInk.light;
+  const paint = tint ? { ...basePaint, icon: tint.accent } : basePaint;
   const reduceMotion = useReduceMotion();
   const frostAround = useMenuFrost();
   const frostSource = frost === undefined ? frostAround : frost;
@@ -535,7 +539,8 @@ function ClassicMenu({ items, place, placer, onDismiss, dimmed = false, origin =
         style={[styles.panel, { boxShadow: menuLook.shadow, borderColor: glassFace ? ink.clear : paint.rim, transformOrigin: spot.origin }, spot.place, spot.maxHeight === undefined ? null : { maxHeight: spot.maxHeight }, revealed ? null : styles.unseen, grow]}
       >
         <MenuMaterial source={source} glass={glassFace} privately={privately} dark={menuDark} fill={paint.fill} solid={paint.solid} radius={concentricRadius(menuLook.radius, menuLook.rim)} style={[styles.material, spot.maxHeight === undefined ? null : { maxHeight: spot.maxHeight - 2 * menuLook.rim }]}>
-          {MATERIAL || glassFace ? null : <View pointerEvents="none" style={[styles.specular, { backgroundColor: paint.specular }]} />}
+          {!FROSTED || glassFace ? null : <View pointerEvents="none" style={[styles.specular, { backgroundColor: paint.specular }]} />}
+          {tint ? <View testID="drawnMenuTint" pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: tint.wash }]} /> : null}
           <ScrollView testID="drawnMenuRows" keyboardShouldPersistTaps="handled" style={styles.scroll} contentContainerStyle={styles.rows} bounces={false} overScrollMode="never" onContentSizeChange={(_width, height) => setContent(height + 2 * menuLook.rim)}>
           <Animated.View style={rowsFade}>
           {page ? (
@@ -556,7 +561,7 @@ function ClassicMenu({ items, place, placer, onDismiss, dimmed = false, origin =
 }
 
 export function MenuMaterial({ source, glass = false, privately = false, dark, fill, solid, radius, style, children }: { source: string | null; glass?: boolean; privately?: boolean; dark: boolean; fill: string; solid: string; radius: number; style?: StyleProp<ViewStyle>; children: ReactNode }) {
-  if (!source || !lookIsNative() || MATERIAL) return <View style={[style, { backgroundColor: solid, borderRadius: radius }]}>{children}</View>;
+  if (!FROSTED || !source || !lookIsNative()) return <View style={[style, { backgroundColor: solid, borderRadius: radius }]}>{children}</View>;
   return (
     <LookFrost source={source} variant={glass ? "glass" : "thin"} privately={privately} overlay={glass} cornerRadius={radius} fill={ink.clear} dark={dark} style={style}>
       {glass ? null : <View testID="menuMaterialFill" pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: fill }]} />}
@@ -619,7 +624,7 @@ const widthOf = (place: ViewStyle) => (typeof place.width === "number" ? place.w
 
 type FloatingProps = Omit<Props, "shown" | "origin" | "placer" | "place"> & { place?: ViewStyle; anchor?: RefObject<ViewInstance | null>; anchorShift?: number; at?: Point | null; align?: MenuAlign; floor?: number | null };
 
-export function FloatingMenu({ items, place = {}, onDismiss, anchor, anchorShift = 0, at, align, floor, dimmed, frost, privately }: FloatingProps) {
+export function FloatingMenu({ items, place = {}, onDismiss, anchor, anchorShift = 0, at, align, floor, dimmed, frost, privately, spaceTint }: FloatingProps) {
   const material = useDesign() === "material";
   const hostFrame = useOverlayFrame();
   const insets = useSafeAreaInsets();
@@ -647,7 +652,7 @@ export function FloatingMenu({ items, place = {}, onDismiss, anchor, anchorShift
       : null;
   return (
     <Portal exitMs={menuExitMs(dimmed)}>
-      <Menu items={items} place={{ ...place, width }} placer={placer} anchorRect={anchorRect} shown={placer !== undefined} dimmed={dimmed} privately={privately} frost={frost === undefined ? frostAround : frost} onDismiss={onDismiss} />
+      <Menu items={items} place={{ ...place, width }} placer={placer} anchorRect={anchorRect} shown={placer !== undefined} dimmed={dimmed} privately={privately} spaceTint={spaceTint} frost={frost === undefined ? frostAround : frost} onDismiss={onDismiss} />
     </Portal>
   );
 }

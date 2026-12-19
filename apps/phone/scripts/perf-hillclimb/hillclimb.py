@@ -85,6 +85,15 @@ EXPECTED_STATE = {
         "bar-swipe-to-deck": [(r"PAGELAB perf deck pull \d+ms", 4, "the bar swipe pulling the deck"), (r"PAGELAB perf card open \d+ms", 4, "the card tap closing the deck")],
     },
 }
+TYPING_BOXES = {
+    "android": {"field": (0.061, 0.704, 0.704, 0.746), "rows": (0.0, 0.756, 1.0, 0.97)},
+    "ios": {"field": (0.06, 0.33, 0.70, 0.375), "rows": (0.0, 0.385, 1.0, 0.62)},
+}
+TYPING_FIELD_SIZE = (140, 20)
+TYPING_ROWS_SIZE = (140, 60)
+TYPING_LEVELS = 24
+TYPING_FIELD_POINTS = 12
+TYPING_ROWS_POINTS = 20
 USABLE_SCENARIOS = {"cold-start", "warm-start", "tab-switch"}
 USABLE_KINDS = {"launch", "resume", "touch down", "gesture", "swipe", "pan", "fling"}
 USABLE_SIZE = (192, 320)
@@ -355,6 +364,48 @@ def usable_page(entries, times, images, end):
     return results
 
 
+def crop_expression(box):
+    x1, y1, x2, y2 = box
+    return f"iw*{x2 - x1:.4f}:ih*{y2 - y1:.4f}:iw*{x1:.4f}:ih*{y1:.4f}"
+
+
+def typing_regions(video, platform, keep=None):
+    boxes = TYPING_BOXES[platform]
+    field_rows, _ = frame_rows(video, crop=crop_expression(boxes["field"]), size=TYPING_FIELD_SIZE, levels=TYPING_LEVELS)
+    list_rows, _ = frame_rows(video, crop=crop_expression(boxes["rows"]), size=TYPING_ROWS_SIZE, levels=TYPING_LEVELS)
+    if len(field_rows) != len(list_rows):
+        raise RuntimeError(f"the field and suggestion passes over {Path(video).name} decoded {len(field_rows)} and {len(list_rows)} frames")
+    if keep is None:
+        keep = [index for index, row in enumerate(field_rows) if row[0] >= 0]
+    return [field_rows[index][2] or 0 for index in keep], [list_rows[index][2] or 0 for index in keep]
+
+
+def typing_echo(inputs, times, field, rows, end):
+    found = []
+    for index, event in enumerate(inputs):
+        if not event["kind"].startswith("keystroke"):
+            continue
+        start = event["rec_s"]
+        following = inputs[index + 1] if index + 1 < len(inputs) else None
+        limit = following.get("request_s", following["rec_s"]) if following else end
+        echo = next((at for at, count in zip(times, field) if start <= at <= limit and (following is None or at < limit) and count >= TYPING_FIELD_POINTS), None)
+        listed = next((at for at, count in zip(times, rows) if start <= at <= limit and (following is None or at < limit) and count >= TYPING_ROWS_POINTS), None)
+        found.append({"at_s": round(start, 3), "echo_ms": round((echo - start) * 1000) if echo is not None else None,
+                      "suggestions_ms": round((listed - start) * 1000) if listed is not None else None})
+    echoes = sorted(entry["echo_ms"] for entry in found if entry["echo_ms"] is not None)
+    lists = sorted(entry["suggestions_ms"] for entry in found if entry["suggestions_ms"] is not None)
+    result = {"keystrokes": found, "echoes_seen": f"{len(echoes)} of {len(found)}",
+              "echo_ms_p50": percentile(echoes, 0.5), "echo_ms_p90": percentile(echoes, 0.9), "echo_ms_max": max(echoes, default=None),
+              "suggestions_ms_p50": percentile(lists, 0.5), "suggestions_ms_max": max(lists, default=None),
+              "rule": (f"echo is the first frame after the app received the keystroke in which the address field's own box changed in at least {TYPING_FIELD_POINTS} of its "
+                       f"{TYPING_FIELD_SIZE[0]} x {TYPING_FIELD_SIZE[1]} points by more than {TYPING_LEVELS} grey levels (the caret's blink stays under that); suggestions is the first such "
+                       f"change of at least {TYPING_ROWS_POINTS} points in the suggestion rows' box; both are looked for only until the next input")}
+    if found and len(echoes) * 2 < len(found):
+        result["check"] = (f"the field box showed an echo for only {len(echoes)} of {len(found)} keystrokes, so TYPING_BOXES may no longer match the layout "
+                           "(README, When the layout moves); these echo times aren't evidence")
+    return result
+
+
 def interactions_from(inputs, changes, end, frames=None, settle_gap=0.5, decoded=None):
     results = []
     for index, event in enumerate(inputs):
@@ -418,7 +469,7 @@ def interactions_from(inputs, changes, end, frames=None, settle_gap=0.5, decoded
     return results
 
 
-def recording_analysis(video, frames_dir, fps, walls=None, epoch0=None, inputs_epoch=None, frames_epoch=None, window_end_epoch=None, ios=None, usable=False):
+def recording_analysis(video, frames_dir, fps, walls=None, epoch0=None, inputs_epoch=None, frames_epoch=None, window_end_epoch=None, ios=None, usable=False, platform=None):
     if not video.exists() or video.stat().st_size == 0:
         return {"error": "no recording"}
     timing_note = None
@@ -515,6 +566,13 @@ def recording_analysis(video, frames_dir, fps, walls=None, epoch0=None, inputs_e
             inputs.append(entry)
         frame_times = [(at - epoch0, duration) for at, duration in frames_epoch] if frames_epoch is not None else None
         result["inputs"] = interactions_from(inputs, changes, end, frame_times, decoded=decoded)
+        if platform in TYPING_BOXES and any(entry["kind"].startswith("keystroke") for entry in inputs):
+            try:
+                field, listed = typing_regions(video, platform, keep=output_index if ios is not None else None)
+                inside = [k for k, at in enumerate(times) if at <= covered]
+                result["typing_echo"] = typing_echo(inputs, [times[k] for k in inside], [field[k] for k in inside], [listed[k] for k in inside], end)
+            except (RuntimeError, IndexError) as problem:
+                result["typing_echo"] = {"error": f"typing echo unmeasured: {problem}"[:300]}
         if usable and any(entry["kind"] in USABLE_KINDS for entry in inputs):
             try:
                 images = thumbnails(video)
@@ -878,11 +936,20 @@ class Android:
     def stop_recording(self, handle, local):
         process, remote = handle
         still_recording = process.poll() is None
-        self.shell("pkill -INT screenrecord")
+        try:
+            self.shell("pkill -INT screenrecord")
+        except BaseException:
+            try:
+                process.kill()
+                process.wait(timeout=15)
+            except BaseException:
+                pass
+            raise
         try:
             process.wait(timeout=15)
         except subprocess.TimeoutExpired:
             process.kill()
+            process.wait(timeout=15)
         hold(1.0)
         partial = local.with_name(local.name + ".partial")
         partial.unlink(missing_ok=True)
@@ -1667,7 +1734,7 @@ def git_commit():
     return result.stdout.strip() or None
 
 
-ANALYSIS_VERSION = 14
+ANALYSIS_VERSION = 16
 FRAME_RATE = {"android": 120, "ios": 30}
 IOS_STATUS_CLOCK = "iw*0.32:ih*0.045:iw*0.04:ih*0.004"
 IOS_POINTS = (402, 874)
@@ -1917,6 +1984,9 @@ def file_sha1(path):
         return f"unreadable: {type(problem).__name__}"
 
 
+TELEMETRY_BASE_SLACK_S = 0.05
+
+
 def place_gestures(part, telemetry_path):
     noted = part.get("inputs_epoch") or []
     kept = [event for event in noted if event["kind"] in ("tap", "launch", "resume")]
@@ -1927,27 +1997,34 @@ def place_gestures(part, telemetry_path):
     base = part.get("telemetry_base_mac_epoch")
     paired = bool(calls) and len(swipes) == len(calls)
     earliest = latest = None
-    if not base:
-        taps = [event for event in events if event.get("kind") == "tap"]
-        pressed = [event for event in kept if event["kind"] == "tap" and "request_epoch" in event]
-        pairs = (list(zip(taps, pressed)) if len(taps) == len(pressed) else []) + (list(zip(swipes, calls)) if paired else [])
-        bounds = [(call["request_epoch"] - event["tMs"] / 1000, call["epoch"] - event["tMs"] / 1000) for event, call in pairs]
-        bounds += [tuple(part["record_start_epochs"])] if part.get("record_start_epochs") else []
-        if bounds and max(low for low, _ in bounds) <= min(high for _, high in bounds):
-            earliest, latest = max(low for low, _ in bounds), min(high for _, high in bounds)
-            sources = [f"{len(pairs)} telemetry {'inputs' if len(pairs) != 1 else 'input'} inside {'their calls' if len(pairs) != 1 else 'its call'}"] if pairs else []
-            sources += ["the record start call"] if part.get("record_start_epochs") else []
+    sources = []
+    taps = [event for event in events if event.get("kind") == "tap"]
+    pressed = [event for event in kept if event["kind"] == "tap" and "request_epoch" in event]
+    pairs = (list(zip(taps, pressed)) if len(taps) == len(pressed) else []) + (list(zip(swipes, calls)) if paired else [])
+    bounds = [(call["request_epoch"] - event["tMs"] / 1000, call["epoch"] - event["tMs"] / 1000) for event, call in pairs]
+    bounds += [tuple(part["record_start_epochs"])] if part.get("record_start_epochs") else []
+    if bounds and max(low for low, _ in bounds) <= min(high for _, high in bounds):
+        earliest, latest = max(low for low, _ in bounds), min(high for _, high in bounds)
+        sources = [f"{len(pairs)} telemetry {'inputs' if len(pairs) != 1 else 'input'} inside {'their calls' if len(pairs) != 1 else 'its call'}"] if pairs else []
+        sources += ["the record start call"] if part.get("record_start_epochs") else []
+    base_agrees = bool(base) and (not bounds or (earliest is not None and earliest - TELEMETRY_BASE_SLACK_S <= base <= latest + TELEMETRY_BASE_SLACK_S))
     if calls and not paired:
         placed = calls
         how = f"agent-device's telemetry has {len(swipes)} gestures for {len(calls)} gesture calls, so each gesture is bounded by its own call's request and return"
-    elif base:
+    elif base_agrees:
         placed = stored or [{"kind": event.get("kind", "gesture"), "epoch": base + event["tMs"] / 1000,
                              **({"release_epoch": base + (event["tMs"] + event["durationMs"]) / 1000} if isinstance(event.get("durationMs"), (int, float)) else {})} for event in swipes]
-        how = "at agent-device's gesture telemetry time, counted from the recording start in the telemetry file's name"
+        how = "at agent-device's gesture telemetry time, counted from the recording start in the telemetry file's name" + (
+            f", checked against {' and '.join(sources)}, which allow that start" if earliest is not None else "")
     elif earliest is not None:
         placed = [{"kind": event.get("kind", "gesture"), "request_epoch": earliest + event["tMs"] / 1000, "epoch": latest + event["tMs"] / 1000} for event in swipes]
-        how = (f"the telemetry file's name gives no recording start, so {' and '.join(sources)} bound it to a {round((latest - earliest) * 1000)} ms span, "
+        reason = (f"the recording start in the telemetry file's name falls {abs(base - (earliest if base < earliest else latest)) * 1000:.0f} ms outside the span "
+                  f"{' and '.join(sources)} allow, so it isn't used" if base else "the telemetry file's name gives no recording start")
+        how = (f"{reason}; {' and '.join(sources)} bound the start to a {round((latest - earliest) * 1000)} ms span, "
                "and each gesture is bounded by that span like a tap")
+    elif bounds:
+        placed = calls
+        how = "the telemetry bounds conflict, so the recording start in the telemetry file's name isn't used; each gesture is bounded by its own call's request and return"
     else:
         placed = calls
         how = "the telemetry couldn't be placed on the Mac's clock, so each gesture is bounded by its own call's request and return"
@@ -1988,7 +2065,7 @@ def analyse_part(platform, out, name, part):
         keys, extra["keystrokes"] = ios_keystrokes(out / name / f"{part['part']}-log.txt")
         inputs_epoch = sorted(inputs_epoch + keys, key=lambda event: event["epoch"])
     analysis = recording_analysis(video, frames_dir, FRAME_RATE[platform], walls=walls, inputs_epoch=inputs_epoch,
-                                  frames_epoch=frames_epoch, window_end_epoch=window_end_epoch, ios=ios, usable=name in USABLE_SCENARIOS)
+                                  frames_epoch=frames_epoch, window_end_epoch=window_end_epoch, ios=ios, usable=name in USABLE_SCENARIOS, platform=platform)
     analysis["gesture_telemetry_sha1"] = file_sha1(telemetry)
     if gestures_placed:
         analysis["gesture_placement"] = gestures_placed
@@ -2077,11 +2154,14 @@ def build_bundle(platform, label):
             earlier = next((e for e in analysed.get(name, []) if e.get("part") == part.get("part") and part.get("capture_id") and e.get("capture_id") == part.get("capture_id")), None)
             frames_dir = out / "frames" / name / part["part"]
             cached = (earlier or {}).get("recording_analysis") or {}
+            typing_expected = platform in TYPING_BOXES and any(entry["kind"].startswith("keystroke")
+                                                                    for entry in (cached.get("inputs") or []) + (part.get("inputs_epoch") or []))
             stills = len(list(frames_dir.glob("*.jpg"))) if frames_dir.is_dir() else -1
             telemetry = (out / part["recording"]).with_name(f"{Path(part['recording']).stem}.gesture-telemetry.json")
             if (cached.get("analysis_version") == ANALYSIS_VERSION and cached.get("capture_id") == part.get("capture_id") and cached.get("frames_extracted") == stills
                     and cached.get("gesture_telemetry_sha1") == file_sha1(telemetry) and not str(cached.get("gesture_telemetry_sha1")).startswith("unreadable")
-                    and "error" not in cached):
+                    and "error" not in cached and "error" not in (cached.get("typing_echo") or {})
+                    and (not typing_expected or cached.get("typing_echo"))):
                 part["recording_analysis"] = cached
                 part["clock"] = earlier.get("clock")
                 part["frames"] = earlier.get("frames")
@@ -2107,6 +2187,36 @@ def cell(value):
     return "–" if value is None else str(value)
 
 
+def host_mark(part):
+    host = part.get("host")
+    if not isinstance(host, dict):
+        return "not sampled"
+    if not host.get("under_load") and all(
+            (sample or {}).get("load1") is None for sample in (host.get("before"), host.get("after"))):
+        return "not sampled"
+    return f"LOADED: {host.get('why')}" if host.get("under_load") else "calm"
+
+
+def add_host_column(lines, raw):
+    marks = {(name, str(part.get("part"))): host_mark(part).replace("|", "/") for name, parts in raw["scenarios"].items() for part in parts}
+    placed = []
+    in_table = False
+    for line in lines:
+        cells = line.split(" | ") if line.startswith("| ") else None
+        if line.startswith("| scenario | part |"):
+            in_table = True
+            placed.append(line.replace("| scenario | part |", "| scenario | part | host |", 1))
+        elif in_table and line.startswith("|---"):
+            placed.append("|---" + line)
+        elif in_table and cells and len(cells) > 2:
+            name, part = cells[0][2:], cells[1]
+            placed.append(" | ".join([cells[0], cells[1], marks.get((name, part), "not sampled")] + cells[2:]))
+        else:
+            in_table = False
+            placed.append(line)
+    return placed
+
+
 def markdown(platform, label, raw):
     lines = [f"# Phone perf bundle: {platform}, {label}", ""]
     for key in ("commit", "build", "device", "captured_at", "harness_commit"):
@@ -2118,7 +2228,7 @@ def markdown(platform, label, raw):
         lines.append(f"- **capture host:** {host['host']} ({details}){'; ' + raw['host_rule'] if raw.get('host_rule') else ''}")
     loaded = [f"{name}/{part.get('part')}" for name, parts in raw["scenarios"].items() for part in parts if (part.get("host") or {}).get("under_load")]
     if loaded:
-        lines.append(f"- **timings taken with the host under load:** {', '.join(loaded)} (each one's note says why)")
+        lines.append(f"- **timings taken with the host under load:** {', '.join(loaded)} (the host column beside each row says why)")
     physical = platform == "ios" and isinstance(raw.get("device"), dict) and raw["device"].get("physical_iphone")
     if physical:
         lines += ["", "**A physical iPhone.** Frame health per window is the device's own (`device_frame_health`, from agent-device's perf frames). The device has no status bar override, so each recording is placed on the Mac's clock by agent-device's recording start and counts as aligned only when every tap and gesture agent-device stamped is followed by a changed frame within 1 s (the Alignment table). CPU and the app's PAGELAB log aren't read on the device, so the probe tables and state checks are empty there."]
@@ -2138,8 +2248,6 @@ def markdown(platform, label, raw):
             start = (part.get("am_start") or {}).get("TotalTime") or part.get("open_command_ms")
             analysis_error = analysis.get("error") or analysis.get("input_timing")
             invalid = f"INVALID: {part['invalid']}" if part.get("invalid") else None
-            if (part.get("host") or {}).get("under_load"):
-                invalid = "; ".join(filter(None, [invalid, f"host under load: {part['host']['why']}"]))
             note = "; ".join(filter(None, [invalid, analysis.get("gestures_unplaced"), part.get("skipped") or part.get("error") or analysis_error or part.get("note")]))
             lines.append("| " + " | ".join([name, part.get("part", ""), cell(digest.get("inputs")),
                                            f"{cell(digest.get('response_ms_p50'))} / {cell(digest.get('response_ms_max'))}",
@@ -2165,6 +2273,17 @@ def markdown(platform, label, raw):
                     if aligned.get("verdict") == "proven" and aligned.get("tap_stamps"):
                         detail = f"{detail}; {aligned['tap_stamps']}"
                     lines.append(f"| {name} | {part.get('part')} | {aligned.get('verdict')} | {str(detail).replace('|', '/')} |")
+    typing_rows = []
+    for name in SCENARIO_NAMES:
+        for part in raw["scenarios"].get(name, []):
+            echo = (part.get("recording_analysis") or {}).get("typing_echo")
+            if echo:
+                note = echo.get("check") or echo.get("error") or ""
+                typing_rows.append(f"| {name} | {part.get('part')} | {cell(echo.get('echoes_seen'))} | {cell(echo.get('echo_ms_p50'))} / {cell(echo.get('echo_ms_p90'))} / {cell(echo.get('echo_ms_max'))} | "
+                                   f"{cell(echo.get('suggestions_ms_p50'))} / {cell(echo.get('suggestions_ms_max'))} | {note} |")
+    if typing_rows:
+        lines += ["", "## Typing echo (the address field only)", "", "Echo is the first change inside the address field's own box after the app received each keystroke; suggestions is the first change in the suggestion rows below it. Both are measured on the recording, apart from the rest of the screen, so the tray's own motion doesn't count as an echo; each part's `typing_echo.rule` gives the thresholds.", "",
+                  "| scenario | part | keystrokes echoed | echo p50 / p90 / max ms | suggestions p50 / max ms | note |", "|---|---|---|---|---|---|"] + typing_rows
     usable_rows = []
     for name in SCENARIO_NAMES:
         for part in raw["scenarios"].get(name, []):
@@ -2209,7 +2328,7 @@ def markdown(platform, label, raw):
             rss_cell = f" {cell(point.get('rss_total_mb'))} |" if with_rss else ""
             lines.append(f"| {point['at']} | {cell(point.get('total_mb'))} | {cell(point.get('app_mb'))} | {cell(point.get('app_pid'))} |{rss_cell}" if not point.get("error") else f"| {point['at']} | unmeasured: {str(point['error']).replace('|', '/')} | | |" + (" |" if with_rss else ""))
     lines += ["", f"Recordings are `<scenario>/<part>.mp4`; frames are `frames/<scenario>/<part>/NNNNN.jpg` at {FRAME_RATE[platform]} fps on each recording's timeline (frame n at (n - 1) / {FRAME_RATE[platform]} s), the same timeline as every input's `at s`. Raw dumps sit beside each recording.", ""]
-    return "\n".join(lines)
+    return "\n".join(add_host_column(lines, raw))
 
 
 def scenario_list(only):

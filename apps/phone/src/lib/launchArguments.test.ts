@@ -42,11 +42,13 @@ test("numbers, whole numbers and steps parse as Compose's do", () => {
 });
 
 test("the motion captures only work in demo mode", () => {
-  const outside = parseLaunchArguments({ BrowsePagerFreeze: "0.4", BrowsePagerScript: true, BrowseLoadFreeze: "0.6" });
+  const outside = parseLaunchArguments({ BrowsePagerFreeze: "0.4", BrowsePagerScript: true, BrowseLoadFreeze: "0.6", BrowseJsStall: "200" });
   assert.equal(outside.pagerFreeze, null);
   assert.equal(outside.pagerScript, false);
   assert.equal(outside.loadFreeze, null);
-  const demo = parseLaunchArguments({ ArdiaDemo: "YES", BrowsePagerFreeze: "-0.4", BrowsePagerScript: "YES", BrowseLoadFreeze: "0.6" });
+  assert.equal(outside.jsStallMs, null);
+  const demo = parseLaunchArguments({ ArdiaDemo: "YES", BrowsePagerFreeze: "-0.4", BrowsePagerScript: "YES", BrowseLoadFreeze: "0.6", BrowseJsStall: "200" });
+  assert.equal(demo.jsStallMs, 200);
   assert.equal(demo.pagerFreeze, -0.4);
   assert.equal(demo.pagerScript, true);
   assert.equal(demo.loadFreeze, 0.6);
