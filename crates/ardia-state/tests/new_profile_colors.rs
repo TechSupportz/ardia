@@ -73,3 +73,14 @@ fn green_is_offered_before_a_colour_repeats() {
     }
     assert_eq!(create(&mut w, "Ninth"), ProfileColor::Green);
 }
+
+#[test]
+fn neutral_is_offered_once_every_other_colour_is_in_use() {
+    let mut w = World::new();
+    w.open();
+    let mut seen = vec![ProfileColor::Green];
+    for index in 0..ProfileColor::NEW_PROFILE_CYCLE.len() {
+        seen.push(create(&mut w, &format!("Profile {index}")));
+    }
+    assert_eq!(create(&mut w, "Ninth"), ProfileColor::Neutral, "{seen:?}");
+}

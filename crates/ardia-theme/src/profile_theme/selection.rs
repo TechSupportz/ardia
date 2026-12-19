@@ -1,18 +1,59 @@
 use super::{
     MAX_FALLBACK_ALPHA, MIN_SELECTION_LIGHTNESS, RgbaColor, SIDEBAR_TEXT_CONTRAST, backdrop_over,
-    ink_at_contrast, overlay_at, selection_lightness_delta, tokens, visible_selection,
+    ink_at_contrast, overlay_at, selection_lightness_delta, visible_selection, worst_contrast,
 };
 
-pub(super) fn tab_selected(dark: bool, adaptive_ink: bool, backdrops: &[RgbaColor]) -> RgbaColor {
+pub(super) fn tab_selected(
+    fill: RgbaColor,
+    dark: bool,
+    adaptive_ink: bool,
+    backdrops: &[RgbaColor],
+) -> RgbaColor {
+    if dark && adaptive_ink {
+        let ink = ink_at_contrast(backdrops, dark, SIDEBAR_TEXT_CONTRAST);
+        return selection_under_ink(fill, ink, backdrops);
+    }
+    let shown = visible_fill(fill, dark, backdrops);
+    if title_reads(shown, dark, backdrops) {
+        return shown;
+    }
+    let rows: Vec<_> = backdrops.iter().map(|b| backdrop_over(shown, *b)).collect();
+    let toned = selection_under_ink(
+        shown,
+        ink_at_contrast(&rows, dark, SIDEBAR_TEXT_CONTRAST),
+        backdrops,
+    );
+    if title_reads(toned, dark, backdrops) {
+        return toned;
+    }
+    solid_pill(dark, backdrops).unwrap_or(toned)
+}
+
+pub(super) fn visible_fill(fill: RgbaColor, dark: bool, backdrops: &[RgbaColor]) -> RgbaColor {
+    let contrast = if dark {
+        RgbaColor::WHITE
+    } else {
+        RgbaColor::BLACK
+    };
+    visible_selection(fill, contrast, backdrops)
+}
+
+fn title_reads(pill: RgbaColor, dark: bool, backdrops: &[RgbaColor]) -> bool {
+    let rows: Vec<_> = backdrops.iter().map(|b| backdrop_over(pill, *b)).collect();
+    let ink = ink_at_contrast(&rows, dark, SIDEBAR_TEXT_CONTRAST);
+    worst_contrast(ink, &rows) >= SIDEBAR_TEXT_CONTRAST
+}
+
+fn solid_pill(dark: bool, backdrops: &[RgbaColor]) -> Option<RgbaColor> {
+    let grey = |level: u8| RgbaColor::rgba8(level, level, level, 1.0);
+    let mut levels: Vec<u8> = (0..=u8::MAX).collect();
     if !dark {
-        return visible_selection(tokens::ARC_SELECTED_FILL_LIGHT, RgbaColor::BLACK, backdrops);
+        levels.reverse();
     }
-    let fill = tokens::ARC_SELECTED_FILL_DARK;
-    if !adaptive_ink {
-        return fill;
-    }
-    let ink = ink_at_contrast(backdrops, dark, SIDEBAR_TEXT_CONTRAST);
-    selection_under_ink(fill, ink, backdrops)
+    levels.into_iter().map(grey).find(|pill| {
+        selection_lightness_delta(*pill, backdrops) >= MIN_SELECTION_LIGHTNESS
+            && title_reads(*pill, dark, backdrops)
+    })
 }
 
 fn selection_under_ink(fill: RgbaColor, ink: RgbaColor, backdrops: &[RgbaColor]) -> RgbaColor {
@@ -127,7 +168,7 @@ mod tests {
         for end in [0x767676, 0xb0b0b0] {
             let tints = [RgbaColor::BLACK, RgbaColor::hex(end)];
             let sidebar = adaptive_dark_window(&tints).sidebar_ink();
-            assert_eq!(sidebar.roles.tab_selected, tokens::ARC_SELECTED_FILL_DARK);
+            assert_eq!(sidebar.roles.tab_selected, tokens::roles(true).tab_selected);
         }
     }
 
@@ -138,7 +179,7 @@ mod tests {
             let window = adaptive_dark_window(&[tint]);
             assert_eq!(
                 window.roles.tab_selected,
-                tokens::ARC_SELECTED_FILL_DARK,
+                tokens::roles(true).tab_selected,
                 "{rgb:x}"
             );
             assert_eq!(window.row_selected_text, RgbaColor::WHITE, "{rgb:x}");
