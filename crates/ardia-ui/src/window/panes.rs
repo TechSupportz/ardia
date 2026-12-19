@@ -21,8 +21,10 @@ use crate::window::layout::{ChromeLayout, Rect};
 use crate::window::parts::PaneParts;
 
 mod draws;
+mod redraw;
 
 pub use draws::{TabStripSpec, draw_card, draw_sidebar, draw_tab_strip};
+pub use redraw::{Redraw, redraw_here, redraw_here_keeping_parts, redraw_part};
 
 pub struct ChromeProps {
     state: Arc<BrowserState>,
@@ -556,66 +558,12 @@ thread_local! {
     static DRAWING_PANE: Cell<Option<EntityId>> = const { Cell::new(None) };
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Redraw {
-    pane: Option<EntityId>,
-    part: Option<EntityId>,
-    keeps_parts: bool,
-}
-
 #[cfg(test)]
 pub(crate) fn in_pane_for_test<R>(pane: EntityId, f: impl FnOnce() -> R) -> R {
     let prev = DRAWING_PANE.with(|cell| cell.replace(Some(pane)));
     let out = f();
     DRAWING_PANE.with(|cell| cell.set(prev));
     out
-}
-
-pub fn redraw_here() -> Redraw {
-    Redraw {
-        pane: DRAWING_PANE.with(Cell::get),
-        part: None,
-        keeps_parts: false,
-    }
-}
-
-pub fn redraw_here_keeping_parts() -> Redraw {
-    Redraw {
-        pane: DRAWING_PANE.with(Cell::get),
-        part: None,
-        keeps_parts: true,
-    }
-}
-
-pub fn redraw_part() -> Redraw {
-    Redraw {
-        pane: DRAWING_PANE.with(Cell::get),
-        part: crate::window::parts::drawing_part(),
-        keeps_parts: true,
-    }
-}
-
-impl Redraw {
-    pub fn run(self, window: &mut Window, cx: &mut App) {
-        let parts = self
-            .pane
-            .and_then(|pane| cx.try_global::<Panes>()?.parts.get(&pane).cloned());
-        if let Some(parts) = &parts {
-            parts.note_activity();
-        }
-        match (self.part, self.pane) {
-            (Some(part), _) => cx.notify(part),
-            (None, Some(pane)) => {
-                if !self.keeps_parts
-                    && let Some(parts) = parts
-                {
-                    parts.invalidate(cx);
-                }
-                cx.notify(pane)
-            }
-            (None, None) => window.refresh(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
