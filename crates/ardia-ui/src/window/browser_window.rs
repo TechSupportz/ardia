@@ -4831,9 +4831,7 @@ impl BrowserWindowView {
         let held = self.settle_switch_hold(window, cx);
         let mut out = HashMap::new();
         let background = self.look.page_background();
-        let radius = layout.frame.radius;
-        let top = if layout.toolbar > 0.0 { 0.0 } else { radius };
-        let corners = SlotCorners::new(top, radius);
+        let corners = layout.page_shape();
         let raster = Raster::new(window.scale_factor());
         let live_page = layout.page();
         let held_origin = held_page.unwrap_or(live_page);
@@ -5148,14 +5146,7 @@ impl BrowserWindowView {
         let held_origin = held_page.unwrap_or(page);
         let raster = Raster::new(window.scale_factor());
         let radius = chrome.layout.frame.radius;
-        let corners = SlotCorners::new(
-            if chrome.layout.toolbar > 0.0 {
-                0.0
-            } else {
-                radius
-            },
-            radius,
-        );
+        let corners = chrome.layout.page_shape();
         let stock = |tab: &Arc<Tab>,
                      rect: Rect,
                      viewport: Rect,

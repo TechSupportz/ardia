@@ -1,4 +1,5 @@
 use super::{ChromeLayout, Rect};
+use crate::content::web_slot::SlotCorners;
 use ardia_theme::layout::PageFrame;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,12 +46,16 @@ impl PageCorners {
 }
 
 impl ChromeLayout {
-    pub fn window_pane_shape(&self, pane: Rect) -> crate::content::web_slot::SlotCorners {
-        let page = self.page();
+    pub fn page_shape(&self) -> SlotCorners {
         let radius = self.frame.radius;
         let top = if self.toolbar > 0.0 { 0.0 } else { radius };
+        SlotCorners::new(top, radius)
+    }
+
+    pub fn window_pane_shape(&self, pane: Rect) -> SlotCorners {
+        let page = self.page();
         let within_page = Rect::new(pane.x - page.x, pane.y - page.y, pane.w, pane.h);
-        crate::content::web_slot::SlotCorners::new(top, radius)
+        self.page_shape()
             .within(self.pane_corners(within_page, [page.w, page.h]))
     }
 

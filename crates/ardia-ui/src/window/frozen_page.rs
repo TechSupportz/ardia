@@ -53,7 +53,11 @@ pub fn frozen_page(
     .size_full()
     .overflow_hidden()
     .children(still(picture, corners))
-    .child(corners.round(div().absolute().inset_0()).bg(wash))
+    .child(
+        c.layout
+            .page_corner_curve(corners.round(div().absolute().inset_0()))
+            .bg(wash),
+    )
     .into_any_element()
 }
 
