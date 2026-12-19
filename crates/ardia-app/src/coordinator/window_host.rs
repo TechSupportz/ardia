@@ -173,7 +173,7 @@ impl AppCoordinator {
     }
 
     pub fn held_prompts(&self) -> Vec<ardia_engine::EngineEvent> {
-        self.bridge.lock().prompts.held()
+        self.bridge.lock().prompts.held().cloned().collect()
     }
 
     pub fn blocked_popups(&self, tab: &TabId) -> Vec<ardia_engine::BlockedPopup> {
@@ -251,14 +251,7 @@ impl AppCoordinator {
     }
 
     pub fn should_focus_browser_window(&self, window: &WindowId) -> bool {
-        if self.config.background {
-            return false;
-        }
-        let state = self.store.snapshot();
-        match state.focus_order.first() {
-            Some(focused) => focused == window,
-            None => crate::reconcile::primary_browser_window(&state).as_ref() == Some(window),
-        }
+        self.window_presentation(window) == Presentation::Activate
     }
 
     pub fn present_window(&self, window: &WindowId) -> Presentation {

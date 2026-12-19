@@ -10,8 +10,7 @@ first build. Each area also runs on its own:
 | --- | --- | --- |
 | `crates/` (GPUI desktop) | `scripts/gpui-checks.sh --touched fmt lint clippy test` | Formatting, pattern lint, Clippy and Rust tests for touched crates (`.agents/guides/gpui-checks.md`) |
 | Conventions & invariants | `node apps/browser/src/conventions.test.mjs` and `node --test scripts/gpui-invariants.test.mjs` | Repo-wide conventions, dead agent-doc path check, dated skips and GPUI/Rust static invariants (`.github/workflows/conventions.yml`) |
-| `apps/phone` | `pnpm -C apps/phone test` | `node --test` over `src/**/*.test.ts` and `scripts/*.test.mjs`. Checks runs `typecheck` and `test` as `phone typecheck and node tests`. Screens, gestures, motion and looks are proven on a real phone or a simulator, not in tests |
-| `packages/core` | `pnpm --filter @ardia/core test` | `apps/phone/scripts/bundle-shared.mjs --check`, then `src/**/*.test.ts` |
+| `packages/core` | `pnpm --filter @ardia/core test` | `src/**/*.test.ts` |
 | `packages/sync` | `pnpm --filter @ardia/sync test` | `swift test`, `node --test`, the shared bundle check, the companion tests against that bundle (`test:bundle`), then the rename's launch migration end to end (`packages/sync/scripts/legacy-migration-e2e.mjs`) |
 | `packages/shaders` | `node packages/shaders/scripts/meadow.mjs --check` | Generated meadow shader check |
 | `packages/ardiacore` | `node --test "packages/ardiacore/tests/*.test.mjs"` | Engine wiring, uBlock Origin filters/scriptlets and Chromium helper tests |
@@ -55,18 +54,10 @@ holds the rest.
   `scripts/gpui-invariants.test.mjs` on every pull request and every push to `main`, with no paths filter and no
   install, so a file in a folder no other workflow watches is checked too. `expiring-skips.yml` runs its expiry part
   every Monday and lists skips past their date, as warnings, in the run's summary.
-- `ios.yml` runs ArdiaKit's tests with `LIBDISPATCH_COOPERATIVE_POOL_STRICT=1`, so Swift's cooperative pool never
-  grows past the runner's cores. A test that blocks a pool thread (a lock wait, a sleep, a semaphore, coordinated
-  file I/O, a JavaScriptCore run) or computes for seconds without suspending holds that thread from every other
-  test, and their waits time out. Run blocking test work through the target's `OffMain` (a dispatch queue bridged
-  back with a continuation), and mark a suite of long synchronous CPU tests `.offPool` (`ArdiaPasswordsTests`), which
-  runs it on a task executor backed by its own dispatch queue. The main-actor sync suites keep their scaffolding
-  (the fake Mac, the fake iCloud, the fill helper) on queues of their own for the same reason, since main is shared
-  by every suite too. Check a change with the whole ArdiaKit suite under that variable and
-  `--maximum-repetitions 20 --repeat-until fail`; `sample` of the `swiftpm-testing-helper` shows which test holds a
-  thread.
-- CI runs on GitHub's free hosted runners; only the GPUI macOS, Xcode 27, engine and release builds on the allowlist
-  in [ci-runners.md](ci-runners.md) run on Blacksmith.
+- CI runs on GitHub's free hosted runners; the [runner allowlist](ci-runners.md) names the Blacksmith exceptions.
+  On fresh Mac releases, `gpui-smoke` and `gpui-invariants` consume the signed ZIP while `appcast-deltas` builds
+  Sparkle updates on `blacksmith-6vcpu-macos-27`. Both `gpui-update-smoke` and `publish` require that feed.
+  `intel-launch` stays on the same Blacksmith tier for Rosetta 2 (#10622).
 - `linux.yml` starts on what the Linux fixture suites read (the desktop packages' sources, the engine sources, its
   scripts, and the few Mac files the parity fixtures compare against, which `workflow-paths.test.mjs` finds in the
   suites and checks), not on the rest of the Mac, iPhone, Android or Windows native code; `windows-engine-inputs.yml`
@@ -74,7 +65,7 @@ holds the rest.
   deploys from.
 - `gpui.yml` checks the GPUI workspace on Ubuntu and macOS, with native attached tests on macOS, Linux and
   Windows. The PR and release rules are in [GPUI CI](#gpui-ci).
-- The heavy workflows (`ios.yml`, `android.yml`, `linux.yml`, `rust.yml`, `gpui.yml`, `engine-series.yml`) run their vouch
+- The heavy workflows (`mobile-core.yml`, `android.yml`, `linux.yml`, `rust.yml`, `gpui.yml`, `engine-series.yml`) run their vouch
   `gate` job only for pull requests from forks. Pushes, manual runs and branches of this repository skip it and start
   the build at once. A newer push or pull request run cancels the one before it (`engine-series.yml` cancels only
   superseded pull request runs: each push runs on its own); manual and release runs each have their own
@@ -88,7 +79,7 @@ holds the rest.
 ## iPhone password filling
 
 Use a scratch sync chain and a development or simulator build made by
-`scripts/agent/run -- apps/phone/scripts/build-sim-app <name> --commit <sha> --lab on` on a Mac. Enable simulated
+Build and run `apps/iphone` on a Mac simulator (`apps/iphone/AGENTS.md`). Enable simulated
 Face ID through the device session, then turn on Settings › Passwords › Fill Passwords from Your Mac. Leave the
 system's AutoFill providers off: the app's page-menu action must work without the old credential-provider route.
 Keep all fixture data, recordings and build output in the task's temporary directory.

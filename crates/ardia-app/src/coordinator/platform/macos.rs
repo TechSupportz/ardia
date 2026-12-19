@@ -22,6 +22,29 @@ pub(super) struct State {
 }
 
 impl AppCoordinator {
+    pub(crate) fn docked_devtools_focused(&self, window: EngineWindowId) -> bool {
+        use objc2_app_kit::{NSView, NSWindow};
+
+        let Some(side) = self.side.get().and_then(|side| side.try_borrow().ok()) else {
+            return false;
+        };
+        let Some((native, _)) = side.hosted.get(&window) else {
+            return false;
+        };
+        if side.devtools.is_empty() || !native.is_owned() {
+            return false;
+        }
+        let window = unsafe { &*native.handle().as_ptr().cast::<NSWindow>() };
+        let responder = window.firstResponder();
+        let Some(focused) = responder.as_ref().and_then(|r| r.downcast_ref::<NSView>()) else {
+            return false;
+        };
+        side.devtools.values().any(|view| {
+            view.is_owned()
+                && focused.isDescendantOf(unsafe { &*view.handle().as_ptr().cast::<NSView>() })
+        })
+    }
+
     pub fn settings_is_key(&self) -> bool {
         if self.backend() == EngineBackend::Mac {
             use objc2::runtime::AnyObject;
@@ -165,4 +188,22 @@ pub(super) fn apply_onboarding_system(
 pub(super) fn safari_access() -> bool {
     std::env::var_os("HOME")
         .is_some_and(|home| crate::import_readers::safari_has_access(std::path::Path::new(&home)))
+}
+
+pub(super) fn can_exit_page_full_screen(app: &AppCoordinator, window: &gpui::Window) -> bool {
+    if ardia_ui::window::keeps_key_look() {
+        return true;
+    }
+    crate::full_screen_menu_bar::watch(app);
+    window.is_visible() && crate::full_screen_menu_bar::on_active_space(window)
+}
+
+pub(super) fn will_exit_page_full_screen(app: &AppCoordinator) {
+    app.hold_auto_pip_for_window_exit();
+}
+
+pub(super) fn settings_pane_shown(pane: Option<&'static str>) {
+    if pane == Some("general") {
+        crate::updater::prepare_install();
+    }
 }

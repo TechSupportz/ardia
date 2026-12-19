@@ -55,6 +55,7 @@ MOBILE_ONLY = frozenset({"ardia-mobile", "ardia-mobile-store", "ardia-uniffi-bin
 MOBILE_ONLY_PATHS = ("crates/ardia-mobile/*", "crates/ardia-mobile-store/*", "crates/ardia-uniffi-bindgen/*")
 ALL_OS = frozenset(BACKENDS)
 ALL_BUILDS = frozenset((os_name, test) for os_name in ALL_OS for test in (False, True))
+MACOS_CLIPPY_CRATES = frozenset({"ardia-webkit", "ardia-engine", "ardia-app", "ardia-hotpatch"})
 LINUX_SHARDS = 12
 WINDOWS_SHARDS = 5
 BRACE_TOKEN = re.compile(r'''[{}"']|/[*/]|b?r#*"|b"''')
@@ -440,8 +441,10 @@ def module_path_builds(attributes):
         yield None, remaining
 
 
-def module_paths(attributes):
+def module_paths(attributes, *, test_only=False):
     for path, builds in module_path_builds(attributes):
+        if test_only:
+            builds = {build for build in builds if build[1]}
         yield path, build_platforms(builds)
 
 
@@ -796,8 +799,17 @@ def shard_list(names, max_shards, *, full=False):
     return list(range(1, count + 1))
 
 
+def macos_clippy_crates(packages):
+    return sorted(MACOS_CLIPPY_CRATES.intersection(packages))
+
+
+def lint_crates_csv(names):
+    return ",".join(sorted(name for name in names if not name.startswith("gpui"))) or "none"
+
+
 def plan(packages, paths, full=False, changes=None, land=False):
     packages = {path: pkg for path, pkg in packages.items() if pkg["name"] not in MOBILE_ONLY}
+    workspace_names = {pkg["name"] for pkg in packages.values()}
     paths = [path for path in paths if not matches(path, MOBILE_ONLY_PATHS)]
     changes = {path: platforms for path, platforms in (changes or {}).items() if not matches(path, MOBILE_ONLY_PATHS)}
     only = {path: platform_path(path) for path in paths}
@@ -861,6 +873,7 @@ def plan(packages, paths, full=False, changes=None, land=False):
     ) if windows_any else set()
     linux_names = names_for("linux", linux_scope)
     macos_names = names_for("macos", macos_scope)
+    macos_lint = macos_clippy_crates(macos_names)
     windows_names = names_for("windows", windows_scope)
     if windows_any:
         windows_names.update(pkg["name"] for pkg in packages.values() if pkg["name"] == "gpui_windows")
@@ -889,20 +902,24 @@ def plan(packages, paths, full=False, changes=None, land=False):
         "linux_crates_csv": ",".join(sorted(linux_names)),
         "linux_unify_crates_csv": ",".join(sorted(linux_unify_names)),
         "linux_shards": linux_shards,
+        "main_lint_crates_csv": lint_crates_csv(workspace_names),
+        "main_macos_lint_crates_csv": ",".join(macos_clippy_crates(workspace_names)) or "none",
+        "macos_lint_crates_csv": ",".join(macos_lint) or "none",
         "macos_crates_csv": ",".join(sorted(macos_names)),
         "macos_unify_crates_csv": ",".join(sorted(macos_unify_names)),
         "windows_test_crates_csv": ",".join(sorted(windows_names)),
         "windows_portable_crates_csv": ",".join(sorted(windows_portable)) if windows_tests == "mixed" else "",
         "windows_unify_crates_csv": ",".join(sorted(windows_unify_names)),
-        "windows_lint_crates_csv": ",".join(sorted(name for name in windows_names if not name.startswith("gpui"))) or "none",
+        "windows_lint_crates_csv": lint_crates_csv(windows_names),
         "windows_tests": windows_tests,
         "windows_shards": windows_shards,
         "crates": sorted(packages[p]["name"] for p in selected),
-        "crates_csv": ",".join(sorted(name for name in linux_names if not name.startswith("gpui"))) or "none",
+        "crates_csv": lint_crates_csv(linux_names),
         "full": workspace,
         "run_linux_portable": linux,
         "run_linux_os": linux_os,
         "run_macos": macos,
+        "run_macos_lint": bool(macos_lint),
         "run_macos_bundle": bundle,
         "run_windows_lint": windows_lint,
         "run_windows_tests": windows_tests_run,
@@ -928,7 +945,7 @@ def package_rules(platform):
     if platform == "linux":
         build += (
             "packages/ardiacore/*", "apps/cli/install.sh", "scripts/release/official-plugins.py",
-            "scripts/verify-packaged-features*", "scripts/ci/free-disk.sh",
+            "scripts/verify-packaged-features*", "scripts/ci/free-disk.sh", "scripts/ci/gpui-tests.py",
         )
     else:
         build += ("crates/ardia-app/src/control_ops/windows.rs", "crates/ardia-app/src/hidden_windows.rs")

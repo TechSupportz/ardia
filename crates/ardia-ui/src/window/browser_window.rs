@@ -1183,7 +1183,7 @@ impl BrowserWindowView {
                 held_counted: false,
             });
             if animated {
-                window.hold_interactive_motion();
+                crate::window::motion::begin_chrome_motion(window);
                 ardia_telemetry::counts::count("sidebar_slides");
                 if movement == DockMove::HoverToDock {
                     ardia_telemetry::counts::count("sidebar_peeks_docked");
@@ -4889,10 +4889,7 @@ impl BrowserWindowView {
             };
             let shape = if is_peek {
                 self.peek_motion.frame().map_or_else(
-                    || {
-                        let rest = layout.frame.framed_radius;
-                        SlotCorners::new(rest, rest).native()
-                    },
+                    || SlotCorners::uniform(layout.frame.framed_radius).native(),
                     |frame| {
                         crate::content::peek_overlay::peek_native_corners(
                             &frame,
@@ -5364,8 +5361,7 @@ impl BrowserWindowView {
             .filter(|_| alpha > 0.0)
             .map(traffic_light_origin)
             .unwrap_or_else(|| tucked_traffic_lights(ardia_theme::layout::lights::CENTER[1]));
-        window.set_traffic_light_alpha(alpha);
-        self.backdrop.place_lights(origin, window);
+        self.backdrop.place_frame_lights(origin, alpha, window);
         fading
     }
 
@@ -5480,6 +5476,9 @@ impl BrowserWindowView {
                 &self.window_id,
                 &layout,
                 now,
+                (crate::content::auto_hide::with_motion(&self.window_id, |motion| motion.peek)
+                    && !window.pointer_exited())
+                .then(|| crate::scale::logical_point(window.mouse_position())),
             )
         });
         let toolbar_moving = toolbar_height.as_ref().is_some_and(|height| height.moving);
@@ -5977,7 +5976,7 @@ impl BrowserWindowView {
         }
         let find_target = self.find_target().map(|tab| tab.id.clone());
         let find_plate = crate::window::caption_buttons::page_corner_plate(&layout);
-        let finds = self.find_bounds(page, stock_shown, find_target.as_ref());
+        let finds = self.find_bounds(page, stock_shown, find_target.as_ref(), find_plate);
         let alert_front = window.is_window_active()
             || self.keeps_calendar_alert_with_pip()
             || super::preview_hooks::alert_active(cx);
@@ -6262,7 +6261,7 @@ impl BrowserWindowView {
                         .absolute()
                         .inset_0()
                         .child(marked(under))
-                        .child(page_layer)
+                        .child(clipped(div().absolute().inset_0().child(page_layer)))
                         .child(clipped(over(div().absolute().inset_0())))
                 } else {
                     marked(over(under.child(page_layer)))
@@ -6321,17 +6320,16 @@ impl BrowserWindowView {
             })
             .unwrap_or_default();
         let window_controls = if layout.peek.is_none() {
-            crate::window::caption_buttons::window_controls(
+            crate::window::caption_fit::window_controls_beside_card(
                 &chrome,
                 control_platform,
                 maximized,
                 frame,
-                [0.0, 0.0],
                 window,
                 cx,
             )
         } else {
-            Vec::new()
+            None
         };
         let corner_captions = crate::window::caption_buttons::corner_captions(
             &chrome,
@@ -6540,8 +6538,7 @@ impl BrowserWindowView {
                 |this, prompts| this.child(prompts),
             )
             .when_some(peek_tab.as_ref(), |this, tab| {
-                let peek_corners =
-                    SlotCorners::new(layout.frame.framed_radius, layout.frame.framed_radius);
+                let peek_corners = SlotCorners::uniform(layout.frame.framed_radius);
                 let live = match natives.get(&tab.id).and_then(|(page, _)| page.clone()) {
                     Some(view) => div().size_full().child(view).into_any_element(),
                     None => placeholder(&chrome, tab, peek_corners),

@@ -45,6 +45,15 @@ impl PageCorners {
 }
 
 impl ChromeLayout {
+    pub fn window_pane_shape(&self, pane: Rect) -> crate::content::web_slot::SlotCorners {
+        let page = self.page();
+        let radius = self.frame.radius;
+        let top = if self.toolbar > 0.0 { 0.0 } else { radius };
+        let within_page = Rect::new(pane.x - page.x, pane.y - page.y, pane.w, pane.h);
+        crate::content::web_slot::SlotCorners::new(top, radius)
+            .within(self.pane_corners(within_page, [page.w, page.h]))
+    }
+
     pub fn pane_corners(&self, pane: Rect, area: [f32; 2]) -> gpui::Corners<f32> {
         if self.frame.edge_to_edge() {
             outer_corners(pane, area, self.frame.radius)

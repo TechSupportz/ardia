@@ -6,7 +6,6 @@ on:
   workflow_run:
     types: [in_progress, completed]
     workflows:
-      - Android
       - Arch repository
       - Checks
       - CLA
@@ -14,7 +13,6 @@ on:
       - Engine CI
       - Engine series
       - GPUI
-      - iOS
       - Linux
       - Linux engine fixtures
       - Mobile core

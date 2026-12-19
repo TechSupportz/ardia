@@ -14,6 +14,10 @@ impl SlotCorners {
         })
     }
 
+    pub const fn uniform(radius: f32) -> Self {
+        Self::new(radius, radius)
+    }
+
     pub fn within(self, limit: gpui::Corners<f32>) -> Self {
         let mine = self.0;
         SlotCorners(gpui::Corners {

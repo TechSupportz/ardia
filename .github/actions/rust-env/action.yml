@@ -3,6 +3,8 @@ description: Restores the pinned Rust toolchain main cached and the Cargo cache 
 inputs:
   cache_prefix:
     required: true
+  fallback_cache_prefix:
+    default: ""
   lock_hash:
     required: true
   cache_path:
@@ -27,6 +29,8 @@ inputs:
     default: "false"
   metal:
     default: "false"
+  cache_toolchain:
+    default: "true"
   restore_cargo_cache:
     default: "true"
   restore_times:
@@ -61,6 +65,7 @@ runs:
       shell: bash
       env:
         PREFIX: ${{ inputs.cache_prefix }}
+        FALLBACK_PREFIX: ${{ inputs.fallback_cache_prefix }}
         XCODE: ${{ steps.xcode.outputs.build }}
         LOCK: ${{ inputs.lock_hash }}
         TOOLCHAIN: ${{ inputs.toolchain }}
@@ -70,8 +75,7 @@ runs:
         if [ -z "$channel" ] && [ -f rust-toolchain.toml ]; then
           channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
         fi
-        base=$PREFIX
-        if [ -n "$XCODE" ]; then base="$base-$XCODE"; fi
+        suffix="${XCODE:+-$XCODE}-rust-${channel:-default}"
         if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
           main_scope="main-$LOCK-$(date -u +%Y%m%d)"
         else
@@ -94,8 +98,11 @@ runs:
           fi
         fi
         {
-          echo "base=$base-rust-${channel:-default}"
-          echo "legacy=$base-$LOCK"
+          echo "base=$PREFIX$suffix"
+          if [ -n "${FALLBACK_PREFIX:-}" ]; then
+            echo "fallback_base=$FALLBACK_PREFIX$suffix"
+          fi
+          echo "legacy=$PREFIX${XCODE:+-$XCODE}-$LOCK"
           echo "main_scope=$main_scope"
         } >> "$GITHUB_OUTPUT"
     - name: Exclude Rust and the workspace from Windows Defender
@@ -115,9 +122,11 @@ runs:
           Write-Host "Defender exclusions unavailable: $($_.Exception.Message)"
         }
     - id: rustup-key
+      if: inputs.cache_toolchain == 'true'
       shell: bash
       env:
         TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
         TARGET: ${{ inputs.target }}
       run: |
         set -euo pipefail
@@ -126,6 +135,11 @@ runs:
           channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
         fi
         if [[ $channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || $channel =~ ^(stable|beta|nightly)-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+          if bash "$GITHUB_ACTION_PATH/toolchain.sh" --check; then
+            echo "Rust $channel with all requested components and targets is already installed on the runner"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           home=${RUSTUP_HOME:-}
           if [ -z "$home" ]; then
             home="~/.rustup"
@@ -143,9 +157,10 @@ runs:
           esac
           target=${TARGET:-host}
           if [ "$target" = "$native" ]; then target=host; fi
+          path="$home/toolchains/$channel-*"
           {
             echo "enabled=true"
-            echo "path=$home/toolchains/$channel-*"
+            echo "path=$path"
             echo "key=rust-toolchain-v1-$RUNNER_OS-$RUNNER_ARCH-$channel-$target"
           } >> "$GITHUB_OUTPUT"
         else
@@ -199,6 +214,8 @@ runs:
           ${{ steps.key.outputs.base }}-main-${{ inputs.lock_hash }}-
           ${{ steps.key.outputs.base }}-main-
           ${{ steps.key.outputs.legacy }}-main-
+          ${{ steps.key.outputs.fallback_base && format('{0}-main-{1}-', steps.key.outputs.fallback_base, inputs.lock_hash) || '' }}
+          ${{ steps.key.outputs.fallback_base && format('{0}-main-', steps.key.outputs.fallback_base) || '' }}
     - id: policy
       shell: bash
       env:
@@ -255,7 +272,7 @@ runs:
                 why="main has no cache of this toolchain in this runner's cache yet"
               else
                 save=true
-                why="this pull request changes the lockfile or toolchain"
+                why="the restored cache belongs to a different job or lockfile"
               fi
               ;;
             *)
@@ -327,8 +344,20 @@ runs:
             export PATH="/c/Program Files/LLVM/bin:$PATH"
           fi
           if command -v lld-link >/dev/null; then
-            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
-            echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            linker=lld-link
+            echo "Windows MSVC linker: $(command -v lld-link)"
+          else
+            bundled="$(cygpath -u "$(rustc --print target-libdir)")/../bin/rust-lld.exe"
+            if [ -x "$bundled" ]; then
+              linker=$(cygpath -m "$bundled")
+              echo "Windows MSVC linker: $linker (bundled, link flavor)"
+            else
+              echo "::warning::No lld-link or bundled rust-lld found, using the default MSVC linker (link.exe)"
+            fi
+          fi
+          if [ -n "$linker" ]; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$linker" >> "$GITHUB_ENV"
           fi
         fi
         rustc --version
