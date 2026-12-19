@@ -28,15 +28,15 @@ holds the rest.
 
 ## CI
 
-- `checks.yml` starts only on the paths one of its jobs reads, and a `which checks run` job (`dorny/paths-filter`)
-  picks the jobs from the change: `typecheck and tests` for workspace packages and `repository, vouch and stale tests`
-  (`test:root`) for `scripts/`, `engine/`, `.github/`, `.claude/`, `packages/ardiacore/tests/`, the site,
-  the release notes, `spec/dia-parity.md` and any test file (for the promises lock and the parity citations). A
-  docs-only change (other than the parity doc), phone-app, dashboard or videos change starts none of them, unless it
-  touches a test file. When the filter can't tell (an API error, a force push it can't diff, a pull request of 3,000
-  files or more) or the `which checks run` job fails, every job runs. `scripts/ci/workflow-paths.test.mjs` keeps the
+- `checks.yml` starts only on the paths one of its jobs reads. The `which checks run` job uses a local Git diff
+  against the merge commit’s first parent on PRs and the previous tip on pushes. It selects `typecheck and tests`
+  for workspace packages and `repository, vouch and stale tests` (`test:root`) for `scripts/`, `engine/`, `.github/`,
+  `.claude/`, `packages/ardiacore/tests/`, the site, the release notes, `spec/dia-parity.md` and any test file
+  (for the promises lock and the parity citations). Changes to `apps/docs/` also run the docs upload check.
+  Every job runs if the diff is unavailable, the second parent differs from the PR head, a push is forced, a PR
+  has at least 3,000 files, or `which checks run` fails. `scripts/ci/workflow-paths.test.mjs` keeps the
   trigger paths and the filters in step, follows the meadow check's site imports, and fails when a Linux fixture or a
-  root test names a file its job doesn't start on. A newer push cancels the run before it, on `main` too.
+  root test names a file its job doesn't start on. A newer push cancels superseded jobs on `main` too.
 - Checks runs the full root suite on four Ubuntu shards. Scoped PRs use one or two. When changing the full count,
   update both coverage checks in `release.yml`. Refresh `HEAVY_SECONDS` in `scripts/ci/select-root-tests.mjs` from
   the median per-file timings in several full runs. Each shard computes the whole partition independently, so the
@@ -58,6 +58,8 @@ holds the rest.
   On fresh Mac releases, `gpui-smoke` and `gpui-invariants` consume the signed ZIP while `appcast-deltas` builds
   Sparkle updates on `blacksmith-6vcpu-macos-27`. Both `gpui-update-smoke` and `publish` require that feed.
   `intel-launch` stays on the same Blacksmith tier for Rosetta 2 (#10622).
+  Linux x64 uses 8 vCPUs for all `ci-package` builds, including full CI, and 16 vCPUs for versioned releases.
+  Each non-release Linux display smoke runs on its own free runner.
 - `linux.yml` starts on what the Linux fixture suites read (the desktop packages' sources, the engine sources, its
   scripts, and the few Mac files the parity fixtures compare against, which `workflow-paths.test.mjs` finds in the
   suites and checks), not on the rest of the Mac, iPhone, Android or Windows native code; `windows-engine-inputs.yml`
@@ -65,16 +67,16 @@ holds the rest.
   deploys from.
 - `gpui.yml` checks the GPUI workspace on Ubuntu and macOS, with native attached tests on macOS, Linux and
   Windows. The PR and release rules are in [GPUI CI](#gpui-ci).
-- The heavy workflows (`mobile-core.yml`, `android.yml`, `linux.yml`, `rust.yml`, `gpui.yml`, `engine-series.yml`) run their vouch
+- The heavy workflows (`mobile-core.yml`, `linux.yml`, `rust.yml`, `gpui.yml`, `engine-series.yml`) run their vouch
   `gate` job only for pull requests from forks. Pushes, manual runs and branches of this repository skip it and start
   the build at once. A newer push or pull request run cancels the one before it (`engine-series.yml` cancels only
   superseded pull request runs: each push runs on its own); manual and release runs each have their own
   group and are never cancelled.
 - Jobs on Blacksmith keep their `actions/cache` entries in Blacksmith's cache (25 GB per repo, least recently used
   entries over 7 days old evicted; `blacksmith cache list` or the Blacksmith dashboard shows them). GitHub's cache
-  REST API doesn't see those, so `caches.yml` prunes only what GitHub's runners and Blacksmith's macOS runners save. Caches that
-  would fill a limit are saved on pushes to `main` only, and `caches.yml`'s sweep covers Gradle (`gradle-phone-`,
-  which `--main-only` also deletes from every other branch), Xcode compilation caches (`xcode-cas-`), Pods (`phone-pods-`).
+  REST API doesn't see those, so `caches.yml` prunes only what GitHub's runners and Blacksmith's macOS runners save.
+  The sweep prefers main's mobile Gradle, Android and prebuilt caches under pressure. Each Rust runner and target
+  keeps its newest toolchain. When prefixes overlap, the longest one wins so iOS device and simulator caches coexist.
 
 ## iPhone password filling
 
@@ -311,6 +313,9 @@ one or two crates, then one per crate up to 12. The first shard reports doctests
 attached harnesses. `GPUI Linux shards` verifies every listed test passed exactly once across all reports.
 When tuning `LIBTEST_SINGLETON_WEIGHTS`, put specific names before broader prefixes. The log reports
 elapsed time for the whole chunk. Split suspected outliers before attributing that time to one test.
+The ten macOS app harnesses share one Cargo target. Run one with
+`cargo test --locked -p ardia-app --test macos_harnesses -- <name>`. Each invocation starts a separate
+process on its own AppKit main thread. A harness that relaunches itself must pass its name to the child.
 macOS runs `webkit_native`, `webkit_tab_stores` and each `scale` part (`ARDIA_SCALE_PART`: owner with
 4x, auto-hiding sidebar, tabs on top) in a lane of its own beside nextest, runs the
 other standalone harnesses after it one at a time, and runs Clippy beside the test build (after it on a runner
