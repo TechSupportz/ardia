@@ -1461,7 +1461,8 @@ fn profile_colour(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
     let preset = target.preset;
     let detail = target.detail();
     let chosen = Some(preset);
-    let edited = target.swatch_accent();
+    let accent = target.swatch_accent();
+    let edited = target.stored.is_some();
     let swatch_row = div()
         .debug_selector(move || format!("setting:{}", row.id))
         .child(
@@ -1469,7 +1470,13 @@ fn profile_colour(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
                 .title(rows::shown_keys(row.title))
                 .description(detail)
                 .reveal(view.flash_glow(row.id))
-                .child(te::swatches(&view.emit, &profile_id, chosen, edited)),
+                .child(te::swatches(
+                    &view.emit,
+                    &profile_id,
+                    chosen,
+                    accent,
+                    edited,
+                )),
         )
         .into_any_element();
     let editor = div()

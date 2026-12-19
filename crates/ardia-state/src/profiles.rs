@@ -45,7 +45,7 @@ pub(crate) fn next_profile_color(profiles: &IndexMap<ProfileId, Arc<Profile>>) -
         .skip(from)
         .take(cycle.len())
         .copied()
-        .chain([ProfileColor::Green])
+        .chain([ProfileColor::Green, ProfileColor::Neutral])
         .find(|c| !taken(c))
         .unwrap_or(cycle[from])
 }

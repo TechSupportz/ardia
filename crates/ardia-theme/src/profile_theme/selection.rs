@@ -1,6 +1,6 @@
 use super::{
     MAX_FALLBACK_ALPHA, MIN_SELECTION_LIGHTNESS, RgbaColor, SIDEBAR_TEXT_CONTRAST, backdrop_over,
-    ink_at_contrast, overlay_at, selection_lightness_delta, visible_selection,
+    ink_at_contrast, overlay_at, selection_lightness_delta, visible_selection, worst_contrast,
 };
 
 pub(super) fn tab_selected(
@@ -9,14 +9,47 @@ pub(super) fn tab_selected(
     adaptive_ink: bool,
     backdrops: &[RgbaColor],
 ) -> RgbaColor {
+    if dark && adaptive_ink {
+        let ink = ink_at_contrast(backdrops, dark, SIDEBAR_TEXT_CONTRAST);
+        return selection_under_ink(fill, ink, backdrops);
+    }
+    let contrast = if dark {
+        RgbaColor::WHITE
+    } else {
+        RgbaColor::BLACK
+    };
+    let shown = visible_selection(fill, contrast, backdrops);
+    if title_reads(shown, dark, backdrops) {
+        return shown;
+    }
+    let rows: Vec<_> = backdrops.iter().map(|b| backdrop_over(shown, *b)).collect();
+    let toned = selection_under_ink(
+        shown,
+        ink_at_contrast(&rows, dark, SIDEBAR_TEXT_CONTRAST),
+        backdrops,
+    );
+    if title_reads(toned, dark, backdrops) {
+        return toned;
+    }
+    solid_pill(dark, backdrops).unwrap_or(toned)
+}
+
+fn title_reads(pill: RgbaColor, dark: bool, backdrops: &[RgbaColor]) -> bool {
+    let rows: Vec<_> = backdrops.iter().map(|b| backdrop_over(pill, *b)).collect();
+    let ink = ink_at_contrast(&rows, dark, SIDEBAR_TEXT_CONTRAST);
+    worst_contrast(ink, &rows) >= SIDEBAR_TEXT_CONTRAST
+}
+
+fn solid_pill(dark: bool, backdrops: &[RgbaColor]) -> Option<RgbaColor> {
+    let grey = |level: u8| RgbaColor::rgba8(level, level, level, 1.0);
+    let mut levels: Vec<u8> = (0..=u8::MAX).collect();
     if !dark {
-        return visible_selection(fill, RgbaColor::BLACK, backdrops);
+        levels.reverse();
     }
-    if !adaptive_ink {
-        return visible_selection(fill, RgbaColor::WHITE, backdrops);
-    }
-    let ink = ink_at_contrast(backdrops, dark, SIDEBAR_TEXT_CONTRAST);
-    selection_under_ink(fill, ink, backdrops)
+    levels.into_iter().map(grey).find(|pill| {
+        selection_lightness_delta(*pill, backdrops) >= MIN_SELECTION_LIGHTNESS
+            && title_reads(*pill, dark, backdrops)
+    })
 }
 
 fn selection_under_ink(fill: RgbaColor, ink: RgbaColor, backdrops: &[RgbaColor]) -> RgbaColor {

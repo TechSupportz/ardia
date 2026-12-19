@@ -83,10 +83,12 @@ impl ThemeTarget {
         self.draft().editing()
     }
 
-    pub fn swatch_accent(&self) -> Option<Hsla> {
-        self.stored
-            .as_deref()
-            .map(|stored| hsla(stored.shown(self.app_dark, self.source()).look.accent()))
+    pub fn swatch_accent(&self) -> Hsla {
+        match self.stored.as_deref() {
+            Some(stored) => hsla(stored.shown(self.app_dark, self.source()).look.accent()),
+            None if self.preset == ProfileColor::Neutral => hsla(self.preset.spec().swatch),
+            None => hsla(self.shown().look.accent()),
+        }
     }
 
     pub fn shown(&self) -> ShownLook {
@@ -439,7 +441,8 @@ pub fn swatches(
     emit: &Emit,
     profile: &ProfileId,
     chosen: Option<ProfileColor>,
-    edited: Option<Hsla>,
+    accent: Hsla,
+    edited: bool,
 ) -> AnyElement {
     div()
         .id("theme-color")
@@ -449,13 +452,14 @@ pub fn swatches(
         .gap(px(swatch::GAP))
         .children(ProfileColor::ALL.into_iter().map(|color| {
             let selected = chosen == Some(color);
-            let ring = match edited {
-                Some(accent) if selected => accent,
-                _ => hsla(color.spec().swatch),
+            let ring = if selected {
+                accent
+            } else {
+                hsla(color.spec().swatch)
             };
             color_swatch(
                 format!("preset:{}", color.key()),
-                preset_label(color, selected && edited.is_some()),
+                preset_label(color, selected && edited),
                 ring,
                 selected,
             )

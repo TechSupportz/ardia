@@ -13,7 +13,7 @@ fn with_work_profile(cx: &mut TestAppContext) -> (Browser, ProfileId, ProfileId)
     let browser = Browser::open(cx);
     let home = browser.profile();
     browser.new_tab(cx, "https://home.test/");
-    browser.create_profile(cx, "Work", Some(ardia_theme::ProfileColor::Green));
+    browser.create_profile(cx, "Work", Some(ardia_theme::ProfileColor::Blue));
     let work = browser
         .state()
         .profile_order

@@ -369,3 +369,54 @@ fn an_untouched_preset_keeps_its_presets_go_button_and_an_edit_tints_it() {
         ardia_theme::theme_file::base_roles(false).go_button
     );
 }
+
+#[test]
+fn a_selected_title_reaches_the_sidebar_floor_on_a_black_to_white_gradient() {
+    let stop = |v: f64, x: f64| ThemeStop {
+        color: ThemeColor::new(v, v, v, 1.0),
+        x,
+        y: x,
+    };
+    for translucency in [0.0, 0.5, 1.0] {
+        for dark in [true, false] {
+            for adaptive in [!dark, false] {
+                let look = Arc::new(ProfileTheme {
+                    look: ThemeLook {
+                        stops: vec![stop(0.0, 0.2), stop(1.0, 0.8)],
+                        intensity: 1.0,
+                        grain: 0.0,
+                        texture: ThemeTexture::Grain,
+                        translucency,
+                        angle: None,
+                    },
+                    mode: if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    dark: None,
+                });
+                let theme = Theme::for_profile(
+                    ProfileColor::Neutral,
+                    Some(&look),
+                    dark,
+                    LookSource::Own,
+                    adaptive,
+                );
+                let worst = theme
+                    .window_tint
+                    .map(|tint| {
+                        theme
+                            .row_selected_text
+                            .contrast_ratio(theme.roles.tab_selected.over(tint))
+                    })
+                    .into_iter()
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    worst >= 4.5,
+                    "translucency {translucency} dark {dark} adaptive {adaptive}: {worst}"
+                );
+            }
+        }
+    }
+}
