@@ -41,9 +41,9 @@ runners with fewer than 6 cores `gpui-tests.py` builds the test binaries before 
 | Label | Jobs |
 | - | - |
 | `blacksmith-32vcpu-ubuntu-2404` | `engine-ci.yml` `pr-tree` and `main-tree`, `engine-seed-tree.yml` `chunk`, `engine-series-base.yml` `pack-linux` |
-| `blacksmith-16vcpu-ubuntu-2404` | `linux.yml` `gpui-x64` (x64) for full and release builds (`full == 'true'` or `inputs.version != ''`), `android-release.yml` `release` |
+| `blacksmith-16vcpu-ubuntu-2404` | `linux.yml` `gpui-x64` (x64) for releases only (`inputs.version != ''`), `android-release.yml` `release` |
 | `blacksmith-16vcpu-ubuntu-2404-arm` | `linux.yml` `gpui-arm64` whenever it builds the packages (on arm64/engine/packaging `main` pushes, releases, `full-ci`, and `prebuilt-engines-linux-arm64.tsv` changes) |
-| `blacksmith-8vcpu-ubuntu-2404` | `gpui.yml` `linux` (build-only with sticky disk + `CARGO_INCREMENTAL=1`, fanning shards to free `ubuntu-24.04`), `linux.yml` `gpui-x64` (x64 fast `FAST_CI=1` builds with sticky disk; verification offloaded to free `ubuntu-24.04`) |
+| `blacksmith-8vcpu-ubuntu-2404` | `gpui.yml` `linux` (build-only with sticky disk + `CARGO_INCREMENTAL=1`, fanning shards to free `ubuntu-24.04`), `linux.yml` `gpui-x64` (all unversioned x64 `ci-package` builds with sticky disk, including full CI, with X11 and Wayland on separate free `ubuntu-24.04` runners) |
 | `blacksmith-4vcpu-ubuntu-2404` | `gpui.yml` `lint` and `windows-lint` (sticky disks + `CARGO_INCREMENTAL=1`, finishing well ahead of the GPUI critical path at half the 8-vCPU rate) |
 | `blacksmith-2vcpu-ubuntu-2404` | `engine-ci.yml` `keepalive` (Mon/Thu sticky-disk mount without repo checkout) |
 | `blacksmith-8vcpu-windows-2025` | `gpui.yml` `windows-build` (compiles Windows GPUI test binaries once for free `windows-latest` shards), `windows.yml` `gpui-x64-build` (build-only; smoke/packaging/install verification runs on free `windows-latest`), and `windows.yml` `gpui-arm64-build` (cross-compiles `aarch64-pc-windows-msvc` before `gpui-arm64` runs native verification on `windows-11-arm`) |
@@ -57,7 +57,7 @@ and runs them under nextest, Clippy runs on 8 vCPU, both link with mold (`use_mo
 with the dev packages), and their caches live in Blacksmith's cache instead of GitHub's. `linux.yml` links through
 `cargo-zigbuild`'s zig, so it keeps lld.
 
-`linux.yml` and `windows.yml` build the release x64 app, package it and smoke test it on `main`, on a release, on a pull
+`linux.yml` and `windows.yml` build the x64 app, package it and smoke test it on `main`, on a release, on a pull
 request labelled `full-ci`, and on a ready-for-review pull request whose diff touches a packaging, platform, engine or dependency path
 (each `identity` job's `BUILD` list: the platform's `scripts/`, its workflow, `engine/`, `crates/ardia-engine`,
 `crates/ardia-app-host`, its `gpui_` backend, any `crates/**/*linux*` or `*windows*` file, `Cargo.lock`,
@@ -92,13 +92,8 @@ execution environment.
 
 - Turborepo's remote cache is on for the org (Blacksmith Settings › Caching) and reaches only Blacksmith jobs; on
   GitHub's runners `pnpm typecheck` and the turbo test tasks run in full.
-- The Android job runs Gradle with `--build-cache`. Successful pushes to `main` save Gradle caches and the wrapper
-  once per build file hash per UTC day. Pull requests prefer the newest matching main cache after their own.
-- Robolectric downloads its `android-all-instrumented` jars at test time, and `repo1.maven.org` answers GitHub-hosted
-  runners' shared IPs with HTTP 429. So the Android job points it at Google's Maven Central mirror
-  (`JAVA_TOOL_OPTIONS=-Drobolectric.dependency.repo.url=...`; Gradle doesn't pass `-D` to the forked test JVMs, but
-  they inherit the environment) and caches `~/.m2/repository/org/robolectric` under `robolectric-android-all-<build
-  files hash>`, restoring the newest one when the hash changes. Only pushes to `main` save it.
+- The Android job in `mobile-core.yml` runs Gradle with `--build-cache`. Successful pushes to `main` save dependencies
+  and the wrapper once per build file hash, excluding local build outputs. Pull requests restore read-only.
 - `core-rs` keeps its Cargo registry and `target` in the Actions cache, keyed by the toolchain and lockfiles.
 - The GPUI jobs keep their Cargo registry and `target` through `.github/actions/rust-env` and `rust-cache-save`, keyed
   `<prefix>-rust-<toolchain>-{main-<lockfiles hash>-<UTC day or source tree> | pr-<N>-<lockfiles hash>}`. A run restores

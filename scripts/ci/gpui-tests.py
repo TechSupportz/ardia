@@ -46,19 +46,20 @@ TEST_FN = re.compile(
 )
 TEST_ATTR = re.compile(r'#\[(?:[\w:]+::)?test\b')
 BRACE_TOKEN = re.compile(r'''[{}"']|/[*/]|b?r#*"|b"''')
+MACOS_APP_CASES = (
+    "applescript_main_thread",
+    "hosted_input",
+    "native_popover_size",
+    "native_windows",
+    "password_popover",
+    "quit_question_attached",
+    "webkit_exit_teardown",
+    "webkit_native",
+    "webkit_tab_stores",
+    "window_layers",
+)
 MACOS_HARNESSES = {
-    "ardia-app": (
-        "applescript_main_thread",
-        "hosted_input",
-        "native_popover_size",
-        "native_windows",
-        "password_popover",
-        "quit_question_attached",
-        "webkit_exit_teardown",
-        "webkit_native",
-        "webkit_tab_stores",
-        "window_layers",
-    ),
+    "ardia-app": ("macos_harnesses",),
     "ardia-engine": (
         "appkit_main_thread",
         "framework_load",
@@ -828,11 +829,14 @@ def run_logged(command, *, cwd, env, timeout, label, capture_output=True, cancel
         return code, log.read().decode(**UTF8_OUTPUT)
 
 
-def run_harness_binary(exe, manifest_dir, *, xvfb_display=None, capture_output=False, env_extra=None, cancelled=None):
+def run_harness_binary(exe, manifest_dir, selector=None, *, xvfb_display=None, capture_output=False, env_extra=None, cancelled=None):
     env = os.environ.copy()
     env["CARGO_MANIFEST_DIR"] = str(manifest_dir)
     env.update(env_extra or {})
     command = [str(exe)]
+    if selector is not None:
+        command.append(selector)
+    label = f"harness {selector or exe.name}"
     if xvfb_display is not None:
         env["GPUI_ATTACHED_REQUIRE_DISPLAY"] = "1"
         command = ["xvfb-run", "-n", str(xvfb_display), "-s", "-screen 0 1280x1024x24", *command]
@@ -840,10 +844,10 @@ def run_harness_binary(exe, manifest_dir, *, xvfb_display=None, capture_output=F
         print("+", *command, flush=True)
     returncode, output = run_logged(
         command, cwd=manifest_dir, env=env, timeout=HARNESS_TIMEOUT,
-        label=f"harness {exe.name}", capture_output=capture_output, cancelled=cancelled,
+        label=label, capture_output=capture_output, cancelled=cancelled,
     )
     if returncode != 0:
-        raise ValueError(f"harness {exe.name} failed (exit {returncode}):\n{output}")
+        raise ValueError(f"{label} failed (exit {returncode}):\n{output}")
     return f"+ {' '.join(command)}\n{output}" if capture_output else ""
 
 
@@ -1456,8 +1460,7 @@ def run_lanes(lanes, *, beside=None):
 
 
 def harness_job(executables, pair, **options):
-    exe, manifest_dir = executables[pair]
-    return lambda: run_harness_binary(exe, manifest_dir, capture_output=True, **options)
+    return lambda: run_harness_binary(*executables[pair], capture_output=True, **options)
 
 
 def run_portable(
@@ -2106,14 +2109,28 @@ def windows_tests_manifest(packages, harnesses, executables, standard, doctests,
     }
 
 
+LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+
+
 def focused_named_batches(workspace, unified, named, *, include_lib, platform, root):
     targets = set().union(*named.values())
     blocked = {pair: set() for pair in targets}
+    disabled_libs = set()
     for pkg in unified:
+        own = named.get(pkg, ())
         for target in workspace[pkg]["targets"]:
-            for kind in target["kind"]:
+            kinds = target["kind"]
+            disabled = target.get("test") is False
+            if disabled and LIBRARY_KINDS.intersection(kinds):
+                disabled_libs.add(pkg)
+            if "bin" in kinds and ("--bins",) in targets and ("--bins",) not in own:
+                blocked[("--bins",)].add(pkg)
+            for kind in kinds:
                 pair = (f"--{kind}", target["name"])
-                if pair not in targets or pair in named.get(pkg, ()):
+                if pair not in targets or pair in own:
+                    continue
+                if disabled or (kind == "bin" and ("--bins",) in own):
+                    blocked[pair].add(pkg)
                     continue
                 path = repo_relative(target["src_path"], root)
                 if planner_cfg_helpers().platform_path(path) not in (None, platform) or (
@@ -2121,7 +2138,7 @@ def focused_named_batches(workspace, unified, named, *, include_lib, platform, r
                 ):
                     blocked[pair].add(pkg)
 
-    batches = {frozenset(unified): [("--lib",)]} if include_lib else {}
+    batches = {frozenset(unified - disabled_libs): [("--lib",)]} if include_lib else {}
     for pair in sorted(targets):
         batch = frozenset(unified - blocked[pair])
         batches.setdefault(batch, []).append(pair)
@@ -2131,12 +2148,25 @@ def focused_named_batches(workspace, unified, named, *, include_lib, platform, r
 def focused_test_batches(workspace, packages, harnesses, selectors, *, platform, root=REPO):
     allowed = set(packages)
     libs = set()
+    defaults = set()
+    unified = set()
     named = {}
     for pkg, target in harnesses:
         named.setdefault(pkg, set()).add(("--test", target))
     for pkg, selected in selectors.items():
+        targets = workspace[pkg]["targets"]
+        enabled = [target for target in targets if target.get("test") is not False]
+        gated = selected is None and pkg in allowed and any(
+            "bin" in target["kind"] and target.get("required-features") for target in enabled
+        )
+        if gated and any("bin" in target["kind"] and target.get("test") is False for target in targets):
+            defaults.add(pkg)
+            named.pop(pkg, None)
+            continue
+        if selected is None and enabled:
+            unified.add(pkg)
         custom = manifest_custom_harnesses(pkg, root=root) if pkg in allowed else set()
-        for target in workspace[pkg]["targets"]:
+        for target in enabled:
             name, kinds = target["name"], target["kind"]
             if not focused_target(selected, name):
                 continue
@@ -2145,12 +2175,14 @@ def focused_test_batches(workspace, packages, harnesses, selectors, *, platform,
                     named.setdefault(pkg, set()).add(("--test", name))
             elif "bin" in kinds:
                 if pkg in allowed:
-                    flag = ("--bins",) if selected is None and target.get("required-features") else ("--bin", name)
+                    flag = ("--bins",) if gated else ("--bin", name)
                     named.setdefault(pkg, set()).add(flag)
-            elif set(kinds).intersection({"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}):
+            elif LIBRARY_KINDS.intersection(kinds):
                 libs.add(pkg)
 
-    unified = libs | set(named) | {pkg for pkg, selected in selectors.items() if selected is None}
+    unified.update(libs, named)
+    if defaults:
+        yield frozenset(defaults), [], [pair for pair in harnesses if pair[0] in defaults]
     batches = focused_named_batches(workspace, unified, named, include_lib=bool(libs & allowed), platform=platform, root=root)
     for batch, targets in batches.items():
         expected = [pair for pair in harnesses if pair[0] in batch and ("--test", pair[1]) in targets]
@@ -2171,14 +2203,14 @@ def build_focused_windows_tests(packages, harnesses, *, unify_packages=(), porta
     standard = []
     executables = {}
     allowed = set(packages)
-    library_flags = []
+    library_packages = set(portable_packages)
     runtime = options.get("runtime")
     for batch, targets, expected in focused_test_batches(
         workspace, packages, harnesses, selectors, platform="windows", root=root,
     ):
         flags = package_flags(batch, [pair for pair in WINDOWS_HARNESSES if pair[0] in batch])
-        if "--lib" in targets:
-            library_flags = flags
+        if not targets or "--lib" in targets:
+            library_packages.update(batch)
         built, entries = build_all_tests(
             flags, expected, target_flags=targets, manifest_names=manifest_names, **options,
         )
@@ -2191,6 +2223,7 @@ def build_focused_windows_tests(packages, harnesses, *, unify_packages=(), porta
                 standard.append(entry)
             elif runtime is not None:
                 runtime.discard(exe)
+    library_flags = package_flags(library_packages, [pair for pair in WINDOWS_HARNESSES if pair[0] in library_packages])
     return executables, standard, library_flags
 
 
@@ -2478,6 +2511,17 @@ def finish_clippy(clippy, *, cancel=False):
         raise ValueError(f"clippy failed (exit {code})")
 
 
+def macos_harness_commands(targets, executables):
+    commands = {}
+    for pair in targets:
+        if pair == ("ardia-app", "macos_harnesses"):
+            for name in MACOS_APP_CASES:
+                commands[("ardia-app", name)] = (*executables[pair], name)
+        else:
+            commands[pair] = executables[pair]
+    return commands
+
+
 def split_macos_harnesses(harnesses):
     headless = [pair for pair in harnesses if pair in MACOS_HEADLESS_HARNESSES]
     own_lane = [pair for pair in harnesses if pair in MACOS_OWN_LANE_HARNESSES]
@@ -2586,13 +2630,13 @@ def run_macos_tests(
     unify_packages=None,
     prune_stale=False,
 ):
-    harnesses = expected_macos_harnesses(packages, run_visual=run_visual, run_attached=run_attached)
+    targets = expected_macos_harnesses(packages, run_visual=run_visual, run_attached=run_attached)
     beside = clippy_target_dir is not None and (os.cpu_count() or 1) >= CLIPPY_BESIDE_BUILD_MIN_CPUS
     linting = start_clippy(packages, clippy_target_dir) if beside else None
     active = set() if prune_stale else None
     try:
         executables, batches, selectors, pending = build_macos_tests(
-            packages, harnesses, all_tests, unify_packages, active, start_attached,
+            packages, targets, all_tests, unify_packages, active, start_attached,
         )
     finally:
         if linting is not None:
@@ -2613,7 +2657,7 @@ def run_macos_tests(
     runs = []
     for flags in batches:
         data, inventory, skipped, identities, allowed_binaries = list_nextest(
-            flags, allowed_packages=allowed_packages, custom_harnesses=harnesses, filter_expr=base_filter,
+            flags, allowed_packages=allowed_packages, custom_harnesses=targets, filter_expr=base_filter,
             selectors=None if all_tests else selectors,
         )
         expected.update(inventory)
@@ -2638,6 +2682,7 @@ def run_macos_tests(
                 )
             runs.append((flags, identities, expr, selected))
 
+    harnesses = macos_harness_commands(targets, executables)
     for package, target in harnesses:
         expected.add(f"{package}/{target}/@harness")
 
@@ -2661,20 +2706,20 @@ def run_macos_tests(
             return set().union(*pool.map(run_batch, runs))
 
     def run_foreground():
-        webkit = [[harness_job(executables, pair)] for pair in own_lane]
+        webkit = [[harness_job(harnesses, pair)] for pair in own_lane]
         passed = run_lanes(webkit, beside=run_selected)
         if pending:
             early, future = pending
             future.result()
             for pair in attached:
-                if early != executables[pair]:
-                    run_harness_binary(*executables[pair])
+                if early != harnesses[pair]:
+                    run_harness_binary(*harnesses[pair])
         for pair in serial:
-            run_harness_binary(*executables[pair])
+            run_harness_binary(*harnesses[pair])
         if attached and not pending:
             wait_for_ffmpeg()
             for pair in attached:
-                run_harness_binary(*executables[pair])
+                run_harness_binary(*harnesses[pair])
         return passed
 
     try:
@@ -2682,7 +2727,7 @@ def run_macos_tests(
             if clippy_crates:
                 runs = prebuilt_macos_runs(runs, Path(tmp))
                 macos_linting = start_clippy(clippy_crates)
-            lanes = headless_lanes(executables, headless)
+            lanes = headless_lanes(harnesses, headless)
             passed = run_lanes(lanes, beside=run_foreground) if lanes else run_foreground()
     finally:
         if macos_linting is not None:
