@@ -2,7 +2,7 @@ use crate::ids::{ContainerId, ProfileId, TabId, WindowId};
 use crate::json::{self, Fields};
 use crate::macros::string_enum;
 use crate::model::{LiveItem, Millis, PageEngine, TabPage, TabPin, page_from_disk, pin_from_disk};
-use crate::omnibox::url::{app_url_origin, display_host};
+use crate::omnibox::url::{app_url_origin, display_host, strip_trailing_path_slash};
 use ardia_theme::{IconTheme, RgbaColor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -67,6 +67,8 @@ pub enum SitePrompt {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabLive {
+    pub new_tab_home: Option<crate::new_tab_home::NewTabHome>,
+    pub window_generation: u64,
     pub engine_tab_id: Option<String>,
     pub loading: bool,
     pub progress: f32,
@@ -75,6 +77,7 @@ pub struct TabLive {
     pub audible: bool,
     pub theme_color: Option<RgbaColor>,
     pub icon_theme: Option<IconTheme>,
+    pub favicon_navigation: Option<u64>,
     pub security: SecurityState,
     pub unread_count: u32,
     pub blocked_requests: u32,
@@ -205,13 +208,14 @@ pub struct Tab {
 }
 
 pub fn same_page_key(a: &str, b: &str) -> bool {
-    fn key(url: &str) -> &str {
+    fn key(url: &str) -> (&str, &str) {
         let page = url.split_once('#').map_or(url, |(page, _)| page);
-        page.strip_suffix('/').unwrap_or(page)
+        let (path, query) = page.split_at(page.find('?').unwrap_or(page.len()));
+        (path.strip_suffix('/').unwrap_or(path), query)
     }
-    let a = key(a);
-    let b = key(b);
-    a == b || crate::omnibox::url::same_page(a, b)
+    let (a_path, a_query) = key(a);
+    let (b_path, b_query) = key(b);
+    a_query == b_query && crate::omnibox::url::same_page(a_path, b_path)
 }
 
 pub fn single_line(text: &str) -> String {
@@ -252,7 +256,7 @@ fn url_label(url: &str) -> String {
         _ => url,
     };
     let rest = rest.strip_prefix("www.").unwrap_or(rest);
-    rest.strip_suffix('/').unwrap_or(rest).to_owned()
+    strip_trailing_path_slash(rest).to_owned()
 }
 
 impl Tab {
@@ -372,10 +376,19 @@ impl Tab {
         }
     }
 
+    pub(crate) fn move_to_window(&mut self, window: &WindowId) {
+        if self.window_id != *window {
+            self.window_id = window.clone();
+            self.live.new_tab_home = None;
+            self.live.window_generation += 1;
+        }
+    }
+
     pub(crate) fn move_to_profile(&mut self, profile: ProfileId) {
         if self.profile_id != profile {
             self.profile_id = profile;
             self.container_id = None;
+            self.live.new_tab_home = None;
             self.profile_generation += 1;
         }
     }
@@ -404,6 +417,19 @@ impl Tab {
 
     pub fn is_pinned(&self) -> bool {
         self.pin.is_some()
+    }
+
+    pub fn favicon_reported(&self) -> bool {
+        self.live.favicon_navigation.is_some()
+            && self.live.favicon_navigation == self.page.navigation_seq()
+    }
+
+    pub fn has_live_favicon(&self) -> bool {
+        self.live.engine_tab_id.is_some() || self.favicon_reported()
+    }
+
+    pub fn favicon_cleared(&self) -> bool {
+        self.favicon.is_none() && self.favicon_reported()
     }
 
     pub fn is_unloaded(&self) -> bool {
@@ -635,6 +661,35 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn pinned_page_preserves_query_slashes() {
+        assert!(!same_page_key(
+            "https://a.example/x?q=/",
+            "https://a.example/x?q="
+        ));
+        assert!(!same_page_key(
+            "https://a.example/x?q=/#top",
+            "https://a.example/x?q=#bottom"
+        ));
+    }
+
+    #[test]
+    fn pinned_page_ignores_path_slashes_and_fragments() {
+        assert!(same_page_key("https://a.example/x/", "https://a.example/x"));
+        assert!(same_page_key(
+            "https://a.example/x/?q=1",
+            "https://a.example/x?q=1"
+        ));
+        assert!(same_page_key(
+            "chrome://flags/#experiments",
+            "ardia://flags"
+        ));
+        assert!(same_page_key(
+            "https://a.example/x#one",
+            "https://a.example/x#two"
+        ));
+    }
+
     fn real_tab() -> Value {
         json!({
             "createdAt": 1795624452665u64, "customIcon": null, "customTitle": null, "engine": "chromium", "favicon": "https://x/f.ico",
@@ -854,6 +909,13 @@ mod tests {
         assert!(!Tab::row_is_valid(
             &json!({"id": "t", "windowId": "w", "profileId": "p"})
         ));
+    }
+
+    #[test]
+    fn tab_url_label_trims_only_a_final_path_slash() {
+        assert_eq!(url_label("https://a.example/x/"), "a.example/x");
+        assert_eq!(url_label("https://a.example/x?q=/"), "a.example/x?q=/");
+        assert_eq!(url_label("https://a.example/x#/foo/"), "a.example/x#/foo/");
     }
 
     #[test]

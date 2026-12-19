@@ -19,6 +19,35 @@ pub fn reopens_at_pinned_url(settings: &crate::settings::Settings, tab: &Tab) ->
         .unwrap_or(settings.pinned_tabs_reopen_at_pinned_url)
 }
 
+fn route_of(url: &str) -> &str {
+    match fragment_of(url) {
+        "/" | "!" | "!/" => "",
+        fragment => fragment,
+    }
+}
+
+pub fn left_pinned_page(url: &str, home: &str) -> bool {
+    if url.is_empty() || home.is_empty() {
+        return false;
+    }
+    let url = crate::omnibox::url::clean_url(url);
+    let home = crate::omnibox::url::clean_url(home);
+    if !crate::tabs::same_page_key(&url, &home) {
+        return true;
+    }
+    let route = route_of(&url);
+    match route_of(&home) {
+        "" => route.starts_with('!') || route.contains('/'),
+        pinned => route != pinned,
+    }
+}
+
+pub fn left_home(tab: &Tab) -> bool {
+    tab.pinned_url
+        .as_deref()
+        .is_some_and(|home| left_pinned_page(&tab.url, home))
+}
+
 pub fn away_from_home(tab: &Tab) -> bool {
     tab.pinned_url.as_deref().is_some_and(|home| {
         !home.is_empty() && !tab.url.is_empty() && !same_address(&tab.url, home)
@@ -46,7 +75,7 @@ impl Tx<'_> {
         if !crate::pin_share::is_top_app(&source)
             || !source.page.has_page()
             || source.url.is_empty()
-            || crate::tabs::same_page_key(&source.url, home)
+            || !left_pinned_page(&source.url, home)
         {
             return Ok(());
         }
@@ -113,6 +142,20 @@ impl Tx<'_> {
     }
 
     pub(crate) fn settle_pin_homes(&mut self, prev: &BrowserState) {
+        if !Arc::ptr_eq(&self.s.splits, &prev.splits) {
+            let splits = self.s.splits.clone();
+            for id in splits.values().flat_map(|view| view.tab_ids()) {
+                if self
+                    .s
+                    .tabs
+                    .get(&id)
+                    .is_some_and(|t| t.live.new_tab_home.is_some())
+                    && let Some(t) = self.tab_mut(&id)
+                {
+                    t.live.new_tab_home = None;
+                }
+            }
+        }
         let groups_changed = !Arc::ptr_eq(&self.s.groups, &prev.groups);
         if Arc::ptr_eq(&self.s.tabs, &prev.tabs) && !groups_changed {
             return;
@@ -124,9 +167,10 @@ impl Tx<'_> {
                 return None;
             }
             let home = pin_home_of(t, housed);
-            (home != t.pinned_url).then(|| (t.id.clone(), home))
+            (home != t.pinned_url || (housed && t.live.new_tab_home.is_some()))
+                .then(|| (t.id.clone(), home, housed))
         };
-        let homed: Vec<(TabId, Option<String>)> = if groups_changed {
+        let homed: Vec<_> = if groups_changed {
             self.s.tabs.values().filter_map(rehome).collect()
         } else {
             crate::state::changed_tab_ids(&self.s.tabs, &prev.tabs)
@@ -135,9 +179,12 @@ impl Tx<'_> {
                 .filter_map(rehome)
                 .collect()
         };
-        for (id, home) in homed {
+        for (id, home, housed) in homed {
             if let Some(t) = self.tab_mut(&id) {
                 t.pinned_url = home;
+                if housed {
+                    t.live.new_tab_home = None;
+                }
             }
         }
     }

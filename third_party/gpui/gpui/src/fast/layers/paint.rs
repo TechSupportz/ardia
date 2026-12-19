@@ -896,7 +896,7 @@ pub(crate) fn draw_into_frame<'a>(
             | PaintOperation::StartGroup(_)
             | PaintOperation::StartWarpedGroup(_, _)
             | PaintOperation::EndGroup => {
-                crate::fast::layers::scene::insert_effect(scene, operation, delta)
+                crate::fast::layers::scene::insert_effect_clipped(scene, operation, delta, viewport)
             }
         }
     }

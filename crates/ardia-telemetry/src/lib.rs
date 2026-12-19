@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+pub use client::deferred::DeferredCapture;
 pub use client::{
     AskPlacement, CaptureOptions, Client, ClientSession, Config, PostKind, Poster, PreviousSession,
     SharingSource, client,
@@ -150,6 +151,24 @@ pub fn capture_for(
     client().is_some_and(|client| client.capture(event, &props, consent, CaptureOptions::default()))
 }
 
+pub fn capture_urgent_for(
+    event: &'static str,
+    props: Map<String, Value>,
+    consent: &Consent,
+) -> bool {
+    client().is_some_and(|client| {
+        client.capture(
+            event,
+            &props,
+            Some(consent),
+            CaptureOptions {
+                urgent: true,
+                ..Default::default()
+            },
+        )
+    })
+}
+
 pub fn capture_raw_for(
     event: &'static str,
     props: Map<String, Value>,
@@ -214,9 +233,10 @@ pub fn flush() {
 
 pub fn reset_anonymous_id(client: &Client) -> String {
     let began = consent_now();
+    let reset = client.resetting_identity();
     client.clear_local();
     let shared_throughout = still_valid(began.as_ref());
-    let install_id = client.replace_install_id();
+    let install_id = reset.replace_install_id();
     let consent = if shared_throughout {
         consent_now()
     } else {

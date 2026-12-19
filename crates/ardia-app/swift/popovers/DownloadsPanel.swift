@@ -6,6 +6,7 @@ struct DownloadItem: Decodable {
   let name: String
   let status: String
   let path: String
+  let identity: String?
   let progress: Float?
   let paused: Bool
   let blocked: Bool
@@ -21,33 +22,137 @@ struct DownloadsBody: Decodable {
   let all: String
 }
 
-final class DownloadRow {
-  let view: NSView
+final class DownloadDragSource: NSObject, NSDraggingSource {
+  static let shared = DownloadDragSource()
+
+  func draggingSession(
+    _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
+  ) -> NSDragOperation {
+    .copy
+  }
+}
+
+final class DownloadRow: HoverRow {
+  typealias Verify = (DownloadItem, @escaping (Bool) -> Void) -> Void
+
   private let status: NSTextField
   private let bar: NSProgressIndicator?
+  private let icon: NSImageView
+  private let item: DownloadItem
+  private let verify: Verify
+  private var press: NSEvent?
+  private var dragged = false
 
-  init(view: NSView, status: NSTextField, bar: NSProgressIndicator?) {
-    self.view = view
+  init(
+    content: NSView, status: NSTextField, bar: NSProgressIndicator?, icon: NSImageView,
+    item: DownloadItem, verify: @escaping Verify
+  ) {
     self.status = status
     self.bar = bar
+    self.icon = icon
+    self.item = item
+    self.verify = verify
+    super.init(
+      content: content, insets: NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8),
+      radius: PopoverContent.rowRadius, highlights: true)
   }
+  required init?(coder: NSCoder) { fatalError() }
 
   func update(_ item: DownloadItem) {
     status.stringValue = item.status
     if let progress = item.progress { bar?.doubleValue = Double(progress) }
   }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard let hit = super.hitTest(point) else { return nil }
+    return hit is NSButton ? hit : self
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    press = event
+    dragged = false
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard let press, !dragged, item.done, item.exists, !item.blocked, !item.downloading else { return }
+    let start = press.locationInWindow
+    let point = event.locationInWindow
+    guard hypot(point.x - start.x, point.y - start.y) > 2 else { return }
+    dragged = true
+    verify(item) { [weak self] verified in
+      guard let self, verified, self.press === press, self.window?.isVisible == true else { return }
+      self.press = nil
+      let file = NSURL(fileURLWithPath: self.item.path, isDirectory: false)
+      let drag = NSDraggingItem(pasteboardWriter: file)
+      let center = self.convert(point, from: nil)
+      drag.setDraggingFrame(
+        NSRect(x: center.x - 16, y: center.y - 16, width: 32, height: 32), contents: self.icon.image)
+      self.startSession(self, drag, event)
+    }
+  }
+
+  var startSession: (NSView, NSDraggingItem, NSEvent) -> Void = { view, drag, event in
+    guard NSEvent.pressedMouseButtons & 1 != 0 else { return }
+    view.beginDraggingSession(with: [drag], event: event, source: DownloadDragSource.shared)
+    PopoverHost.shared.downloadDragStarted()
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    defer { press = nil }
+    if press != nil, !dragged { super.mouseUp(with: event) }
+  }
+}
+
+final class FileIcons {
+  static let shared = FileIcons()
+
+  private let drawn = NSCache<NSString, NSImage>()
+  private var kinds: [String: NSImage] = [:]
+  private let queue = DispatchQueue(label: "com.ardia.popovers.file-icons", qos: .userInitiated)
+  private(set) var readOnMain = 0
+
+  func kind(of name: String) -> NSImage {
+    let ext = (name as NSString).pathExtension.lowercased()
+    if let known = kinds[ext] { return known }
+    let image = NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data)
+    kinds[ext] = image
+    return image
+  }
+
+  func show(_ path: String, in view: NSImageView) {
+    let key = path as NSString
+    if let known = drawn.object(forKey: key) {
+      view.image = known
+      return
+    }
+    queue.async { [weak view] in
+      let image = self.read(path)
+      DispatchQueue.main.async {
+        self.drawn.setObject(image, forKey: key)
+        view?.image = image
+      }
+    }
+  }
+
+  private func read(_ path: String) -> NSImage {
+    if Thread.isMainThread { readOnMain += 1 }
+    return NSWorkspace.shared.icon(forFile: path)
+  }
 }
 
 final class DownloadsPanel {
-  static let width: CGFloat = 300
-  static let inset: CGFloat = 12
   static let listLimit: CGFloat = 368
+  static let firstRows = 12
+  static let laterRows = 16
+  private(set) static var rowsBuiltBeforeShowing = 0
 
   private(set) var body: DownloadsBody
   private var rows: [String: DownloadRow] = [:]
   private var structure: String
+  private var generation = 0
   let press: (String) -> Void
   let secondary: (String) -> Void
+  var verify: DownloadRow.Verify = { _, reply in reply(false) }
 
   init(body: DownloadsBody, press: @escaping (String) -> Void, secondary: @escaping (String) -> Void) {
     self.body = body
@@ -64,36 +169,38 @@ final class DownloadsPanel {
   }
 
   func refresh(with next: DownloadsBody) -> Bool {
-    guard Self.structure(of: next) == structure else { return false }
+    guard Self.structure(of: next) == structure,
+      zip(body.items, next.items).allSatisfy({ $0.path == $1.path && $0.identity == $1.identity })
+    else { return false }
     body = next
     next.items.forEach { rows[$0.id]?.update($0) }
     return true
   }
 
-  func makeController() -> NSViewController {
+  func makeController(glass: Bool) -> NSViewController {
     structure = Self.structure(of: body)
     rows = [:]
+    generation += 1
     let header = makeHeader()
     let list = makeList()
     let all = ClosureButton(title: "Show All Downloads")
     all.bezelStyle = .rounded
     all.controlSize = .large
     all.onPress = { [body = self.body, press = self.press] in press(body.all) }
-    let views: [NSView] = [header, list, all]
+    let views: [NSView] = [header, bleeding(list, by: 8), all]
     let stack = verticalStack(views, spacing: 12)
     views.forEach { fillWidth($0, of: stack) }
     stack.setCustomSpacing(6, after: header)
-    return PopoverContent.controller(body: stack, width: Self.width, inset: Self.inset)
+    return PopoverContent.controller(body: stack, glass: glass)
   }
 
   private func makeHeader() -> NSView {
     var views: [NSView] = [
-      makeLabel("Downloads", size: 11, weight: .semibold, color: .secondaryLabelColor),
+      PopoverContent.heading("Downloads"),
       spacerView(),
     ]
     if body.clearable { views.append(linkButton("Clear") { [body = self.body, press = self.press] in press(body.clear) }) }
     let header = horizontalStack(views)
-    header.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
     return header
   }
 
@@ -104,13 +211,18 @@ final class DownloadsPanel {
       host.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
       return host
     }
-    let built = body.items.map(makeRow)
+    let built = body.items.prefix(Self.firstRows).map(makeRow)
     built.forEach { rows[$0.0.id] = $0.1 }
-    let stack = verticalStack(built.map { $0.1.view }, spacing: 2)
+    Self.rowsBuiltBeforeShowing = built.count
+    let stack = verticalStack(built.map { $0.1 }, spacing: 2)
     stack.arrangedSubviews.forEach { fillWidth($0, of: stack) }
-    stack.layoutSubtreeIfNeeded()
-    let height = stack.fittingSize.height
-    guard height > Self.listLimit else { return stack }
+    let later = body.items.dropFirst(Self.firstRows).map(\.id)
+    if later.isEmpty {
+      stack.layoutSubtreeIfNeeded()
+      guard stack.fittingSize.height > Self.listLimit else { return stack }
+    } else {
+      appendLater(later, to: stack, generation: generation)
+    }
     let scroll = NSScrollView()
     scroll.translatesAutoresizingMaskIntoConstraints = false
     scroll.drawsBackground = false
@@ -127,18 +239,36 @@ final class DownloadsPanel {
       stack.topAnchor.constraint(equalTo: document.topAnchor),
       stack.bottomAnchor.constraint(equalTo: document.bottomAnchor),
       document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-      scroll.heightAnchor.constraint(equalToConstant: Self.listLimit),
+      scroll.heightAnchor.constraint(lessThanOrEqualToConstant: Self.listLimit),
     ])
+    let hug = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
+    hug.priority = .defaultLow
+    hug.isActive = true
     return scroll
   }
 
-  private func fileIcon(_ item: DownloadItem) -> NSImage {
-    if item.exists, !item.path.isEmpty, FileManager.default.fileExists(atPath: item.path) {
-      return NSWorkspace.shared.icon(forFile: item.path)
+  private func appendLater(_ ids: [String], to stack: NSStackView, generation: Int) {
+    DispatchQueue.main.async { [weak self, weak stack] in
+      guard let self, let stack, self.generation == generation else { return }
+      let current = Dictionary(self.body.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+      for id in ids.prefix(Self.laterRows) {
+        guard let item = current[id] else { continue }
+        let (_, row) = self.makeRow(item)
+        self.rows[id] = row
+        stack.addArrangedSubview(row)
+        fillWidth(row, of: stack)
+      }
+      let rest = Array(ids.dropFirst(Self.laterRows))
+      if !rest.isEmpty { self.appendLater(rest, to: stack, generation: generation) }
     }
-    let ext = (item.name as NSString).pathExtension
-    let type = UTType(filenameExtension: ext) ?? .data
-    return NSWorkspace.shared.icon(for: type)
+  }
+
+  private func fileIcon(_ item: DownloadItem) -> NSImageView {
+    let view = NSImageView(image: FileIcons.shared.kind(of: item.name))
+    if item.exists, !item.path.isEmpty {
+      FileIcons.shared.show(item.path, in: view)
+    }
+    return view
   }
 
   private func rowButton(symbol: String, tip: String, id: String) -> ClosureButton {
@@ -152,16 +282,11 @@ final class DownloadsPanel {
   }
 
   private func textButton(_ title: String, id: String) -> ClosureButton {
-    let button = ClosureButton(title: title)
-    button.isBordered = false
-    button.font = .systemFont(ofSize: 12, weight: .medium)
-    button.contentTintColor = .controlAccentColor
-    button.onPress = { [press = self.press] in press(id) }
-    return button
+    linkButton(title) { [press = self.press] in press(id) }
   }
 
   private func makeRow(_ item: DownloadItem) -> (DownloadItem, DownloadRow) {
-    let icon = NSImageView(image: fileIcon(item))
+    let icon = fileIcon(item)
     icon.translatesAutoresizingMaskIntoConstraints = false
     icon.alphaValue = item.exists ? 1 : 0.45
     NSLayoutConstraint.activate([
@@ -247,14 +372,13 @@ final class DownloadsPanel {
       constant: trailing.isEmpty ? 0 : -8)
     reach.priority = .defaultHigh
     reach.isActive = true
-    let row = HoverRow(
-      content: content, insets: NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8), radius: 10,
-      highlights: true)
+    let row = DownloadRow(
+      content: content, status: status, bar: bar, icon: icon, item: item, verify: verify)
     row.onHover = { hovering in reveal?.animator().alphaValue = hovering ? 1 : 0 }
     if item.done { row.onClick = { [press = self.press] in press("open:\(item.id)") } }
     row.onSecondary = { [secondary = self.secondary] in secondary("row:\(item.id)") }
     row.setAccessibilityElement(true)
     row.setAccessibilityLabel("\(item.name), \(item.status)")
-    return (item, DownloadRow(view: row, status: status, bar: bar))
+    return (item, row)
   }
 }

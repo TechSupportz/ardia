@@ -54,6 +54,29 @@ pub(crate) fn window_styles(
     (WS_EX_APPWINDOW, style)
 }
 
+pub(crate) fn keep_on_top_insert_after(on: bool) -> HWND {
+    if on { HWND_TOPMOST } else { HWND_NOTOPMOST }
+}
+
+pub(crate) fn set_kept_on_top(hwnd: HWND, on: bool) -> windows::core::Result<()> {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(keep_on_top_insert_after(on)),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+    }
+}
+
+pub(crate) fn is_kept_on_top(hwnd: HWND) -> bool {
+    let extended = unsafe { crate::get_window_long(hwnd, GWL_EXSTYLE) } as u32;
+    extended & WS_EX_TOPMOST.0 == WS_EX_TOPMOST.0
+}
+
 pub(crate) fn keeps_system_frame(kind: &WindowKind) -> bool {
     matches!(kind, WindowKind::Normal | WindowKind::Floating)
 }
@@ -117,13 +140,13 @@ pub(crate) fn set_corner_preference(
     }
 }
 
-pub(crate) fn choose_chrome_appearance(appearance: Option<WindowAppearance>) {
+pub(crate) fn choose_chrome_appearance(appearance: Option<WindowAppearance>) -> bool {
     let chosen = match appearance {
         None => FOLLOW_SYSTEM,
         Some(appearance) if is_dark(appearance) => CHOSE_DARK,
         Some(_) => CHOSE_LIGHT,
     };
-    CHOSEN_CHROME.store(chosen, Ordering::Relaxed);
+    CHOSEN_CHROME.swap(chosen, Ordering::Relaxed) != chosen
 }
 
 pub(crate) fn chrome_is_dark(system: WindowAppearance) -> bool {
@@ -231,6 +254,18 @@ mod tests {
     }
 
     #[test]
+    fn choosing_the_same_chrome_appearance_again_reports_no_change() {
+        choose_chrome_appearance(Some(WindowAppearance::Dark));
+        assert!(!choose_chrome_appearance(Some(
+            WindowAppearance::VibrantDark
+        )));
+        assert!(choose_chrome_appearance(Some(WindowAppearance::Light)));
+        assert!(!choose_chrome_appearance(Some(WindowAppearance::Light)));
+        assert!(choose_chrome_appearance(None));
+        assert!(!choose_chrome_appearance(None));
+    }
+
+    #[test]
     fn app_windows_with_their_own_title_bar_keep_the_system_caption_frame() {
         for kind in [WindowKind::Normal, WindowKind::Floating] {
             let (extended, style) = window_styles(&kind, true, true, true);
@@ -251,6 +286,18 @@ mod tests {
             fixed & (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX),
             WINDOW_STYLE(0)
         );
+    }
+
+    #[test]
+    fn keep_on_top_moves_a_real_app_window_into_and_out_of_the_topmost_band() {
+        assert_eq!(keep_on_top_insert_after(true), HWND_TOPMOST);
+        assert_eq!(keep_on_top_insert_after(false), HWND_NOTOPMOST);
+        let window = app_window();
+        assert!(!is_kept_on_top(window.0));
+        set_kept_on_top(window.0, true).expect("the window joins the topmost band");
+        assert!(is_kept_on_top(window.0));
+        set_kept_on_top(window.0, false).expect("the window leaves the topmost band");
+        assert!(!is_kept_on_top(window.0));
     }
 
     #[test]

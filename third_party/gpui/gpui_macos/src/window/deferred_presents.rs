@@ -63,6 +63,14 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
             || self.pending.iter().any(|(_, layout)| matches(layout))
     }
 
+    pub(super) fn invalidate_geometry(&mut self) {
+        while let Some((present, layout)) = self.pending.pop_front() {
+            drop(present);
+            self.carry(layout);
+            self.superseded += 1;
+        }
+    }
+
     pub(super) fn release_stale(&mut self) {
         while let Some(index) = self
             .pending
@@ -148,6 +156,15 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
     }
 }
 
+impl DeferredPresents<DeferredPresent, native_views::Layout> {
+    pub(super) fn oldest_input(&self) -> Option<crate::PendingInput> {
+        self.carried
+            .iter()
+            .chain(self.pending.iter().map(|(_, layout)| layout))
+            .find_map(|layout| layout.deferred_input.and_then(|deferred| deferred.input))
+    }
+}
+
 pub(super) struct DeferredPresentDelivery {
     source: DispatchRetained<DispatchSource>,
 }
@@ -201,10 +218,19 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
         return;
     }
     let mut lock = window_state.lock();
-    let Some((present, layout)) = lock.deferred_presents.take_ready() else {
+    let Some((present, mut layout)) = lock.deferred_presents.take_ready() else {
         return;
     };
-    let gesture_started = layout.gesture_started;
+    if let Some(crate::DeferredInput {
+        input: Some(input),
+        frame,
+    }) = layout.deferred_input
+        && let FrameSource::Metal(frames) = &lock.frame_source
+        && let Some(log) = &*frames.latency_log()
+    {
+        log.watch_input(present.drawable(), input, frame);
+    }
+    let deferred_gesture = layout.deferred_gesture.take();
     let presented_with_transaction = lock.renderer.presents_with_transaction();
     lock.renderer.set_presents_with_transaction(true);
     drop(lock);
@@ -233,8 +259,8 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
         }
         (metal_frames, in_gesture, wake_non_gesture)
     };
-    if let (Some(metal_frames), Some(started)) = (&metal_frames, gesture_started) {
-        metal_frames.record_deferred_gesture_present(started);
+    if let (Some(metal_frames), Some(frame)) = (&metal_frames, deferred_gesture) {
+        metal_frames.record_deferred_gesture_present(frame);
     }
     if in_gesture && let Some(metal_frames) = &metal_frames {
         gesture_present::present_if_due(window_state, metal_frames);
@@ -316,6 +342,24 @@ mod tests {
             })
             .collect();
         (frames, readies, presented)
+    }
+
+    #[test]
+    fn resize_supersedes_even_a_ready_drawable_but_preserves_pending_requests() {
+        let (frames, readies, _) = frames(2);
+        let mut queue = DeferredPresents::default();
+        for frame in frames {
+            let number = frame.number;
+            queue.push(frame, Placements(vec![number]));
+        }
+        readies[0].set(true);
+        queue.invalidate_geometry();
+        readies[1].set(true);
+        assert!(queue.take_ready().is_none());
+        assert_eq!(
+            queue.supersede_all(Placements(vec![3])),
+            Placements(vec![1, 2, 3])
+        );
     }
 
     #[test]

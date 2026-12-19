@@ -51,12 +51,15 @@
 //! is added latency under contention, not incorrectness.)
 
 mod gesture_mode;
+mod gesture_timer;
 mod input_latency;
 mod metal_frame_source;
 mod vsync_clock;
 
 pub use gesture_mode::{GesturePhase, GesturePresenter, GestureTransition};
-pub use input_latency::{FrameTimes, InputKind, InputLatencyLog, LatencySink, PendingInput};
+pub use input_latency::{
+    DeferredInput, FrameTimes, InputKind, InputLatencyLog, LatencySink, PendingInput,
+};
 pub use metal_frame_source::MetalFrameSource;
 
 use crate::main_thread_marker;
@@ -348,15 +351,20 @@ pub struct MetalFrames {
     gesture: Option<GestureFrames>,
 }
 
+pub struct DeferredGesture {
+    started: f64,
+    committed: Arc<AtomicU64>,
+}
+
 const GESTURE_PRESENT_ENV: &str = "ARDIA_GPUI_GESTURE_PRESENT";
 const FALLBACK_REFRESH_INTERVAL: f64 = 1.0 / 60.0;
+const GESTURE_RETRY_DELAY: f64 = 0.001;
 
 fn tick_delay(until: f64, interval: f64) -> f64 {
-    const SHORTEST: f64 = 0.001;
-    if until.is_nan() {
-        return interval.max(SHORTEST);
+    if until < Duration::from_nanos(1).as_secs_f64() {
+        return GESTURE_RETRY_DELAY;
     }
-    until.max(SHORTEST).min(interval.max(SHORTEST))
+    until.min(interval.max(GESTURE_RETRY_DELAY))
 }
 
 /// Synchronous presentation during trackpad gestures. See [`GesturePresenter`].
@@ -366,6 +374,7 @@ struct GestureFrames {
     wanted: Cell<bool>,
     tick_at: Cell<Option<f64>>,
     timer: RefCell<Option<gpui::Task<()>>>,
+    frame_timer: RefCell<Option<gesture_timer::GestureTimer>>,
     refresh_interval: Cell<f64>,
     frame_started: Cell<f64>,
     frame_committed: RefCell<Arc<AtomicU64>>,
@@ -420,6 +429,21 @@ fn gesture_present_enabled(value: Option<&str>) -> bool {
     value.is_none_or(|value| value.trim() != "0")
 }
 
+fn gesture_frames_for(value: Option<&str>) -> Option<GestureFrames> {
+    if !gesture_present_enabled(value) {
+        return None;
+    }
+    let presenter = if value.is_none_or(|value| value.trim() == "eager") {
+        GesturePresenter::default()
+    } else {
+        GesturePresenter::deferring_to_material_motion()
+    };
+    Some(GestureFrames {
+        presenter: RefCell::new(presenter),
+        ..GestureFrames::default()
+    })
+}
+
 impl MetalFrames {
     /// Frames for a new window, logging input latency when the environment
     /// names a log.
@@ -427,8 +451,7 @@ impl MetalFrames {
         let gesture_present = std::env::var(GESTURE_PRESENT_ENV).ok();
         Self {
             latency_log: RefCell::new(InputLatencyLog::from_env()),
-            gesture: gesture_present_enabled(gesture_present.as_deref())
-                .then(GestureFrames::default),
+            gesture: gesture_frames_for(gesture_present.as_deref()),
             ..Self::default()
         }
     }
@@ -450,6 +473,15 @@ impl MetalFrames {
                 .presenter
                 .borrow_mut()
                 .note_material_motion(host_time_seconds());
+        }
+    }
+
+    pub(crate) fn continue_gesture_motion(&self) {
+        if let Some(gesture) = &self.gesture {
+            gesture
+                .presenter
+                .borrow_mut()
+                .continue_motion(host_time_seconds());
         }
     }
 
@@ -483,6 +515,9 @@ impl MetalFrames {
     }
 
     pub fn set_refresh_interval(&self, refresh_interval: f64) {
+        if let Some(source) = self.source.borrow().as_ref() {
+            source.set_refresh_interval(refresh_interval);
+        }
         if let Some(gesture) = &self.gesture {
             let interval = if refresh_interval.is_finite() && refresh_interval > 0.0 {
                 refresh_interval
@@ -498,30 +533,33 @@ impl MetalFrames {
             gesture.presenter.borrow_mut().abandon();
             gesture.wanted.set(false);
             gesture.timer.take();
+            gesture.frame_timer.take();
             gesture.tick_at.set(None);
         }
     }
 
-    pub fn gesture_frame_started(&self) -> Option<f64> {
+    pub fn deferred_gesture(&self) -> Option<DeferredGesture> {
         let gesture = self.gesture.as_ref()?;
         gesture
             .presenter
             .borrow()
             .is_active()
-            .then(|| gesture.frame_started.get())
+            .then(|| DeferredGesture {
+                started: gesture.frame_started.get(),
+                committed: gesture.frame_committed.borrow().clone(),
+            })
     }
 
-    pub fn record_deferred_gesture_present(&self, started: f64) {
+    pub fn record_deferred_gesture_present(&self, frame: DeferredGesture) {
         if let Some(gesture) = &self.gesture {
             let committed = host_time_seconds();
-            gesture
-                .frame_committed
-                .borrow()
+            frame
+                .committed
                 .store(committed.to_bits(), Ordering::Relaxed);
             gesture
                 .presenter
                 .borrow_mut()
-                .presented(started.max(committed), committed);
+                .presented(frame.started.max(committed), committed);
         }
     }
 
@@ -622,7 +660,7 @@ impl MetalFrames {
                 update_start: now,
                 target: None,
             };
-            log.begin_frame(drawable, frame);
+            log.begin_frame(frame);
         }
     }
 
@@ -676,11 +714,12 @@ impl MetalFrames {
         }
         let interval = gesture.refresh_interval.get();
         let deadline = presenter.deadline();
-        let at = if gesture.wanted.get() {
-            let delay = tick_delay(presenter.next_present_at(now, interval) - now, interval);
-            (now + delay).min(deadline)
+        let (at, delay) = if gesture.wanted.get() {
+            let next = presenter.next_present_at(now, interval).min(deadline);
+            let delay = tick_delay(next - now, interval);
+            (now + delay, delay)
         } else {
-            deadline
+            (deadline, (deadline - now).max(GESTURE_RETRY_DELAY))
         };
         if gesture
             .tick_at
@@ -690,7 +729,23 @@ impl MetalFrames {
             return None;
         }
         gesture.tick_at.set(Some(at));
-        Some(Duration::from_secs_f64((at - now).max(0.001)))
+        Some(Duration::from_secs_f64(delay))
+    }
+
+    pub(crate) fn arm_gesture_frame(
+        &self,
+        delay: Duration,
+    ) -> Option<futures::channel::oneshot::Receiver<()>> {
+        let gesture = self.gesture.as_ref()?;
+        if !gesture.wanted.get() {
+            return None;
+        }
+        let mut timer = gesture.frame_timer.borrow_mut();
+        Some(
+            timer
+                .get_or_insert_with(gesture_timer::GestureTimer::new)
+                .arm(delay),
+        )
     }
 
     pub fn set_gesture_timer(&self, timer: gpui::Task<()>) {
@@ -763,8 +818,27 @@ impl MetalFrames {
                 update_start: host_time_seconds(),
                 target: Some(update.targetPresentationTimestamp()),
             };
-            log.begin_frame(&update.drawable(), frame);
+            log.begin_frame(frame);
         }
+    }
+
+    pub(crate) fn begin_commit_frame(&self) {
+        if let Some(log) = &*self.latency_log.borrow() {
+            log.begin_frame(FrameTimes {
+                update_start: host_time_seconds(),
+                target: None,
+            });
+        }
+    }
+
+    pub(crate) fn end_commit_frame(&self, drew: bool, idle: bool) {
+        if let Some(log) = &*self.latency_log.borrow() {
+            log.end_frame(drew, idle);
+        }
+    }
+
+    pub(crate) fn latency_log(&self) -> std::cell::Ref<'_, Option<InputLatencyLog>> {
+        self.latency_log.borrow()
     }
 
     pub fn debug_state(&self) -> serde_json::Value {
@@ -794,12 +868,16 @@ impl MetalFrames {
     }
 
     pub fn end_frame(&self, used_drawable: bool) -> bool {
+        self.end_update(used_drawable, false)
+    }
+
+    pub fn end_update(&self, used_drawable: bool, retry: bool) -> bool {
         let pause = !self.demand.pending();
         if pause && let Some(source) = self.source.borrow().as_ref() {
             source.set_paused(true);
         }
         if let Some(log) = &*self.latency_log.borrow() {
-            log.end_frame(used_drawable, pause);
+            log.end_frame(used_drawable, pause && !retry);
         }
         pause
     }
@@ -1141,6 +1219,8 @@ mod tests {
     fn a_gesture_tick_delay_never_panics_on_an_unusable_interval() {
         assert_eq!(tick_delay(0.004, 1.0 / 60.0), 0.004);
         assert_eq!(tick_delay(-1.0, 1.0 / 60.0), 0.001);
+        assert_eq!(tick_delay(0.4e-9, 1.0 / 120.0), 0.001);
+        assert_eq!(tick_delay(0.0003, 1.0 / 120.0), 0.0003);
         assert_eq!(tick_delay(1.0, 1.0 / 60.0), 1.0 / 60.0);
         assert_eq!(tick_delay(0.004, 0.0), 0.001);
         assert_eq!(tick_delay(f64::NAN, 1.0 / 60.0), 1.0 / 60.0);
@@ -1152,6 +1232,34 @@ mod tests {
             gesture: Some(GestureFrames::default()),
             ..MetalFrames::default()
         }
+    }
+
+    #[test]
+    fn a_submillisecond_gesture_deadline_keeps_the_full_draw_budget_at_120_hz() {
+        let frames = gesture_frames();
+        let gesture = frames.gesture.as_ref().unwrap();
+        let interval = 1.0 / 120.0;
+        let display_latency = 0.003;
+        let now = 1.005;
+        gesture.refresh_interval.set(interval);
+        {
+            let mut presenter = gesture.presenter.borrow_mut();
+            presenter.after_event(0.999, GesturePhase::Moving, true);
+            presenter.observe_display(1.0 - display_latency, 1.0);
+            presenter.presented(0.999, now);
+        }
+        frames.wake();
+        assert!(!frames.gesture_frame_due_at(now));
+        let wait = frames.schedule_gesture_tick_at(now).unwrap();
+        let start = now + wait.as_secs_f64();
+        assert!(frames.gesture_frame_due_at(start));
+        let draw_time = 0.0079;
+        assert!(start + draw_time + display_latency <= 1.0 + 2.0 * interval);
+        frames.gesture_tick_fired();
+        assert_eq!(
+            frames.schedule_gesture_tick_at(start),
+            Some(Duration::from_millis(1))
+        );
     }
 
     #[test]
@@ -1240,6 +1348,39 @@ mod tests {
             GestureTransition::Stay,
             "frames without gesture present never enter"
         );
+    }
+
+    #[test]
+    fn phased_gestures_enter_eagerly_by_default_and_can_defer_to_material_motion() {
+        let dirty_scroll = |value: Option<&str>| {
+            let frames = MetalFrames {
+                gesture: gesture_frames_for(value),
+                ..MetalFrames::default()
+            };
+            frames.begin_dispatch();
+            frames.end_dispatch(true);
+            frames.gesture_after_event(GesturePhase::Moving)
+        };
+        assert_eq!(dirty_scroll(None), GestureTransition::Enter);
+        assert_eq!(dirty_scroll(Some("1")), GestureTransition::Stay);
+        assert_eq!(dirty_scroll(Some(" eager ")), GestureTransition::Enter);
+        assert_eq!(dirty_scroll(Some("0")), GestureTransition::Stay);
+        assert!(gesture_frames_for(Some("0")).is_none());
+    }
+
+    #[test]
+    fn overlapping_gestures_commit_only_the_drawable_that_was_presented() {
+        let frames = gesture_frames();
+        frames.begin_dispatch();
+        frames.end_dispatch(true);
+        frames.gesture_after_event(GesturePhase::Moving);
+        let gesture = frames.gesture.as_ref().unwrap();
+        let first = frames.deferred_gesture().unwrap();
+        let committed = first.committed.clone();
+        gesture.frame_committed.replace(Arc::new(AtomicU64::new(0)));
+        frames.record_deferred_gesture_present(first);
+        assert_ne!(committed.load(Ordering::Relaxed), 0);
+        assert_eq!(gesture.frame_committed.borrow().load(Ordering::Relaxed), 0);
     }
 
     #[test]

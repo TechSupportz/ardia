@@ -433,8 +433,8 @@ pub const CATALOG: &[MethodSpec] = &[
         area: "windows",
         mutates: true,
         description: "Open a new window for a launch, private when asked, with up to 64 links or search text in its tabs.",
-        params: || json!({ "type": "object", "properties": { "private": { "type": "boolean" }, "urls": { "type": "array", "items": { "type": "string" }, "maxItems": 64 } }, "additionalProperties": false }),
-        result: "{ opened }",
+        params: crate::launch_open::window_params_schema,
+        result: "Without more, { opened, links }. Instance handoffs with more, including more: false, return { accepted, continuation? }.",
     },
     MethodSpec {
         name: OPEN_QUEUED,
@@ -530,23 +530,21 @@ pub const CATALOG: &[MethodSpec] = &[
     },
 ];
 
+fn spec_row(spec: &MethodSpec) -> Value {
+    json!({ "name": spec.name, "area": spec.area, "mutates": spec.mutates, "description": spec.description, "params": (spec.params)(), "result": spec.result })
+}
+
 pub fn catalog() -> Value {
-    Value::Array(
-        CATALOG
-            .iter()
-            .map(|spec| {
-                json!({
-                    "name": spec.name,
-                    "area": spec.area,
-                    "mutates": spec.mutates,
-                    "description": spec.description,
-                    "params": (spec.params)(),
-                    "result": spec.result,
-                })
-            })
-            .chain(crate::control_ops::table::listed().map(|m| m.catalog_row()))
-            .collect(),
-    )
+    static CACHED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        Value::Array(
+            CATALOG
+                .iter()
+                .map(spec_row)
+                .chain(crate::control_ops::table::listed().map(|m| m.catalog_row()))
+                .collect(),
+        )
+    });
+    CACHED.clone()
 }
 
 pub fn is_method(name: &str) -> bool {
@@ -801,6 +799,24 @@ mod tests {
             unknown_method("teleport").message,
             "There's no method teleport."
         );
+    }
+
+    #[test]
+    fn launch_handoff_catalog_distinguishes_handoff_from_legacy_windows() {
+        let listed = catalog();
+        let method = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == OPEN_WINDOW)
+            .unwrap();
+        let forms = &method["params"]["oneOf"];
+        assert_eq!(forms[0]["additionalProperties"], false);
+        assert!(forms[0]["properties"].get("more").is_none());
+        assert_eq!(forms[1]["required"], json!(["private", "more"]));
+        assert_eq!(forms[1]["then"]["required"], json!(["urls"]));
+        assert_eq!(forms[1]["then"]["properties"]["urls"]["minItems"], 1);
+        assert!(method["result"].as_str().unwrap().contains("more: false"));
     }
 
     #[test]

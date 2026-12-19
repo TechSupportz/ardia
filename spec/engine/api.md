@@ -16,7 +16,7 @@ Issue: #5076. Engine-side C++ for the new parts lands later, built against CI en
 
 Chromium owns the process and its UI-thread loop. The app is a library the engine loads and starts on that thread;
 GPUI runs attached to Chromium's message pump instead of running its own loop (on the Mac:
-`crates/ardia-app/src/boot.rs`, `mod chromium`, `attached_macos_application().run_embedded`).
+`crates/ardia-app/src/boot/macos.rs`, `attached_macos_application().run_embedded`).
 
 | | Windows | Linux |
 |---|---|---|
@@ -813,7 +813,7 @@ With #5494: `DesktopEngine` sends the `op` verbs for the methods in [Coverage](#
 keeping `tab.call` and `host.info` where v1 engines answer them and falling back to the old answer where an
 `unsupported` reply means a v1 engine (`ask_before_leaving`, `profile_info`, the prompts, `sleep_if_unused`). The
 quit-flow commands (`askBeforeTerminating`, `answerTerminate`, `resolveCloseWithDownloads`) stay with #5463. The
-app exports moved into `crates/ardia-app-host`, and `loader.rs` no longer looks for `ardiacore.dll` or
+app exports moved into `crates/ardia-app-host`, and `loader/mod.rs` no longer looks for `ardiacore.dll` or
 `libardiacore.so` exporting `ardia_engine_api`: the engine loads the app, and the `ardia` binary on Linux and Windows
 runs only on the mock engine, in a scratch folder.
 

@@ -29,6 +29,7 @@ pub(crate) struct TestWindowState {
     pub(crate) title: Option<String>,
     icon: Option<Arc<RgbaImage>>,
     pub(crate) edited: bool,
+    pub(crate) kept_on_top: bool,
     pub(crate) document_path: Option<std::path::PathBuf>,
     platform: Weak<TestPlatform>,
     // TODO: Replace with `Rc`
@@ -39,9 +40,11 @@ pub(crate) struct TestWindowState {
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
+    revealed_native_views: Vec<NativeViewId>,
+    reveals_native_views: bool,
     woken_native_views: Vec<(NativeViewId, NativeViewId)>,
     refuses_native_view_wakes: bool,
-    native_view_placements_shown: bool,
+    native_view_placements_shown: Option<bool>,
     shades_foreign_windows: bool,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
     native_view_focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
@@ -90,6 +93,7 @@ pub(crate) struct TestWindowState {
     skipped_awaited_frame: bool,
     largest_layer_mesh: u32,
     films_while_hidden: bool,
+    films_while_hidden_queries: usize,
     background_appearance: WindowBackgroundAppearance,
     composites_liquid_glass: bool,
     liquid_glass: Vec<LiquidGlassRegion>,
@@ -150,6 +154,7 @@ impl TestWindow {
             title: Default::default(),
             icon: params.icon.clone(),
             edited: false,
+            kept_on_top: false,
             document_path: None,
             should_close_handler: None,
             close_callback: None,
@@ -177,9 +182,11 @@ impl TestWindow {
             appearance_change_callback: None,
             attached_native_views: Rc::new(Cell::new(0)),
             focused_native_view: None,
+            revealed_native_views: Vec::new(),
+            reveals_native_views: false,
             woken_native_views: Vec::new(),
             refuses_native_view_wakes: false,
-            native_view_placements_shown: true,
+            native_view_placements_shown: None,
             shades_foreign_windows: true,
             hit_test_native_view_callback: None,
             native_view_focused_callback: None,
@@ -210,6 +217,7 @@ impl TestWindow {
             skipped_awaited_frame: false,
             largest_layer_mesh: 0,
             films_while_hidden: false,
+            films_while_hidden_queries: 0,
             background_appearance: WindowBackgroundAppearance::Opaque,
             composites_liquid_glass: false,
             liquid_glass: Vec::new(),
@@ -268,7 +276,7 @@ impl TestWindow {
 
     #[allow(missing_docs)]
     pub fn set_native_view_placements_shown(&self, shown: bool) {
-        self.0.lock().native_view_placements_shown = shown;
+        self.0.lock().native_view_placements_shown = Some(shown);
     }
 
     pub fn set_shades_foreign_windows(&self, shades: bool) {
@@ -407,6 +415,16 @@ impl TestWindow {
     /// The native view the window last gave keyboard input to.
     pub fn focused_native_view(&self) -> Option<NativeViewId> {
         self.0.lock().focused_native_view
+    }
+
+    #[allow(missing_docs)]
+    pub fn revealed_native_views(&self) -> Vec<NativeViewId> {
+        self.0.lock().revealed_native_views.clone()
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_reveals_native_views(&self, reveals: bool) {
+        self.0.lock().reveals_native_views = reveals;
     }
 
     /// Asks the window which native view a mouse event at `position` reaches.
@@ -552,6 +570,11 @@ impl TestWindow {
 
     pub fn set_films_while_hidden(&self, films: bool) {
         self.0.lock().films_while_hidden = films;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn films_while_hidden_queries(&self) -> usize {
+        self.0.lock().films_while_hidden_queries
     }
 
     pub fn set_composites_liquid_glass(&self, composites: bool) {
@@ -770,8 +793,12 @@ impl PlatformWindow for TestWindow {
         self.0.lock().native_view_corner_radii.push((id, radii));
     }
 
-    fn native_view_placements_shown(&self) -> bool {
+    fn native_view_frame_shown(&self, _id: NativeViewId) -> Option<bool> {
         self.0.lock().native_view_placements_shown
+    }
+
+    fn native_view_placements_shown(&self) -> bool {
+        self.0.lock().native_view_placements_shown.unwrap_or(true)
     }
 
     fn shades_foreign_windows(&self) -> bool {
@@ -789,6 +816,15 @@ impl PlatformWindow for TestWindow {
 
     fn set_edited(&mut self, edited: bool) {
         self.0.lock().edited = edited;
+    }
+
+    fn set_keep_on_top(&self, on: bool) -> bool {
+        self.0.lock().kept_on_top = on;
+        true
+    }
+
+    fn is_kept_on_top(&self) -> bool {
+        self.0.lock().kept_on_top
     }
 
     fn set_document_path(&self, path: Option<&std::path::Path>) {
@@ -929,6 +965,12 @@ impl PlatformWindow for TestWindow {
         self.0.lock().focused_native_view = id;
     }
 
+    fn reveal_native_view(&self, id: NativeViewId) -> bool {
+        let mut lock = self.0.lock();
+        lock.revealed_native_views.push(id);
+        lock.reveals_native_views
+    }
+
     fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
         self.0.lock().key_down_before_native_view_callback = Some(callback);
     }
@@ -999,7 +1041,9 @@ impl PlatformWindow for TestWindow {
     }
 
     fn films_while_hidden(&self) -> bool {
-        self.0.lock().films_while_hidden
+        let mut state = self.0.lock();
+        state.films_while_hidden_queries += 1;
+        state.films_while_hidden
     }
 
     fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {

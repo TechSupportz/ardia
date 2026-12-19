@@ -74,11 +74,18 @@ pub fn release_target(position: f32, velocity: f32, began: usize, pages: usize) 
 }
 
 pub fn settle_omega() -> f32 {
-    std::f32::consts::TAU / SETTLE_RESPONSE
+    const PROFILE_SETTLE_SPAN: f32 = 11.0;
+    PROFILE_SETTLE_SPAN / SETTLE_RESPONSE
 }
 
 pub fn critically_damped(from: f32, to: f32, velocity: f32, elapsed: f32) -> (f32, f32) {
     let omega = settle_omega();
+    let limit = omega * (to - from);
+    let velocity = velocity.clamp(limit.min(0.0), limit.max(0.0));
+    spring_sample(from, to, velocity, elapsed, omega)
+}
+
+fn spring_sample(from: f32, to: f32, velocity: f32, elapsed: f32, omega: f32) -> (f32, f32) {
     let x0 = from - to;
     let b = velocity + omega * x0;
     let decay = (-omega * elapsed).exp();
@@ -145,6 +152,31 @@ struct Settle {
     start: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Motion {
+    Free,
+    Profile,
+}
+
+impl Motion {
+    fn sample(self, settle: Settle, now: Instant) -> (f32, f32) {
+        let elapsed = now.saturating_duration_since(settle.start).as_secs_f32();
+        let Settle {
+            from, to, velocity, ..
+        } = settle;
+        match self {
+            Self::Free => spring_sample(
+                from,
+                to,
+                velocity,
+                elapsed,
+                std::f32::consts::TAU / SETTLE_RESPONSE,
+            ),
+            Self::Profile => critically_damped(from, to, velocity, elapsed),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Gesture {
     start: f32,
@@ -173,6 +205,7 @@ pub struct Release {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SwipePager {
     scale: f32,
+    motion: Motion,
     position: f32,
     settle: Option<Settle>,
     gesture: Option<Gesture>,
@@ -185,6 +218,7 @@ impl SwipePager {
     pub fn new(scale: f32, position: f32) -> Self {
         SwipePager {
             scale,
+            motion: Motion::Free,
             position,
             settle: None,
             gesture: None,
@@ -194,10 +228,16 @@ impl SwipePager {
         }
     }
 
+    pub(crate) fn profiles() -> Self {
+        Self {
+            motion: Motion::Profile,
+            ..Self::new(TRACKING_SCALE, 0.0)
+        }
+    }
+
     pub fn position(&mut self, now: Instant) -> f32 {
         if let Some(settle) = self.settle {
-            let elapsed = now.saturating_duration_since(settle.start).as_secs_f32();
-            let (x, v) = critically_damped(settle.from, settle.to, settle.velocity, elapsed);
+            let (x, v) = self.motion.sample(settle, now);
             if (x - settle.to).abs() < REST && v.abs() < 0.01 {
                 self.position = settle.to;
                 self.settle = None;
@@ -217,15 +257,7 @@ impl SwipePager {
     }
 
     pub fn settle_velocity(&self, now: Instant) -> f32 {
-        self.settle.map_or(0.0, |s| {
-            critically_damped(
-                s.from,
-                s.to,
-                s.velocity,
-                now.saturating_duration_since(s.start).as_secs_f32(),
-            )
-            .1
-        })
+        self.settle.map_or(0.0, |s| self.motion.sample(s, now).1)
     }
 
     pub fn idle(&self) -> bool {
@@ -271,6 +303,12 @@ impl SwipePager {
         self.gesture = None;
     }
 
+    pub fn reset(&mut self, at: f32) {
+        self.gesture = None;
+        self.holding = false;
+        self.place(at);
+    }
+
     pub fn shift(&mut self, by: f32) {
         self.position += by;
         if let Some(settle) = self.settle.as_mut() {
@@ -285,6 +323,7 @@ impl SwipePager {
     }
 
     pub fn settle_to(&mut self, to: f32, velocity: f32, now: Instant) {
+        self.holding = false;
         self.settle = Some(Settle {
             from: self.position,
             to,
@@ -296,7 +335,6 @@ impl SwipePager {
     pub fn abandon(&mut self, rest: f32, now: Instant) {
         self.gesture = None;
         if self.holding || (self.position - rest).abs() > REST {
-            self.holding = false;
             self.settle_to(rest, 0.0, now);
         }
     }
@@ -399,7 +437,6 @@ impl SwipePager {
 
     pub fn land(&mut self, target: f32, release: Release, unit: f32, now: Instant) {
         let toward = (target - self.position) * release.velocity > 0.0;
-        self.holding = false;
         self.swallowing = true;
         self.settle_to(
             target,

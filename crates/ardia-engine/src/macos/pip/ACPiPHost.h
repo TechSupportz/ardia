@@ -56,6 +56,8 @@ extern "C" bool ardia_pip_consume_activation(void);
 namespace ardia_host {
 
 BOOL Background();
+void ChromeAppWindowFrom(NSWindow *_Nullable opener);
+void PreparePagePopup(NSWindow *_Nonnull popup, NSWindow *_Nullable opener);
 void NotePointer(NSEvent *_Nullable event, NSString *_Nonnull why);
 void LogActivation(NSString *_Nonnull what);
 void ReconsiderSight(NSWindow *_Nullable window);

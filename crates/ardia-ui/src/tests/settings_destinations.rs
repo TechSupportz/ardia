@@ -6,6 +6,7 @@ use gpui::{TestAppContext, WindowHandle};
 use serde_json::json;
 
 use super::support::send_and_park as send;
+use super::support::{OpenWindow, settings_window};
 use crate::host::{UiHost, UtilityWindowKind};
 use crate::host_data::ExtensionItem;
 use crate::live::feed;
@@ -16,7 +17,7 @@ use crate::popovers::context_menu::{MenuEntry, MenuItem};
 use crate::popovers::extension_menus::{extension_entries, overflow_entries};
 use crate::popovers::toast::{ENGINE_VIDEO_SETTINGS_ACTION, open_settings_action};
 use crate::settings::data::SettingsQuery;
-use crate::settings::destination::{ADDRESS_BAR_ACTION_ROW, EXTENSIONS_ROW};
+use crate::settings::destination::{ADDRESS_BAR_ACTION_ROW, EXTENSIONS_ROW, UPDATES_ROW};
 use crate::settings::rows::Pane;
 use crate::settings::subpages::Detail;
 use crate::settings::{SettingsDestination, SettingsWindowView};
@@ -24,18 +25,14 @@ use crate::sidebar::live_folders::LiveCommand;
 use crate::site::SitePanel;
 use crate::tests::support::Browser;
 use crate::window::chrome::Chrome;
-use crate::{OpenWindowTarget, open_browser_window, open_settings_window};
+use crate::{OpenWindowTarget, open_browser_window};
 
 fn open_settings_for(
     host: &Arc<MockUiHost>,
     cx: &mut TestAppContext,
 ) -> WindowHandle<SettingsWindowView> {
     let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings opens")
-        .downcast::<SettingsWindowView>()
-        .expect("settings view");
+    let handle = settings_window(cx, shared);
     cx.run_until_parked();
     handle
 }
@@ -44,9 +41,7 @@ fn shown_profile(
     cx: &mut TestAppContext,
     handle: WindowHandle<SettingsWindowView>,
 ) -> Option<ProfileId> {
-    handle
-        .read_with(cx, |view, _| crate::settings::panes::selected_profile(view))
-        .expect("open")
+    handle.read_view(cx, |view, _| crate::settings::panes::selected_profile(view))
 }
 
 fn second_profile_browser(cx: &mut TestAppContext) -> (Browser, ProfileId) {
@@ -62,13 +57,7 @@ fn second_profile_browser(cx: &mut TestAppContext) -> (Browser, ProfileId) {
         .expect("profile created")
         .profile
         .expect("profile id");
-    browser.act(
-        cx,
-        Action::SwitchProfile {
-            window: browser.window.clone(),
-            profile: work.clone(),
-        },
-    );
+    browser.switch_profile(cx, &work);
     (browser, work)
 }
 
@@ -142,11 +131,9 @@ fn clicking_site_settings_in_site_controls_opens_that_sites_page_on_its_profile(
             .expect("open"),
         Some(Detail::Site("https://other.example".into()))
     );
-    settings
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::command("settings:back"), window, cx);
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.handle(Msg::command("settings:back"), window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(
         settings
@@ -260,11 +247,61 @@ fn clicking_the_pencil_in_site_controls_reveals_the_address_bar_action_row(
         settings
             .read_with(cx, |v, _| v.detail().cloned())
             .expect("open"),
-        None
+        Some(Detail::Preferences(
+            crate::settings::subpages::Preferences::Toolbar
+        ))
     );
     assert_eq!(
         settings.read_with(cx, |v, _| v.flashed()).expect("open"),
         Some(ADDRESS_BAR_ACTION_ROW)
+    );
+}
+
+#[gpui::test]
+fn the_updates_destination_scrolls_to_the_updates_section(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    browser.host.set_updater(Some(crate::host::UpdaterState {
+        configured: true,
+        automatic_checks: true,
+        automatic_downloads: true,
+        can_check: true,
+        session_in_progress: false,
+        last_check_ms: None,
+        version: "0.2.52-nightly.5".into(),
+        display_version: "0.2.52 Nightly 5".into(),
+        channel: crate::host::UpdateChannel::Nightly,
+        switch_check: None,
+    }));
+    let settings = open_settings_for(&browser.host, cx);
+    cx.update(|cx| crate::settings::request(SettingsDestination::updates(), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        settings.read_with(cx, |v, _| v.pane()).expect("open"),
+        Pane::General
+    );
+    assert_eq!(
+        settings
+            .read_with(cx, |v, _| v.detail().cloned())
+            .expect("open"),
+        None
+    );
+    assert_eq!(
+        settings.read_with(cx, |v, _| v.flashed()).expect("open"),
+        Some(UPDATES_ROW)
+    );
+    let scrolls_to = settings
+        .read_with(cx, |v, _| {
+            crate::settings::panes::block_index(
+                &v.state.settings,
+                &v.system,
+                Pane::General,
+                UPDATES_ROW,
+            )
+        })
+        .expect("open");
+    assert!(
+        scrolls_to.is_some(),
+        "the Updates row is in General's list to scroll to"
     );
 }
 
@@ -278,39 +315,47 @@ fn extension_menus_open_the_extension_detail_and_profile_extensions_section(
         name: "Reader".into(),
         enabled: true,
         may_modify: true,
+        side_panel: true,
         ..ExtensionItem::default()
     }]);
     browser.redraw(cx);
     let settings = open_settings_for(&browser.host, cx);
-    let (manage_ext_msgs, manage_all_msgs) = browser
-        .handle
-        .read_with(cx, |view, _| {
-            let state = browser.state();
-            let window = state.window(browser.window.as_str()).expect("window");
-            let layout = view.layout.as_ref().expect("layout");
-            let sections = std::rc::Rc::new(crate::sidebar::model::Sections::default());
-            let c = Chrome {
-                drag_source: Default::default(),
-                state: &state,
-                window,
-                active: None,
-                look: &view.look,
-                p: &view.look.p,
-                layout,
-                emit: &view.emit,
-                host: &view.host,
-                ui: &view.ui,
-                rename_input: &view.rename_input,
-                sections: &sections,
-                toast_focus: None,
-            };
-            let ext_entries = extension_entries(&c, "ext-42");
-            let ext_item = find_menu_item(&ext_entries, "manage");
-            let overflow = overflow_entries(&c);
-            let overflow_item = find_menu_item(&overflow, "manage");
-            (ext_item.msgs.clone(), overflow_item.msgs.clone())
-        })
-        .expect("open");
+    let (manage_ext_msgs, manage_all_msgs) = browser.view(cx, |view| {
+        let state = browser.state();
+        let window = state.window(browser.window.as_str()).expect("window");
+        let layout = view.layout.as_ref().expect("layout");
+        let sections = std::rc::Rc::new(crate::sidebar::model::Sections::default());
+        let mut little = window.clone();
+        Arc::make_mut(&mut little).kind = WindowKind::LittleArdia;
+        let mut c = Chrome {
+            drag_source: Default::default(),
+            state: &state,
+            window,
+            active: None,
+            look: &view.look,
+            p: &view.look.p,
+            layout,
+            emit: &view.emit,
+            host: &view.host,
+            ui: &view.ui,
+            rename_input: &view.rename_input,
+            sections: &sections,
+            toast_focus: None,
+        };
+        let ext_entries = extension_entries(&c, "ext-42");
+        let offers_side_panel = |entries: &[MenuEntry]| {
+            entries.iter().any(
+                |entry| matches!(entry, MenuEntry::Item(item) if item.key.as_ref() == "sidePanel"),
+            )
+        };
+        assert!(offers_side_panel(&ext_entries));
+        let ext_item = find_menu_item(&ext_entries, "manage");
+        let overflow = overflow_entries(&c);
+        let overflow_item = find_menu_item(&overflow, "manage");
+        c.window = &little;
+        assert!(!offers_side_panel(&extension_entries(&c, "ext-42")));
+        (ext_item.msgs.clone(), overflow_item.msgs.clone())
+    });
     for msg in manage_ext_msgs {
         send(&browser, cx, msg);
     }
@@ -363,33 +408,30 @@ fn bundled_content_blocker_options_open_ardia_filter_lists_not_its_dashboard(
     browser.redraw(cx);
     let settings = open_settings_for(&browser.host, cx);
     let tabs_before = browser.state().tabs.len();
-    let options_msgs = browser
-        .handle
-        .read_with(cx, |view, _| {
-            let state = browser.state();
-            let window = state.window(browser.window.as_str()).expect("window");
-            let layout = view.layout.as_ref().expect("layout");
-            let sections = std::rc::Rc::new(crate::sidebar::model::Sections::default());
-            let c = Chrome {
-                drag_source: Default::default(),
-                state: &state,
-                window,
-                active: None,
-                look: &view.look,
-                p: &view.look.p,
-                layout,
-                emit: &view.emit,
-                host: &view.host,
-                ui: &view.ui,
-                rename_input: &view.rename_input,
-                sections: &sections,
-                toast_focus: None,
-            };
-            find_menu_item(&extension_entries(&c, blocker), "options")
-                .msgs
-                .clone()
-        })
-        .expect("open");
+    let options_msgs = browser.view(cx, |view| {
+        let state = browser.state();
+        let window = state.window(browser.window.as_str()).expect("window");
+        let layout = view.layout.as_ref().expect("layout");
+        let sections = std::rc::Rc::new(crate::sidebar::model::Sections::default());
+        let c = Chrome {
+            drag_source: Default::default(),
+            state: &state,
+            window,
+            active: None,
+            look: &view.look,
+            p: &view.look.p,
+            layout,
+            emit: &view.emit,
+            host: &view.host,
+            ui: &view.ui,
+            rename_input: &view.rename_input,
+            sections: &sections,
+            toast_focus: None,
+        };
+        find_menu_item(&extension_entries(&c, blocker), "options")
+            .msgs
+            .clone()
+    });
     for msg in options_msgs {
         send(&browser, cx, msg);
     }
@@ -422,7 +464,13 @@ fn autofill_and_settings_commands_open_their_target_subpages(cx: &mut TestAppCon
         ("autofill:creditCard", Pane::Profiles, Some(Detail::Cards)),
         ("keyboardShortcuts", Pane::Shortcuts, None),
         ("managePlugins", Pane::Plugins, None),
-        ("openSettings:engines", Pane::Advanced, None),
+        (
+            "openSettings:engines",
+            Pane::Advanced,
+            Some(Detail::Preferences(
+                crate::settings::subpages::Preferences::WebEngine,
+            )),
+        ),
     ] {
         send(&browser, cx, Msg::command(command));
         cx.run_until_parked();
@@ -525,12 +573,9 @@ fn typing_ardia_settings_urls_opens_settings_without_changing_tabs(cx: &mut Test
     let settings = open_settings_for(&browser.host, cx);
     let before_tabs = browser.state().tabs.len();
 
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.open_input("ardia://settings/passwords".into(), false, window, cx);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.open_input("ardia://settings/passwords".into(), false, window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(browser.state().tabs.len(), before_tabs);
     assert_eq!(
@@ -549,12 +594,9 @@ fn typing_ardia_settings_urls_opens_settings_without_changing_tabs(cx: &mut Test
         Some(Detail::Passwords)
     );
 
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.open_input("ARDIA://settings/shortcuts".into(), true, window, cx);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.open_input("ARDIA://settings/shortcuts".into(), true, window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(browser.state().tabs.len(), before_tabs);
     assert_eq!(
@@ -568,12 +610,9 @@ fn typing_ardia_settings_urls_opens_settings_without_changing_tabs(cx: &mut Test
         None
     );
 
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.open_input("chrome://settings/appearance".into(), false, window, cx);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.open_input("chrome://settings/appearance".into(), false, window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(
         settings.read_with(cx, |v, _| v.pane()).expect("open"),
@@ -725,15 +764,13 @@ fn settings_buttons_open_chromium_webui_tabs(cx: &mut TestAppContext) {
     .into_iter()
     .enumerate()
     {
-        settings
-            .update(cx, |view, window, cx| {
-                view.handle(
-                    Msg::Command(gpui::SharedString::new_static(command)),
-                    window,
-                    cx,
-                );
-            })
-            .expect("open");
+        settings.with_view(cx, |view, window, cx| {
+            view.handle(
+                Msg::Command(gpui::SharedString::new_static(command)),
+                window,
+                cx,
+            );
+        });
         cx.run_until_parked();
         let state = browser.state();
         assert_eq!(state.tabs.len(), before + index + 1);
@@ -782,11 +819,9 @@ fn history_back_and_forward_restore_profile_across_deep_links(cx: &mut TestAppCo
         Some(Detail::Site("https://beta.example".into()))
     );
 
-    settings
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::command("settings:back"), window, cx);
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.handle(Msg::command("settings:back"), window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(shown_profile(cx, settings), Some(personal));
     assert_eq!(
@@ -796,11 +831,9 @@ fn history_back_and_forward_restore_profile_across_deep_links(cx: &mut TestAppCo
         Some(Detail::Site("https://alpha.example".into()))
     );
 
-    settings
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::command("settings:forward"), window, cx);
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.handle(Msg::command("settings:forward"), window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(shown_profile(cx, settings), Some(work));
     assert_eq!(
@@ -815,11 +848,9 @@ fn history_back_and_forward_restore_profile_across_deep_links(cx: &mut TestAppCo
 fn destination_arrival_dismisses_clean_up_sheet(cx: &mut TestAppContext) {
     let (browser, _) = second_profile_browser(cx);
     let settings = open_settings_for(&browser.host, cx);
-    settings
-        .update(cx, |view, window, cx| {
-            view.open_clean_up_sheet(window, cx);
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.open_clean_up_sheet(window, cx);
+    });
     cx.run_until_parked();
     assert!(
         settings
@@ -827,11 +858,9 @@ fn destination_arrival_dismisses_clean_up_sheet(cx: &mut TestAppContext) {
             .expect("open")
     );
 
-    settings
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::command("openSettings:advanced"), window, cx);
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.handle(Msg::command("openSettings:advanced"), window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(
         settings.read_with(cx, |v, _| v.pane()).expect("open"),
@@ -848,16 +877,14 @@ fn destination_arrival_dismisses_clean_up_sheet(cx: &mut TestAppContext) {
 fn destination_arrival_stops_shortcut_recording(cx: &mut TestAppContext) {
     let (browser, _) = second_profile_browser(cx);
     let settings = open_settings_for(&browser.host, cx);
-    settings
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::command("keyboardShortcuts"), window, cx);
-            view.handle(
-                Msg::Recording(Some(gpui::SharedString::from("newTab"))),
-                window,
-                cx,
-            );
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.handle(Msg::command("keyboardShortcuts"), window, cx);
+        view.handle(
+            Msg::Recording(Some(gpui::SharedString::from("newTab"))),
+            window,
+            cx,
+        );
+    });
     cx.run_until_parked();
     assert_eq!(
         settings
@@ -866,11 +893,9 @@ fn destination_arrival_stops_shortcut_recording(cx: &mut TestAppContext) {
         Some(gpui::SharedString::from("newTab"))
     );
 
-    settings
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::command("openSettings:advanced"), window, cx);
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.handle(Msg::command("openSettings:advanced"), window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(
         settings.read_with(cx, |v, _| v.pane()).expect("open"),
@@ -888,21 +913,17 @@ fn destination_arrival_stops_shortcut_recording(cx: &mut TestAppContext) {
 fn settings_window_handles_targeted_commands_in_place(cx: &mut TestAppContext) {
     let (browser, work) = second_profile_browser(cx);
     let settings = open_settings_for(&browser.host, cx);
-    settings
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::command("openSettings:advanced"), window, cx);
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.handle(Msg::command("openSettings:advanced"), window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(
         settings.read_with(cx, |v, _| v.pane()).expect("open"),
         Pane::Advanced
     );
-    settings
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::command("autofill:passwords"), window, cx);
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.handle(Msg::command("autofill:passwords"), window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(
         settings.read_with(cx, |v, _| v.pane()).expect("open"),
@@ -915,11 +936,9 @@ fn settings_window_handles_targeted_commands_in_place(cx: &mut TestAppContext) {
             .expect("open"),
         Some(Detail::Passwords)
     );
-    settings
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::command("keyboardShortcuts"), window, cx);
-        })
-        .expect("open");
+    settings.with_view(cx, |view, window, cx| {
+        view.handle(Msg::command("keyboardShortcuts"), window, cx);
+    });
     cx.run_until_parked();
     assert_eq!(
         settings.read_with(cx, |v, _| v.pane()).expect("open"),

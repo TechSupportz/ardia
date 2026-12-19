@@ -57,7 +57,7 @@ For each fix:
      appcast item twice: a copy of the previous nightly on Stable must not be offered it, one on Nightly must install
      it. All of it must pass, as for stable. To test CI's own build instead of a local one, see "Smoke-testing CI's
      build" in step 5.
-   - Quick perf gate: commit and push the bump and notes, dispatch a dry run
+   - Quick perf gate: commit and push the bump, plugin history and notes, dispatch a dry run
      (`gh workflow run release.yml -R ardia-browser/ardia -f version=<version> -f windows=true -f linux=true`, "Smoke-testing CI's build" below), and
      as soon as its `release-dmg` artifact exists start, with `run_in_background`:
      ```bash
@@ -85,19 +85,20 @@ For each fix:
      feed (step 5e), and the Homebrew tap's `ardia@nightly` cask when the `HOMEBREW_TAP_TOKEN` secret is set
      (otherwise run `update-tap.sh <version>` yourself, step 5c). Locally the same is `git tag v<version> && git push
      origin main v<version>` and `.claude/skills/release/scripts/publish.sh <version>` after `release.sh`.
-   - Intel Mac: the same run builds the `x86_64` app in `intel-build`, `intel-port-sign` and `intel-sign` when a `mac-x64` engine is published
-     for the commit. After `intel-launch`, `intel-sign` and the independent Apple Silicon `publish` succeed,
-     `intel-publish` adds `Ardia-<version>-x86_64.*`, `appcast-x86_64.xml` and
+   - Intel Mac: the same run builds the `x86_64` app in `intel-build` and `intel-sign-package` when a `mac-x64` engine is published
+     for the commit. After `intel-launch` passes and Apple Silicon publishes,
+     `publish` adds `Ardia-<version>-x86_64.*`, `appcast-x86_64.xml` and
      `Ardia-Nightly-x86_64.dmg` (https://ardia.dev/nightly-intel) to the release and the Intel DMG to the tap's cask
      (the run summary says when it's skipped). Locally: `ARDIA_ARCH=x86_64 scripts/release.sh <version>`, then
      `ARDIA_ARCH=x86_64 .claude/skills/release/scripts/publish.sh <version>` after the Apple Silicon publish
      (`.agents/guides/releasing-reference.md` › Intel Macs).
    - Site: pushing the notes redeploys it (`.github/workflows/deploy.yml`), so the after-update tab finds the nightly's
-     entry; check the deploy run finished (no claims or screenshots). The Mac nightly link and the Windows installers
-     (`windows-alpha`) never change. The Linux download is versioned: once the release is published, run
-     `.claude/skills/release/scripts/site-version.mjs <version>`. It points `release.json`'s `linux` at the nightly when
-     the release carries `Ardia-<version>-linux-x64.tar.xz` and leaves it on the last one that did otherwise; commit it
-     as "Site: Linux download <version>" and push (another deploy).
+     entry; check the deploy run finished (no claims or screenshots). The Mac nightly links stay fixed.
+     Release requests a fresh site build after publishing Windows or Linux. The build resolves their latest published
+     versions without writing to the branch. Run `.claude/skills/release/scripts/site-version.mjs <version>` to
+     record the same pins in `release.json`. Both Windows installers must be uploaded for `windows` to advance.
+     A Linux x64 tarball advances `linux` and updates `nix/nightly.json` from its SHA-256. Commit the changed
+     files together as "Site: desktop downloads <version>". The default Nix output stays on stable.
    - Report in two lines: the version, the fix, the smoke result and the quick gate's verdict.
 
 **Batches, cut lines and freezes.**
@@ -209,9 +210,14 @@ pinned `UBO_VERSION` followed by ubo.sh's patch level as a fourth part (`1.75.0.
 scriptlets when that version changes, so our patches reach existing profiles), and the smoke test's "uBlock blocks an ad script" check passes. An error means
 the release is odd (no digest, a version mismatch): keep the old pin and say so in the report.
 
+For every stable and nightly bump, append a row to `plugins.<name>` in `apps/browser/official-plugins-history.json`
+for each plugin with a published `macos-arm64` artifact in `apps/browser/official-plugins.json`, even when the pin
+hasn't changed. Set `release` to `v<version>`, copy the plugin's `version`, and use `artifacts.macos-arm64.sha256`
+for `artifact`. Commit the history with `version.env` and the notes.
+
 ```bash
 sed -i '' 's/^ARDIA_VERSION=.*/ARDIA_VERSION=<version>/; s/^ARDIA_BUILD=.*/ARDIA_BUILD=<n+1>/' version.env
-git add apps/site/src/content/release-notes/<version>.md version.env
+git add apps/site/src/content/release-notes/<version>.md version.env apps/browser/official-plugins-history.json
 git commit -m "Release <version>"
 scripts/release.sh <version>     # ~15–25 min with notarization; run it in the background and wait
 ```
@@ -228,7 +234,7 @@ scripts/release/preflight.mjs <version>    # --mode dry-run as the CI dry run ch
 It reads the published appcast once and fails on everything that would stop the release later: a version that fits
 no channel, missing, empty or unreadable notes, `ARDIA_VERSION`, `ARDIA_BUILD` or `ARDIA_MIN_MACOS` set more than
 once in `version.env` or a version that isn't `<version>`, a GPUI `Info.plist` template that stopped taking them from
-the build (`@VERSION@`, `@BUILD@`), an Arch `pkgver` that `update-pkgbuild.sh` wouldn't derive from `<version>`, a stable
+the build (`@VERSION@`, `@BUILD@`), a missing or mismatched plugin history entry for `v<version>`, a stable
 that isn't above the latest stable in the feed, and a build number that isn't above every build in it (stable and
 nightly share one feed). `release.sh` and the
 Release workflow's `preflight` job run it first, so a stale build number fails in seconds instead of after the engine
@@ -408,13 +414,12 @@ latest stable has no `appcast.xml` unless `PUBLISH_NEW_FEED=1`. If it stops on a
 `PUBLISH_NEW_FEED=1`, with a local `publish.sh`, is only for a genuinely new feed. A dry run only notes a missing feed.
 It holds the `release-lock` branch while it publishes, so
 it refuses to run alongside another publish, local or CI, naming the holder; `--break-lock` clears a lock older than
-2 h left by a publish that died. Every Mac build hands off its archive to a fresh `port-sign` or
-`intel-port-sign` runner. Developer ID stays off build runners on every ref, including main. Signing and packaging
-jobs never restore build caches or run Cargo. Only `sign`, `intel-sign` and `dmg` use notary credentials.
-The DMG runner never receives the Sparkle key.
+2 h left by a publish that died. Every Mac build hands off its unsigned archive to a fresh `macos-26` runner.
+Only `sign-package` and `intel-sign-package` receive Developer ID, Sparkle and notary credentials.
+These jobs never restore build caches or run Cargo.
 Launch checks run on separate runners (`.agents/guides/releasing-reference.md` › CI releases).
 
-**Smoke-testing CI's build.** Commit the bump and the notes first, then dispatch with `dry_run=true` (the default):
+**Smoke-testing CI's build.** Commit the bump, plugin history and notes first, then dispatch with `dry_run=true` (the default):
 the same build as a release candidate (`release.sh --rc`, signed and notarized), published nowhere. Its preflight
 fails on everything a real run would, except a nightly that's already released at the checkout's build and still the
 newest build (the feed must list it; a published tag alone fails), which
@@ -591,9 +596,14 @@ older version until this step. After a stable publish, point both at it:
 ```
 
 It reads the published DMG's size from GitHub, writes `apps/site/src/data/release.json` (`VERSION` and `DMG_SIZE`
-in `release.ts` come from it, `linux`, the Linux download, when the release has its tarball, and `intel`, the Intel Mac
-download, when it has `Ardia-<version>-x86_64.dmg`) and rewrites the README's links, labels and sizes. Commit both. The
-Intel DMG lands when the Release workflow's `intel-publish` job finishes. Run this once that job
+in `release.ts` come from it, `linux`, the Linux download, when the release has its tarball, `windows` when both
+GPUI installers are uploaded, and `intel`, the Intel Mac
+download, when it has `Ardia-<version>-x86_64.dmg`) and rewrites the README's links, labels and sizes.
+For a stable release with a Linux x64 tarball, it also writes `nix/stable.json` using GitHub's SHA-256 for that asset.
+Commit the updated Nix pin with the site metadata and README. If GitHub hasn't published the digest yet, rerun
+the command once it has.
+
+The Intel DMG lands when the Release workflow's `intel-publish` job finishes. Run this once that job
 is done, or run it again then, or the Intel download stays on the previous version. If a release changes a
 claim on the landing page (below), change the README's matching line too.
 

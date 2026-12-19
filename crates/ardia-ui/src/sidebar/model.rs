@@ -1,4 +1,3 @@
-use std::rc::Rc;
 use std::sync::Arc;
 
 use ardia_state::groups::{self, TabGroup};
@@ -6,6 +5,10 @@ use ardia_state::splits::SplitView;
 use ardia_state::tabs::Tab;
 use ardia_state::{BrowserState, GroupId, TabId};
 use std::collections::{HashMap, HashSet};
+
+mod memo;
+
+pub use memo::{sections_built, sections_for, shared_sections, shared_sections_for};
 
 #[derive(Clone, Debug)]
 pub enum Entry {
@@ -75,6 +78,7 @@ impl Entry {
 pub struct Sections {
     pub tiles: Vec<Arc<Tab>>,
     pub pinned: Vec<Entry>,
+    live_folder_tabs: Vec<TabId>,
     pub unpinned: Vec<Entry>,
     pub generation: u64,
     pub structural_generation: u64,
@@ -84,10 +88,18 @@ pub struct Sections {
 
 impl Sections {
     pub fn ordered_tabs(&self) -> Vec<TabId> {
+        self.ordered_with(&[])
+    }
+
+    pub(crate) fn ordered_open_tabs(&self) -> Vec<TabId> {
+        self.ordered_with(&self.live_folder_tabs)
+    }
+
+    fn ordered_with(&self, live_folder_tabs: &[TabId]) -> Vec<TabId> {
         let mut out: Vec<TabId> = self.tiles.iter().map(|t| t.id.clone()).collect();
-        for entry in self.pinned.iter().chain(&self.unpinned) {
-            out.extend(entry.tab_ids());
-        }
+        out.extend(self.pinned.iter().flat_map(Entry::tab_ids));
+        out.extend_from_slice(live_folder_tabs);
+        out.extend(self.unpinned.iter().flat_map(Entry::tab_ids));
         out
     }
 }
@@ -244,167 +256,8 @@ pub fn sections(state: &BrowserState, window: &str) -> Sections {
     sections_for(state, window, None)
 }
 
-struct SectionsMemo {
-    window: Arc<ardia_state::windows::BrowserWindow>,
-    tabs: Arc<ardia_state::state::TabMap>,
-    groups: Arc<ardia_state::groups::Groups>,
-    splits: Arc<ardia_state::state::SplitMap>,
-    hides_empty_cards: bool,
-    sections: Rc<Sections>,
-}
-
-const MEMO_LIMIT: usize = 8;
-
-crate::window::forget::window_state! {
-    static SECTIONS: Vec<SectionsMemo> where |m: &SectionsMemo, key: &str| m.window.id.as_str() == key;
-}
-
-thread_local! {
-    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-pub fn sections_built() -> u64 {
-    GENERATION.with(std::cell::Cell::get)
-}
-
-pub fn sections_for(
-    state: &BrowserState,
-    window: &str,
-    profile: Option<&ardia_state::ProfileId>,
-) -> Sections {
-    (*shared_sections_for(state, window, profile)).clone()
-}
-
-pub fn shared_sections(state: &BrowserState, window: &str) -> Rc<Sections> {
-    shared_sections_for(state, window, None)
-}
-
-pub fn shared_sections_for(
-    state: &BrowserState,
-    window: &str,
-    profile: Option<&ardia_state::ProfileId>,
-) -> Rc<Sections> {
-    let Some(view) = state.window(window) else {
-        return Rc::new(Sections {
-            profile: profile.cloned(),
-            ..Sections::default()
-        });
-    };
-    SECTIONS.with_borrow_mut(|memo| {
-        if let Some(index) = memo
-            .iter()
-            .rposition(|m| m.window.id == view.id && m.sections.profile.as_ref() == profile)
-        {
-            let mut previous = memo.remove(index);
-            if Arc::ptr_eq(&previous.window, view)
-                && Arc::ptr_eq(&previous.groups, &state.groups)
-                && Arc::ptr_eq(&previous.splits, &state.splits)
-                && previous.hides_empty_cards == state.new_tab_opens_bar()
-                && previous.refresh_tabs(state)
-            {
-                let sections = Rc::clone(&previous.sections);
-                memo.push(previous);
-                return sections;
-            }
-        }
-        let generation = next_generation();
-        let sections = Rc::new(Sections {
-            generation,
-            structural_generation: generation,
-            profile: profile.cloned(),
-            ..build_sections(state, window, profile)
-        });
-        if memo.len() == MEMO_LIMIT {
-            memo.remove(0);
-        }
-        memo.push(SectionsMemo {
-            window: Arc::clone(view),
-            tabs: Arc::clone(&state.tabs),
-            groups: Arc::clone(&state.groups),
-            splits: Arc::clone(&state.splits),
-            hides_empty_cards: state.new_tab_opens_bar(),
-            sections: Rc::clone(&sections),
-        });
-        sections
-    })
-}
-
-fn next_generation() -> u64 {
-    GENERATION.with(|g| {
-        g.set(g.get() + 1);
-        g.get()
-    })
-}
-
-impl SectionsMemo {
-    fn refresh_tabs(&mut self, state: &BrowserState) -> bool {
-        if Arc::ptr_eq(&self.tabs, &state.tabs) {
-            return true;
-        }
-        let profile = self
-            .sections
-            .profile
-            .as_ref()
-            .unwrap_or(&self.window.profile_id);
-        let mut changed = false;
-        for id in &self.window.tab_ids {
-            let (Some(old), Some(new)) = (self.tabs.get(id), state.tabs.get(id)) else {
-                return false;
-            };
-            if Arc::ptr_eq(old, new) {
-                continue;
-            }
-            if old.profile_id != new.profile_id || old.pin != new.pin {
-                return false;
-            }
-            if &new.profile_id == profile {
-                if new.live.peek != old.live.peek
-                    || state.hidden_empty_card(new) != state.hidden_empty_card(old)
-                    || has_sidebar_row(state, new) != has_sidebar_row(state, old)
-                {
-                    return false;
-                }
-                changed = true;
-            }
-        }
-        if changed {
-            let sections = Rc::make_mut(&mut self.sections);
-            sections.generation = next_generation();
-            for tab in &mut sections.tiles {
-                refresh_tab(state, tab);
-            }
-            refresh_entries(state, &mut sections.pinned);
-            refresh_entries(state, &mut sections.unpinned);
-        }
-        self.tabs = Arc::clone(&state.tabs);
-        true
-    }
-}
-
-fn refresh_tab(state: &BrowserState, tab: &mut Arc<Tab>) {
-    if let Some(next) = state.tabs.get(&tab.id)
-        && !Arc::ptr_eq(tab, next)
-    {
-        *tab = Arc::clone(next);
-    }
-}
-
-fn refresh_entries(state: &BrowserState, entries: &mut [Entry]) {
-    for entry in entries {
-        match entry {
-            Entry::Tab { tab, .. } => refresh_tab(state, tab),
-            Entry::Split { tabs, .. } => {
-                for tab in tabs {
-                    refresh_tab(state, tab);
-                }
-            }
-            Entry::Group { children, .. } => refresh_entries(state, children),
-        }
-    }
-}
-
-pub(super) fn has_sidebar_row(state: &BrowserState, tab: &Tab) -> bool {
-    !tab.live.peek && !state.hidden_empty_card(tab) && (tab.live_item.is_none() || tab.is_pinned())
+pub(super) fn is_open_tab(state: &BrowserState, tab: &Tab) -> bool {
+    !tab.live.peek && !state.hidden_empty_card(tab)
 }
 
 fn build_sections(
@@ -416,21 +269,20 @@ fn build_sections(
     let pinned_members = groups::pinned_group_members(&state.groups);
     let mut tiles = Vec::new();
     let mut pinned = Vec::new();
+    let mut live_folder_tabs = Vec::new();
     let mut unpinned = Vec::new();
-    for tab in tabs
-        .into_iter()
-        .filter(|t| has_sidebar_row(state, t))
-        .cloned()
-    {
+    for tab in tabs.into_iter().filter(|t| is_open_tab(state, t)).cloned() {
         match &tab.pin {
             Some(pin) if pin.is_tile() => tiles.push(tab),
             Some(_) => pinned.push(tab),
+            None if tab.live_item.is_some() => live_folder_tabs.push(tab.id.clone()),
             None if pinned_members.contains(&tab.id) => pinned.push(tab),
             None => unpinned.push(tab),
         }
     }
     Sections {
         pinned: build(state, &pinned),
+        live_folder_tabs,
         unpinned: build(state, &unpinned),
         tiles,
         generation: 0,
@@ -599,11 +451,13 @@ pub fn entry_height(state: &BrowserState, window: &str, entry: &Entry) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ardia_state::GroupPatch;
     use ardia_state::actions::{Action, NewTab};
     use ardia_state::ids::IdGen;
     use ardia_state::model::TabPin;
     use ardia_state::persistence::session::{LoadOptions, SessionData};
     use ardia_state::windows::WindowKind;
+    use std::rc::Rc;
 
     struct World {
         state: BrowserState,
@@ -651,6 +505,38 @@ mod tests {
     }
 
     #[test]
+    fn warming_the_current_page_and_reading_its_rows_share_one_list_after_updates() {
+        let mut world = World::new();
+        let window = world.window("https://a.example");
+        let tab = tab(&mut world, &window, "https://b.example");
+        let profile = world
+            .state
+            .window(window.as_str())
+            .unwrap()
+            .profile_id
+            .clone();
+        let page =
+            |state: &BrowserState| shared_sections_for(state, window.as_str(), Some(&profile));
+        let shown = shared_sections(&world.state, window.as_str());
+        let warm = page(&world.state);
+        assert!(Rc::ptr_eq(&shown, &warm));
+
+        world.act(Action::UpdatePage {
+            tab,
+            update: ardia_state::actions::PageUpdate {
+                title: Some("Updated".into()),
+                ..Default::default()
+            },
+        });
+        let changed = page(&world.state);
+        assert_ne!(changed.generation, shown.generation);
+        assert!(Rc::ptr_eq(
+            &changed,
+            &shared_sections(&world.state, window.as_str())
+        ));
+    }
+
+    #[test]
     fn detail_changes_refresh_rows_without_rebuilding_other_windows_or_list_geometry() {
         let mut world = World::new();
         let first = world.window("https://a.example");
@@ -683,6 +569,46 @@ mod tests {
         let pinned = shared_sections(&world.state, first.as_str());
         assert_ne!(pinned.structural_generation, after.structural_generation);
         assert_eq!(pinned.tiles[0].id, id);
+    }
+
+    #[test]
+    fn tab_switches_keep_the_row_structure_unless_a_folded_group_changes_shape() {
+        let mut world = World::new();
+        let window = world.window("https://a.example");
+        let second = tab(&mut world, &window, "https://b.example");
+        let third = tab(&mut world, &window, "https://c.example");
+        let first = world.state.window(window.as_str()).unwrap().tab_ids[0].clone();
+        let before = shared_sections(&world.state, window.as_str());
+        world.act(Action::ActivateTab { tab: first });
+        let switched = shared_sections(&world.state, window.as_str());
+        assert_eq!(before.structural_generation, switched.structural_generation);
+        let entry_ids = |s: &Sections| s.ordered_tabs();
+        assert_eq!(entry_ids(&before), entry_ids(&switched));
+        world.act(Action::ActivateTab {
+            tab: second.clone(),
+        });
+        let again = shared_sections(&world.state, window.as_str());
+        assert_eq!(switched.structural_generation, again.structural_generation);
+        world.act(Action::CreateGroup {
+            tabs: vec![third.clone()],
+            name: "G".into(),
+        });
+        let group = world.state.group_of(third.as_str()).unwrap().id.clone();
+        world.act(Action::UpdateGroup {
+            group,
+            patch: GroupPatch {
+                collapsed: Some(true),
+                ..Default::default()
+            },
+        });
+        world.act(Action::ActivateTab { tab: second });
+        let grouped = shared_sections(&world.state, window.as_str());
+        world.act(Action::ActivateTab { tab: third });
+        let into_fold = shared_sections(&world.state, window.as_str());
+        assert_ne!(
+            grouped.structural_generation,
+            into_fold.structural_generation
+        );
     }
 
     #[test]

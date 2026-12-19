@@ -29,14 +29,14 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,9 +44,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -71,9 +74,15 @@ import com.ardia.android.browse.Browser
 import com.ardia.android.browse.SearchSession
 import com.ardia.android.reading.BrowseForMeRow
 import com.ardia.android.theme.MaterialType
+import com.ardia.design.ArdiaIconButton
 import com.ardia.design.ArdiaSymbols
-import com.ardia.mobile.CancelToken
+import com.ardia.design.Corners
 import com.ardia.design.LocalReduceMotion
+import com.ardia.design.Radius
+import com.ardia.design.SemanticColors
+import com.ardia.design.Spacing
+import com.ardia.design.TextRole
+import com.ardia.mobile.CancelToken
 import com.ardia.mobile.RemoteSuggestions
 import com.ardia.mobile.SearchScopeInfo
 import com.ardia.mobile.TabOrigin
@@ -83,14 +92,10 @@ import com.ardia.mobile.Suggestion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
-import com.ardia.design.Corners
-import com.ardia.design.Radius
-import androidx.compose.ui.graphics.Shape
 
 private val suggestClient by lazy { OkHttpClient.Builder().callTimeout(3, TimeUnit.SECONDS).build() }
 
@@ -109,14 +114,13 @@ private suspend fun remoteSuggestions(browser: Browser, query: String): RemoteSu
 }
 
 @Composable
-fun SearchSheet(browser: Browser, session: SearchSession) {
+fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<Float, *>) {
     val scheme = MaterialTheme.colorScheme
     val incognito by browser.incognito.collectAsState()
     val selected by browser.selectedTab.collectAsState()
     val keyboard = LocalSoftwareKeyboardController.current
     val reduceMotion = LocalReduceMotion.current
     val anchors = LocalSearchAnchors.current
-    val scope = rememberCoroutineScope()
     var typed by remember(session.serial) { mutableStateOf(session.text) }
     var completion by remember(session.serial) { mutableStateOf("") }
     var preventInline by remember(session.serial) { mutableStateOf(false) }
@@ -128,33 +132,22 @@ fun SearchSheet(browser: Browser, session: SearchSession) {
     var closing by remember(session.serial) { mutableStateOf(false) }
     val anchor = remember(session.serial) { anchors.rect(session.origin) }
     val anchored = anchor != null && !reduceMotion
-    val dim = remember(session.serial) { Animatable(0f) }
-    val rise = remember(session.serial) { Animatable(0f) }
-    val morph = remember(session.serial) { Animatable(if (anchored) 0f else 1f) }
-    val morphDone by remember(session.serial) { derivedStateOf { morph.value >= 1f } }
     val fieldBounds = remember(session.serial) { mutableStateOf<Rect?>(null) }
     val stageOrigin = remember { mutableStateOf(Offset.Zero) }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(session.serial) {
-        launch { dim.animateTo(1f, SearchMorph.dimSpec()) }
-        launch { rise.animateTo(1f, if (reduceMotion) SearchMorph.dimSpec() else SearchMorph.rise.spec()) }
-        if (anchored) launch { morph.animateTo(1f, SearchMorph.rise.spec()) }
-        delay(60)
-        focus.requestFocus()
-        keyboard?.show()
-    }
-    val dismiss: () -> Unit = {
-        if (!closing) {
-            closing = true
+    LaunchedEffect(session.serial, closing) {
+        if (closing) {
             keyboard?.hide()
-            scope.launch {
-                launch { rise.animateTo(0f, SearchMorph.dimSpec()) }
-                dim.animateTo(0f, SearchMorph.dimSpec())
-                if (browser.search.value?.serial == session.serial) browser.cancelSearch()
-            }
+            progress.animateTo(0f, BrowserMotion.fade.spec())
+            if (browser.search.value?.serial == session.serial) browser.cancelSearch()
+        } else {
+            focus.requestFocus()
+            keyboard?.show()
+            progress.animateTo(1f, SearchMorph.openSpec(reduceMotion))
         }
     }
-    BackHandler(enabled = !closing, onBack = dismiss)
+    val dismiss: () -> Unit = { closing = true }
+    BackHandler(onBack = dismiss)
     fun showCompletion(query: String, found: String) {
         applyCompletion(query, found, preventInline) { c ->
             completion = c
@@ -226,20 +219,34 @@ fun SearchSheet(browser: Browser, session: SearchSession) {
         Modifier
             .fillMaxSize()
             .onGloballyPositioned { stageOrigin.value = it.positionInRoot() }
-            .drawBehind { drawRect(scheme.scrim, alpha = SearchMorph.scrimAlpha(dim.value)) }
+            .drawWithContent {
+                val t = progress.value
+                drawRect(scheme.scrim, alpha = SearchMorph.scrimAlpha(t))
+                drawContent()
+                if (anchored && t < 1f) {
+                    val frame = SearchMorph.morphFrame(anchor, fieldBounds.value ?: anchor, t)
+                    drawRoundRect(
+                        color = scheme.surfaceContainerHigh,
+                        topLeft = frame.topLeft - stageOrigin.value,
+                        size = frame.size,
+                        cornerRadius = CornerRadius(frame.height / 2f),
+                        alpha = SearchMorph.capsuleAlpha(t),
+                    )
+                }
+            }
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = dismiss),
     ) {
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .graphicsLayer {
-                    translationY = if (reduceMotion) 0f else SearchMorph.riseOffset(rise.value, size.height)
-                    alpha = rise.value.coerceIn(0f, 1f)
+                    translationY = if (reduceMotion) 0f else SearchMorph.riseOffset(progress.value, size.height)
+                    alpha = progress.value.coerceIn(0f, 1f)
                 }
-                .fillMaxWidth()
                 .widthIn(max = 720.dp)
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { }
-                .windowInsetsPadding(WindowInsets.statusBars),
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { },
             shape = Corners.top(Radius.panel),
             color = scheme.surfaceContainerLow,
         ) {
@@ -260,8 +267,8 @@ fun SearchSheet(browser: Browser, session: SearchSession) {
                     )
                 }
                 LazyColumn(
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp).padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp).padding(horizontal = Spacing.page),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.micro),
                 ) {
                     itemsIndexed(rows, key = { _, row -> row.rowKey() }) { index, row ->
                         SuggestionRow(
@@ -292,7 +299,7 @@ fun SearchSheet(browser: Browser, session: SearchSession) {
                         .fillMaxWidth()
                         .height(Bar.field)
                         .onGloballyPositioned { fieldBounds.value = it.rootRect() }
-                        .graphicsLayer { alpha = SearchMorph.fieldAlpha(anchored, morph.value) }
+                        .graphicsLayer { alpha = SearchMorph.fieldAlpha(anchored, progress.value) }
                         .clip(CircleShape)
                         .background(scheme.surfaceContainerHigh)
                         .padding(start = 4.dp, end = 4.dp),
@@ -364,9 +371,6 @@ fun SearchSheet(browser: Browser, session: SearchSession) {
                 }
             }
         }
-        if (anchor != null && anchored && !morphDone && !closing) {
-            SearchMorphGhost(anchor, field = { fieldBounds.value }, origin = { stageOrigin.value }, progress = morph, text = field.text)
-        }
     }
 }
 
@@ -399,39 +403,65 @@ fun segmentShape(index: Int, count: Int): Shape {
 
 @Composable
 fun SuggestionRow(row: Suggestion, shape: Shape, onActivate: () -> Unit, onRefine: (String) -> Unit) {
-    val scheme = MaterialTheme.colorScheme
+    val colors = SemanticColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(scheme.surfaceContainer)
+            .background(colors.panel)
             .clickable(onClick = onActivate)
-            .heightIn(min = 56.dp)
-            .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            .heightIn(min = Bar.touchTarget + Spacing.tight)
+            .padding(start = Spacing.small, end = Spacing.hairline, top = Spacing.hairline, bottom = Spacing.hairline),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.small),
     ) {
-        when (row) {
-            is Suggestion.Page -> {
-                Favicon(row.favicon, row.url, 24.dp)
-                Column(Modifier.weight(1f)) {
-                    Text(row.title.ifBlank { shownHost(row.url) }, style = MaterialType.bodyLarge, color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(if (row.tabId != null) "Switch to Tab · ${shownHost(row.url)}" else shownHost(row.url), style = MaterialType.bodyMedium, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (row.tabId == null) BarIconButton(ArdiaSymbols.arrowUpForward, "Use ${shownHost(row.url)}", { onRefine(row.url) }, flipped = true)
-            }
-            is Suggestion.Search -> {
-                Symbol(ArdiaSymbols.magnifyingglass, tint = scheme.onSurfaceVariant)
-                Text(row.query, modifier = Modifier.weight(1f), style = MaterialType.bodyLarge, color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                BarIconButton(ArdiaSymbols.arrowUpForward, "Use ${row.query}", { onRefine(row.query) }, flipped = true)
-            }
-            is Suggestion.Calc -> {
-                Symbol(ArdiaSymbols.equalCircleFill, tint = scheme.primary)
-                Column(Modifier.weight(1f)) {
-                    Text(row.value, style = MaterialType.bodyLarge, color = scheme.onSurface, maxLines = 1)
-                    Text(row.expression, style = MaterialType.bodyMedium, color = scheme.onSurfaceVariant, maxLines = 1)
-                }
+        Box(Modifier.size(Spacing.section).clip(Corners.tile).background(colors.rest), contentAlignment = Alignment.Center) {
+            when (row) {
+                is Suggestion.Page -> Favicon(row.favicon, row.url, Spacing.large)
+                is Suggestion.Calc -> Symbol(ArdiaSymbols.equalCircleFill, size = Bar.fieldIcon, tint = colors.accent)
+                is Suggestion.Search -> Symbol(ArdiaSymbols.magnifyingglass, size = Bar.fieldIcon, tint = colors.icon)
             }
         }
+        when (row) {
+            is Suggestion.Page -> {
+                val host = shownHost(row.url)
+                val title = row.title.ifBlank { host }
+                val detail = when {
+                    row.tabId != null -> "Switch to Tab · $host"
+                    host == title -> null
+                    else -> host
+                }
+                SuggestionText(title, detail, Modifier.weight(1f))
+                if (row.tabId == null) RefineSuggestion(host) { onRefine(row.url) }
+            }
+            is Suggestion.Search -> {
+                Text(row.query, modifier = Modifier.weight(1f), style = TextRole.Body.style, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                RefineSuggestion(row.query) { onRefine(row.query) }
+            }
+            is Suggestion.Calc -> SuggestionText(row.value, row.expression, Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun SuggestionText(title: String, detail: String?, modifier: Modifier) {
+    val colors = SemanticColors.current
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(Spacing.micro)) {
+        Text(title, style = TextRole.Label.style, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (detail != null) {
+            Text(detail, style = TextRole.Caption.style, color = colors.supporting, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun RefineSuggestion(label: String, onRefine: () -> Unit) {
+    CompositionLocalProvider(LocalContentColor provides SemanticColors.current.icon) {
+        ArdiaIconButton(
+            icon = MaterialSymbols.resolve(ArdiaSymbols.arrowUpForward),
+            contentDescription = "Use $label",
+            onClick = onRefine,
+            modifier = Modifier.scale(-1f, 1f),
+        )
     }
 }

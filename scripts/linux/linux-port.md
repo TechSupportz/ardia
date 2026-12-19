@@ -31,7 +31,8 @@ The web UI kept everything in Chromium's own folder, the earlier profile `$XDG_C
 (`~/.config/ardia` when `XDG_CONFIG_HOME` isn't an absolute path, as the launcher and `cli::linux_webui_profile` both
 read it): `Local State` and the `Default`/`Profile <id>` folders at its root, and the app's documents in `Default/Ardia/` (`linux-session.json` and the
 shared document names). The GPUI app keeps its documents in `${XDG_DATA_HOME:-~/.local/share}/ardia-gpui`
-(`session.json` and the rest) and its config in `~/.config/ardia/config.json`.
+(`session.json` and the rest) and its config in `$XDG_CONFIG_HOME/ardia/config.json` (`~/.config/ardia` when
+`XDG_CONFIG_HOME` isn't an absolute path; a Flatpak sets it to `~/.var/app/dev.ardia.Ardia/config`).
 
 - **The Chromium profile stays where it is.** An installed launch (no `ARDIA_DATA_DIR`, no `--data-dir` other than the
   installed folder, no `--user-data-dir` or `-user-data-dir`) on a machine where `$XDG_CONFIG_HOME/ardia/Local State`
@@ -803,9 +804,10 @@ python3 scripts/linux/package.py \
   AppArmor profile) or at the `sysctl` that allows user namespaces for the reason it found. Only a user who passes
   `--no-sandbox` runs without it: the launcher adds `--ardia-sandbox-decision=Ardia was started with --no-sandbox`, and
   the shell says so once per launch and counts `launches_without_sandbox`. Before any of that, a first argument that
-  is a command word goes to the `ardia` command: the old install's
-  `${ARDIA_CLI_HOME:-$XDG_DATA_HOME/ardia/cli}/current/bin/ardia`, or else the Command Line plugin's copy at
-  `${ARDIA_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ardia-gpui}/ProgramsV3/cli/current/bin/ardia`. Where this
+  is a command word goes to the `ardia` command: `$ARDIA_CLI_HOME/current/bin/ardia` when set, then
+  `$ARDIA_DATA_DIR/ProgramsV3/cli/current/bin/ardia` when set, then the old install's
+  `${XDG_DATA_HOME:-$HOME/.local/share}/ardia/cli/current/bin/ardia` (when `ARDIA_CLI_HOME` is unset), or else the
+  Command Line plugin's copy at `${XDG_DATA_HOME:-$HOME/.local/share}/ardia-gpui/ProgramsV3/cli/current/bin/ardia`. Where this
   launcher is the system `ardia`, Ardia links `~/.local/bin/ardia` to the same launcher (`spec/cli.md`), so both
   PATH orders reach the launcher and the browser still opens bare, for URLs, files, `--incognito` and `--new-window`.
 - **`.deb`.** Installs under `/usr` (`/usr/bin/ardia` links the launcher), with `chrome-sandbox` setuid root, the
@@ -1248,8 +1250,8 @@ caller: sync keys, sealing and opening files and passwords, and the recovery phr
 
 ### Updates and kill switches
 
-- **GPUI app (#7143, #4078).** The GPUI app's updater (`crates/ardia-app/src/updater.rs`) runs on Linux through the shared
-  desktop shell (`updater_desktop.rs`, backed by `linux_update_kind.rs` and `linux_updates.rs`) in place of Sparkle, shared with Windows,
+- **GPUI app (#7143, #4078).** The GPUI app's updater (`crates/ardia-app/src/updater/mod.rs`) runs on Linux through the shared
+  desktop shell (`updater/desktop/mod.rs`, backed by `linux_update_kind.rs` and `linux_updates.rs`) in place of Sparkle, shared with Windows,
   so the Mac's schedule (`update_cadence.rs`), the Update button, Check Now, the channel switch and the Settings status
   lines all apply. It is set up in a release build (`ARDIA_RELEASE_VERSION`) with a data folder, and in an isolated
   instance (`--data-dir <folder>` or `ARDIA_DATA_DIR`) only with `ARDIA_UPDATE_FEED=http://127.0.0.1:<port>/`, which
@@ -1266,10 +1268,9 @@ caller: sync keys, sealing and opening files and passwords, and the recovery phr
   - **Install kind.** It runs `<lib dir>/ardia-update kind` itself, the way the engine's `installKind` does (clean
     environment with `PATH`, `LC_ALL`, an absolute `APPIMAGE`/`APPDIR` and `FLATPAK_ID`, 10 s, cached unless it
     fails). For `managed` it reads `<lib dir>/package-manager`, a one-line marker beside `libardia_app.so` that the
-    `.rpm` build (`rpm`), the release's Flatpak bundle (`flatpak`) and the Arch `PKGBUILD` (`pacman`) write; the
-    tarball, `.deb`, AppImage and the Flathub manifest ship none, and the `.rpm` and bundle builds fail without
-    `libardia_app.so` rather than ship unmarked. Only those three exact names count; anything else, or no file, reads
-    as another package manager.
+    `.rpm` build (`rpm`), the release's Flatpak bundle (`flatpak`), the Arch `PKGBUILD` (`pacman`) and the Nix flake
+    (`nix`) write. The tarball, `.deb`, AppImage and the Flathub manifest ship none. The `.rpm` and bundle builds fail
+    without `libardia_app.so`. An unknown or missing marker gets generic package manager instructions.
   - **`.deb`, tarball and AppImage: like the Mac.** With "Download updates automatically" on (the default), a
     scheduled check downloads the package the manifest names for this kind into `<data folder>/Updates/<V>/` beside
     the manifest and its signature (a 0700 folder, files streamed to a `.partial` with create_new and mode 0600,
@@ -1291,7 +1292,10 @@ caller: sync keys, sealing and opening files and passwords, and the recovery phr
     failed newer download leaves the ready one installable. Nothing installs on
     quit: the password prompt needs the click.
   - **Package-manager installs.** A newer release lights the Update button; clicking it opens the alert with that
-    install's steps and Later. Arch gets View Update Instructions. Other packages get Open Release Page.
+    install's steps and Later. Arch and Nix get View Update Instructions. Other packages get Open Release Page.
+    - The [Nix flake](../../nix/README.md#updates-and-checks) packages Stable by default and Nightly through
+      `#nightly`. The alert names the output for the offered version. The helper reports
+      `managed` for `kind` and refuses installation. Update the flake input and rebuild once the pin advances.
     - Arch opens the [pacman guide](https://ardia.dev/docs/linux#arch-linux). Both repository and manual
       `ardia-bin` installs have the same marker, so the guide covers setup, system updates and manual builds.
       On aarch64 the alert points straight to manual builds because the repositories serve only x86_64.
@@ -1305,8 +1309,9 @@ caller: sync keys, sealing and opening files and passwords, and the recovery phr
   - **Telemetry.** `linux_update_checks`, `linux_update_check_failures`, `linux_update_downloads`,
     `linux_update_download_failures`, `linux_update_installs`, `linux_update_install_failures`,
     `linux_update_install_password_failures`, `linux_update_install_cancels`, `linux_update_relaunches`,
-    `linux_update_offers_<pacman|rpm|flatpak|package>` (counted once the alert with that install's steps has opened,
-    under the consent its check began with), `linux_update_arch_instructions_opens`, `linux_update_release_page_opens`
+    `linux_update_offers_<pacman|rpm|flatpak|nix|package>` (counted once the alert with that install's steps has opened,
+    under the consent its check began with), `linux_update_arch_instructions_opens`,
+    `linux_update_nix_instructions_opens`, `linux_update_release_page_opens`
     and `linux_update_notices_dismissed`,
     plus the Mac's `update_checks_scheduled_*`, `update_button_shown` and `update_button_clicks`. Watch installs against
     downloads, the password failures, and `linux_update_offers_package` for managed installs with no marker.
@@ -1452,20 +1457,17 @@ longer reached from the GPUI app.
     With the address bar in a left sidebar and both groups, the right group sits at the sidebar's right end of the row
     atop it (`windowControlsInset`). A change wakes every window-settings hook (`onWindowChromeChange`). Traffic
     lights and Hidden ignore the layout.
-  - **Who draws the title bar.** In the GPUI app the browser, Settings and Little Ardia windows ask for client-side
-    decorations while Settings › Appearance › Window buttons is Native or Traffic lights, so Ardia draws the whole
-    frame, and server-side while it is From the desktop (`hidden`), so the desktop's own title bar and buttons take
-    over (`crates/ardia-ui/src/window/client_frame.rs`, `wanted_decorations`). A change of the setting asks again for
-    every open window (`follow_decorations`). The desktop has the last word, and each window follows its answer
-    (`WindowFrame` in `crates/ardia-ui/src/window/caption_buttons.rs`, from GPUI's `window_decorations()`): where it
-    decorates the window anyway (GPUI reports `Decorations::Server`: Hyprland, a tiled Sway window or a KWin
-    "no titlebar" rule, which draw no buttons, and on X11 a session with no compositor), Ardia draws no minimize,
-    maximize or close, as with Hidden, and the `…` stays where Hidden puts it, so a window never shows two rows of
-    controls (#8768, #7352). GNOME on Wayland has no xdg-decoration, so Ardia always draws the frame there, and From
-    the desktop shows no buttons at all. There is no list of desktop names: the old web UI's `XDG_CURRENT_DESKTOP`
-    tiling list and its `window_buttons_tiling_desktop` snapshot field are gone. Each window redraws when the
-    compositor's answer changes (the decoration configure fires GPUI's appearance callback). On Wayland, GPUI reports
-    the requested mode until the compositor's first answer arrives.
+  - **Who draws the title bar.** The browser, Settings and Little Ardia ask for client decorations for Native and
+    Traffic lights and server decorations for From the desktop (`hidden`). A setting change updates every open window
+    (`wanted_decorations` and `follow_decorations` in `crates/ardia-ui/src/window/client_frame.rs`). From the desktop
+    leaves the buttons entirely to the desktop. KDE Plasma can then draw one title bar, while GNOME on Wayland
+    without xdg-decoration shows no buttons (#8768, #7352).
+    On Wayland, xdg-decoration reports who owns the frame. Hyprland can answer `Server` without drawing any buttons.
+    Ardia keeps Native or Traffic lights in that case (#11507). A compositor that forces its own visible title bar
+    despite a client request can show two sets. Choose From the desktop there. On X11 without a compositor, GPUI
+    falls back to a window manager frame and Ardia suppresses its own buttons. `WindowFrame` in
+    `crates/ardia-ui/src/window/caption_buttons.rs` keeps layout and drawing in agreement. Resize edges and corner
+    radii always follow the actual decorations. A decoration configure fires GPUI's appearance callback to redraw.
   - **Resize edges.** A window that draws its own frame, isn't maximized or full screen and can be resized gets
     resize edges: 5 pt along each side and 10 pt squares at the corners, inside the window, skipping any edge the
     compositor reports as tiled (`resize_edges`). A press starts the compositor's own resize
@@ -2190,11 +2192,15 @@ Linux reads calendars from Evolution Data Server, which GNOME Online Accounts, G
   - A newer request cancels the older one.
   - `ProbeReauth()` reports why authentication is unavailable without prompting: `notPermitted`, `policyMissing`,
     `noPolkit` or `background`.
+  - Showing, copying or saving the sync recovery phrase asks through the same reauth, login-password fallback included:
+    the app calls `ac_sync_owner_confirm` (`ac_sync_owner.cc`) for the last active profile, with no grant window
+    of its own (the app keeps a 60 s one). Only an engine without that service makes the app ask polkit itself.
 - **Login password when polkit can't ask.** Where `dev.ardia.linux.reauthenticate` isn't installed (an AppImage, an
   extracted tarball) or polkit isn't running, reauth asks for the login password instead (from #1998): a native
   window-modal dialog over the profile's last active window (`ac_linux_password_prompt.cc`) whose password goes to
   the system's `unix_chkpwd` on stdin, never on a command line and never through a renderer
-  (`ac_linux_password_check.cc`).
+  (`ac_linux_password_check.cc`). Under the GPUI app the dialog is its own top-level window instead: the profile's
+  Chromium browser windows are parked page hosts there, never the window the user sees.
   - The helper must be a root-owned executable no one else can write, in root-owned folders no one else can write,
     at `/usr/sbin`, `/sbin`, `/usr/bin` or NixOS's `/run/wrappers/bin`; without one, reauth stays unavailable.
   - The helper runs with an empty environment and is killed after 15 s.
@@ -2511,7 +2517,7 @@ thread. The reply shapes are the Mac's (`packages/shell/ios/SystemModule.swift`,
   its resolver (`omarchy-cmd-default-browser`) must name `ardia.desktop` too, since Omarchy's router also follows
   entries listed after it. Anything else answers false. Each of these calls has the 5 s bound, so a check takes up to
   20 s and a set up to 35 s. Without `env` or `xdg-mime` in `PATH` the engine runs the plain call. The GPUI app's
-  onboarding (`crates/ardia-app/src/system_setup.rs`) clears the variables itself, waits up to 10 s per call, and
+  onboarding (`crates/ardia-app/src/system_setup/linux.rs`) clears the variables itself, waits up to 10 s per call, and
   answers false when `xdg-mime` can't be run; `test_desktop_core.py` keeps the two desktop and router lists equal.
 - **`ArdiaSystem.launchAtLoginStatus`** answers `enabled`, `notRegistered` or `notFound` (never the Mac's
   `requiresApproval`). `notFound` means this copy has no launcher to start (a raw build tree) or there is no home

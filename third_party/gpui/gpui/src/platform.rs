@@ -69,6 +69,7 @@ use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
+    cell::Cell,
     ffi::OsString,
     fmt::{self, Debug},
     ops::Range,
@@ -519,6 +520,9 @@ pub trait Platform: 'static {
     ///
     /// Desktop platforms never invoke this.
     fn on_memory_warning(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[allow(missing_docs)]
+    fn trim_memory(&self) {}
 
     /// The platform's gesture recognition services, if it provides any
     /// beyond gpui's portable recognizers. See
@@ -1345,6 +1349,9 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+#[allow(missing_docs)]
+pub type PointerTarget = (AnyWindowHandle, Point<Pixels>);
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1414,6 +1421,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn debug_state(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
+    #[allow(missing_docs)]
+    fn begin_material_motion(&self) {}
+    #[allow(missing_docs)]
+    fn continue_gesture_motion(&self) {}
+
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         None
     }
@@ -1434,6 +1446,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
     fn on_close(&self, callback: Box<dyn FnOnce()>);
+
+    #[allow(missing_docs)]
+    fn try_adopt_staged_native_view(
+        &self,
+        _id: crate::NativeViewId,
+        _view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        Ok(None)
+    }
 
     /// Adds a platform view beneath the window's rendered content, hidden
     /// until a drawn scene contains a [`PaintNativeView`](crate::PaintNativeView)
@@ -1498,10 +1519,21 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_backdrop_layer(&self, _spec: Option<BackdropLayerSpec>) {}
     /// Sets the gradients the backdrop layer draws, see [`BackdropGradients`].
     fn set_backdrop_gradients(&self, _gradients: BackdropGradients) {}
+    #[allow(missing_docs)]
+    fn set_backdrop_layer_and_gradients(
+        &self,
+        spec: Option<BackdropLayerSpec>,
+        gradients: BackdropGradients,
+    ) {
+        self.set_backdrop_layer(spec);
+        self.set_backdrop_gradients(gradients);
+    }
     /// Keeps the window's key appearance (active traffic lights and vibrancy)
     /// while the application is inactive, if it was the key or main window.
     fn set_keeps_key_appearance(&self, _keeps: bool) {}
     fn set_traffic_light_origin(&self, _origin: Point<Pixels>) {}
+    #[allow(missing_docs)]
+    fn set_traffic_light_alpha(&self, _alpha: f32) {}
     fn set_native_view_corner_radius(&self, _id: crate::NativeViewId, _radii: Corners<Pixels>) {}
     #[cfg(target_os = "macos")]
     #[allow(missing_docs)]
@@ -1513,6 +1545,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[allow(missing_docs)]
     fn accepts_layer_mesh(&self, _mesh: &crate::LayerMesh) -> bool {
         false
+    }
+    #[allow(missing_docs)]
+    fn native_view_frame_shown(&self, _id: crate::NativeViewId) -> Option<bool> {
+        None
     }
     #[allow(missing_docs)]
     fn native_view_placements_shown(&self) -> bool {
@@ -1532,6 +1568,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> bool {
         false
     }
+    #[allow(missing_docs)]
+    fn reveal_native_view(&self, _id: crate::NativeViewId) -> bool {
+        false
+    }
+    #[allow(missing_docs)]
+    fn on_idle_park(&self, _callback: Box<dyn FnMut()>) {}
     /// Draws `scene`, returning whether a frame was submitted. A platform that
     /// skips the frame, like one with no drawable to draw into, returns false.
     fn draw(&self, scene: &Scene) -> bool;
@@ -1591,6 +1633,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         false
     }
     fn set_edited(&mut self, _edited: bool) {}
+    fn set_keep_on_top(&self, _on: bool) -> bool {
+        false
+    }
+    fn is_kept_on_top(&self) -> bool {
+        false
+    }
     fn set_document_path(&self, _path: Option<&std::path::Path>) {}
     fn toggle_simple_fullscreen(&self) {}
     fn is_simple_fullscreen(&self) -> bool {
@@ -1627,6 +1675,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn request_decorations(&self, _decorations: WindowDecorations) {}
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn start_window_move(&self) {}
+    fn pointer_after_release(&self) -> Option<oneshot::Receiver<Option<PointerTarget>>> {
+        None
+    }
     fn can_start_external_drag(&self) -> bool {
         false
     }
@@ -1680,6 +1731,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// system. Zero on platforms without such regions.
     fn insets(&self) -> WindowInsets {
         WindowInsets::default()
+    }
+
+    #[allow(missing_docs)]
+    fn on_display_time(
+        &self,
+        _callback: Arc<dyn Fn(usize, Duration) + Send + Sync>,
+    ) -> Option<Rc<Cell<Option<usize>>>> {
+        None
     }
 
     /// Sets the callback that receives this window's input latency samples on

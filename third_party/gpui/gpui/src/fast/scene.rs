@@ -250,7 +250,9 @@ impl Scene {
                 crate::PaintOperation::VisualEffect(region) => {
                     lines.push(format!("visual effect {:?}", region.bounds))
                 }
-                crate::PaintOperation::StartGroup(alpha) => lines.push(format!("group {alpha}")),
+                crate::PaintOperation::StartGroup(style) => {
+                    lines.push(format!("group {}", style.alpha))
+                }
                 crate::PaintOperation::StartWarpedGroup(alpha, warp) => {
                     lines.push(format!("warped group {alpha} {}", warp.key))
                 }

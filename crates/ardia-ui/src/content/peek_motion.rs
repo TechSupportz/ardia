@@ -238,7 +238,7 @@ impl Default for PeekMotion {
             committed: None,
             committed_blend: 0.0,
             geometry: None,
-            m: PeekSpring::new(0.0, 0.2),
+            m: PeekSpring::new(0.0, SETTLE_RESPONSE),
             presence: PeekSpring::new(1.0, SCRIM_RESPONSE),
             fade: Fade {
                 from: 1.0,

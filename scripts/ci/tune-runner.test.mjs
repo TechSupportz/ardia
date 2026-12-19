@@ -76,7 +76,7 @@ test("tune-runner.sh enables nodiscard, sysctl writeback and cache tuning, paral
   assert.match(text, /if \[ "\$eatmydata" != true \]/);
 });
 
-test("tune-runner.sh exports CPU and RAM saturation env vars on macOS and clamps NODE_OPTIONS", () => {
+test("tune-runner.sh exports CPU saturation env vars on macOS and never writes blocked NODE_OPTIONS", () => {
   const makeMocks = (cpus, memBytes) => ({
     uname: 'echo "Darwin"',
     git: 'echo "git $*" >> "$CALLS_LOG"',
@@ -94,21 +94,13 @@ test("tune-runner.sh exports CPU and RAM saturation env vars on macOS and clamps
     MAKEFLAGS: "-j16",
     CMAKE_BUILD_PARALLEL_LEVEL: "16",
     RAYON_NUM_THREADS: "16",
-    NODE_OPTIONS: "--max-old-space-size=12288",
   });
+  assert.equal("NODE_OPTIONS" in big.exported, false);
 
   const medium = runWithMocks(makeMocks(4, 16 * 1024 * 1024 * 1024));
   assert.equal(medium.result.status, 0, medium.result.stderr);
-  assert.equal(medium.exported.NODE_OPTIONS, "--max-old-space-size=8192");
   assert.equal(medium.exported.MAKEFLAGS, "-j4");
-
-  const floor = runWithMocks(makeMocks(4, 4 * 1024 * 1024 * 1024));
-  assert.equal(floor.result.status, 0, floor.result.stderr);
-  assert.equal(floor.exported.NODE_OPTIONS, "--max-old-space-size=4096");
-
-  const small = runWithMocks(makeMocks(2, 2 * 1024 * 1024 * 1024));
-  assert.equal(small.result.status, 0, small.result.stderr);
-  assert.equal("NODE_OPTIONS" in small.exported, false);
+  assert.equal("NODE_OPTIONS" in medium.exported, false);
 });
 
 test("tune-runner.sh never overrides env vars explicitly set by the caller", () => {
@@ -185,30 +177,72 @@ test("tune-runner.sh detects Windows CPU fallback and skips Linux sysctls", () =
   );
 });
 
-test("durability test, live smoke, release, and ASan jobs never enable eatmydata so LD_PRELOAD stays clean", () => {
+test("only ephemeral host installs opt into the apt speedups", () => {
+  for (const workflow of ["gpui", "linux", "rust"]) {
+    const { jobs } = YAML.parse(readFileSync(join(REPO, `.github/workflows/${workflow}.yml`), "utf8"));
+    for (const [id, job] of Object.entries(jobs)) {
+      for (const step of job.steps ?? []) {
+        if (!step.run?.includes("scripts/linux/apt-install.sh")) continue;
+        assert.equal(step.env?.ARDIA_APT_EATMYDATA, id.startsWith("release-") ? undefined : "1", `${workflow} ${id}`);
+        assert.doesNotMatch(step.run, /sudo LD_PRELOAD=|export -f sudo|apt-bin\./);
+      }
+    }
+  }
+});
+
+test("GPUI Linux jobs isolate eatmydata from tests, smoke, release, and ASan", () => {
   const load = (name) => YAML.parse(readFileSync(join(REPO, ".github/workflows", name), "utf8"));
   const eatmydataValues = (job) =>
     (job.steps || [])
       .filter((step) => step && step.uses === "./.github/actions/tune-runner")
       .map((step) => String(step.with?.eatmydata ?? "false"));
 
-  const gpui = load("gpui.yml");
-  assert.ok(gpui.jobs["linux-test"], "gpui.yml defines linux-test");
-  for (const val of eatmydataValues(gpui.jobs["linux-test"])) {
-    assert.equal(val, "false", "gpui.yml linux-test must not preload eatmydata");
+  const shards = load("gpui.yml").jobs["linux-test"];
+  assert.deepEqual(eatmydataValues(shards), ["true"]);
+  const tune = shards.steps.findIndex((step) => step.uses === "./.github/actions/tune-runner");
+  const install = shards.steps[tune + 1];
+  assert.equal(install.name, "Start Linux runtime packages");
+  assert.match(install.run, /echo "LD_PRELOAD=" >> "\$GITHUB_ENV"/);
+  for (const name of ["Portable tests and harnesses", "Linux shadow knockout"]) {
+    assert.ok(shards.steps.findIndex((step) => step.name === name) > tune + 1);
   }
 
   const linux = load("linux.yml");
-  assert.ok(linux.jobs["gpui-verify"], "linux.yml defines gpui-verify");
-  for (const val of eatmydataValues(linux.jobs["gpui-verify"])) {
-    assert.equal(val, "false", "linux.yml gpui-verify must not preload eatmydata");
-  }
-  assert.ok(linux.jobs["gpui-x64"], "linux.yml defines gpui-x64");
-  for (const val of eatmydataValues(linux.jobs["gpui-x64"])) {
-    assert.notEqual(val, "true", "linux.yml gpui-x64 must gate eatmydata off in release mode");
-    if (val !== "false") {
-      assert.match(val, /RELEASE_MODE\s*!=\s*'true'/, "linux.yml gpui-x64 eatmydata must disable itself in release mode");
+  for (const id of ["gpui-verify", "gpui-verify-arm64", "gpui-install"]) {
+    assert.ok(linux.jobs[id], `linux.yml defines ${id}`);
+    const { steps } = linux.jobs[id];
+    assert.deepEqual(eatmydataValues(linux.jobs[id]), ["true"]);
+    const isInstall = id === "gpui-install";
+    const start = steps.findIndex((step) => step.id === (isInstall ? "apt-start" : "runtime-start"));
+    const cache = steps.findIndex((step) => step.id === "apt-cache");
+    assert.ok(cache >= 0 && start > cache);
+    assert.equal(steps[start - 1].uses, "./.github/actions/tune-runner");
+    assert.match(steps[start].run, /echo "LD_PRELOAD=" >> "\$GITHUB_ENV"/);
+    const wait = steps.findIndex((step) => isInstall ? step.id === "install" : step.name === "Wait for runtime and display tools");
+    assert.ok(wait > start);
+    const overlap = steps.slice(start + 1, wait);
+    assert.ok(overlap.some((step) => step.uses?.startsWith("actions/download-artifact@")));
+    assert.ok(overlap.some((step) => step.id === "ubo"));
+    if (isInstall) {
+      for (const cache of ["distro-cache", "tools-cache", "engine-cache"]) {
+        assert.ok(overlap.some((step) => step.id === cache), cache);
+      }
+      assert.match(steps[start].run, /nohup bash .* &\n/);
+      assert.match(steps[start].run, /scripts\/linux\/apt-install\.sh .*\|\| rc=\$\?/);
+      const run = steps[wait].run;
+      const join = run.indexOf('status="$RUNNER_TEMP/apt-install.status"');
+      const pack = run.indexOf("python3 scripts/linux/package.py");
+      assert.ok(join >= 0 && pack > join);
+      assert.match(run.slice(join, pack), /cat "\$RUNNER_TEMP\/apt-install.log"[\s\S]*apt_rc=\$\(cat "\$status"\)[\s\S]*if \[ "\$apt_rc" != 0 \]; then[\s\S]*exit 1/);
+      continue;
     }
+    assert.ok(overlap.some((step) => step.id === "prep"));
+    assert.ok(wait < steps.findIndex((step) => step.id === "ci-package"));
+    assert.ok(wait < steps.findIndex((step) => step.id === "smoke"));
+  }
+  for (const id of ["gpui-x64", "gpui-arm64"]) {
+    assert.ok(linux.jobs[id], `linux.yml defines ${id}`);
+    assert.deepEqual(eatmydataValues(linux.jobs[id]), ["${{ env.RELEASE_MODE != 'true' && 'true' || 'false' }}"], `linux.yml ${id} must disable eatmydata in release mode`);
   }
 
   const fixtures = load("linux-engine-fixtures.yml");
@@ -223,4 +257,37 @@ test("tune-runner composite action resolves the script from github.workspace so 
   const action = readFileSync(join(REPO, ".github/actions/tune-runner/action.yml"), "utf8");
   assert.match(action, /working-directory: \$\{\{ github\.workspace \}\}/);
   assert.match(action, /"\$GITHUB_WORKSPACE\/scripts\/ci\/tune-runner\.sh"/);
+});
+
+test("Linux setup joins apt after Node setup and propagates package failures before sandbox and workspace steps", (t) => {
+  const { steps } = YAML.parse(readFileSync(join(REPO, ".github/actions/linux-setup/action.yml"), "utf8")).runs;
+  const start = steps.findIndex((step) => step.id === "packages");
+  const wait = steps.findIndex((step) => step.name === "Wait for Ubuntu packages");
+  const overlap = steps.slice(start + 1, wait);
+  assert.deepEqual(overlap.map((step) => step.uses.split("@")[0]), ["pnpm/action-setup", "actions/setup-node"]);
+  assert.ok(overlap.every((step) => step.if === "inputs.install_node == 'true'"));
+  assert.ok(wait < steps.findIndex((step) => step.name === "Sandbox"));
+  assert.ok(wait < steps.findIndex((step) => step.name === "Workspace"));
+  assert.equal(steps[start].env.ARDIA_APT_EATMYDATA, "1");
+  assert.match(steps[start].env.ARDIA_APT_CACHE_READ_ONLY, /steps\.apt-cache\.outputs\.cache-hit == 'true' \|\| github\.event_name == 'pull_request'/);
+  const dir = mkdtempSync(join(tmpdir(), "linux-setup-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "scripts/linux"), { recursive: true });
+  writeFileSync(join(dir, "scripts/linux/apt-install.sh"), '#!/bin/bash\necho "$@"\nexit "$APT_RC"\n', { mode: 0o755 });
+  for (const installNode of ["true", "false"]) {
+    for (const rc of [0, 42]) {
+      const output = join(dir, "output");
+      writeFileSync(output, "");
+      const env = { ...process.env, RUNNER_TEMP: dir, GITHUB_OUTPUT: output, PACKAGES: "clang curl", INSTALL_NODE: installNode, APT_RC: String(rc) };
+      const run = (script) => spawnSync("bash", ["-c", script], { cwd: dir, env, encoding: "utf8", timeout: 10000 });
+      let result = run(steps[start].run);
+      if (installNode === "true") {
+        assert.equal(result.status, 0, result.stderr);
+        env.DIR = readFileSync(output, "utf8").trim().slice("dir=".length);
+        result = run(steps[wait].run);
+      }
+      assert.equal(result.status, rc, result.stderr);
+      assert.equal(result.stdout.trim(), "clang curl");
+    }
+  }
 });

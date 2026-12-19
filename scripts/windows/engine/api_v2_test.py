@@ -44,6 +44,18 @@ class WindowsApiV2Tests(unittest.TestCase):
         self.assertIn('EngineApiV1()', start_app)
         self.assertIn('EngineApi()', start_app)
 
+    def test_unhandled_page_shortcuts_ask_the_app_for_the_shown_tab(self):
+        start = method_body(self.host, 'void Host::Start(')
+        self.assertIn('g_ardia_linux_unhandled_key =', start)
+        self.assertIn('g_ardia_linux_unhandled_key = nullptr', method_body(self.host, 'void Host::Stop('))
+        self.assertIn('kRawKeyDown', start)
+        self.assertIn('kAltGrKey', start)
+        self.assertIn('hosted.shown != state->key()', start)
+        self.assertIn('question.Set("window", base::NumberToString(ParentId(hosted.parent)))', start)
+        self.assertIn('question.Set("question", "handleKey")', start)
+        self.assertIn('question.Set("event", ardia::desktop::KeyEventDict(event, "down"))', start)
+        self.assertIn('AskQuestion(question)', start)
+
     def test_windows_host_wires_v2_ops_and_extension_views(self):
         call = method_body(self.host, 'void Host::Call(')
         for verb in ('"tab.op"', '"window.op"', '"engine.op"', '"profile.op"', '"tab.call"'):
@@ -92,6 +104,32 @@ class WindowsApiV2Tests(unittest.TestCase):
         finish = method_body(self.host, 'void Host::FinishOpenExtensionView(')
         self.assertIn('DesktopExtensionView::Open(', finish)
         self.assertLess(finish.index('MakeBareExtensionView('), finish.index('view->ShowInactive()'))
+
+        self.assertLess(finish.index('MakeBareExtensionView('),
+                        finish.index('::SetWindowSubclass(hwnd, &ExtensionViewProcedure'))
+        self.assertIn('view->SetMaximumWidth(PopupMaxWidthIn(parent))', finish)
+
+        procedure = method_body(self.host, 'LRESULT CALLBACK ExtensionViewProcedure(')
+        self.assertIn('HostedAsChild(window)', procedure)
+        self.assertNotIn('::SetFocus(', procedure)
+        self.assertIn('AddPreTargetHandler(PressFocus(),', finish)
+        self.assertIn('ui::EventTarget::Priority::kSystem', finish)
+        take_focus = method_body(self.host, '  static void TakeFocusFor(ui::Event* event) {')
+        self.assertLess(take_focus.index('TakesFocusOnPress('), take_focus.index('::SetFocus(window)'))
+        self.assertLess(procedure.rindex('::DefSubclassProc(window, message'),
+                        procedure.index('ExtensionViewFocusChanged('))
+        self.assertIn('::RemoveWindowSubclass(window, &ExtensionViewProcedure, id)', procedure)
+
+        focus_changed = method_body(self.host, 'void Host::ExtensionViewFocusChanged(')
+        self.assertIn('DesktopNativeWidgetAura::ForWindow(', focus_changed)
+        self.assertLess(focus_changed.index('HandleActivationChanged(focused)'),
+                        focus_changed.index('contents()->Focus()'))
+
+        moved = method_body(self.host, 'void Host::ParentMoved(')
+        self.assertIn('FitExtensionViewsTo(parent)', moved)
+        fit = method_body(self.host, 'void Host::FitExtensionViewsTo(')
+        self.assertIn('SetMaximumWidth(width)', fit)
+        self.assertIn('EnableAutoResize(kPopupMinimum, maximum_size_)', self.extension_view)
 
         detach = method_body(self.host, 'void Host::DetachWindow(')
         self.assertLess(detach.index('UnwatchParent(window)'), detach.index('CloseExtensionViewsOf(window)'))

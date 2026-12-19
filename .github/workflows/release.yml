@@ -75,6 +75,7 @@ jobs:
       source_has_linux: ${{ steps.plan.outputs.source_has_linux }}
       source_has_linux_rpm: ${{ steps.plan.outputs.source_has_linux_rpm }}
       source_has_linux_arm64: ${{ steps.plan.outputs.source_has_linux_arm64 }}
+      source_has_linux_arm64_flatpak: ${{ steps.plan.outputs.source_has_linux_arm64_flatpak }}
       source_has_windows: ${{ steps.plan.outputs.source_has_windows }}
       run_checks_macos: ${{ steps.macos-coverage.outputs.run }}
     steps:
@@ -137,7 +138,7 @@ jobs:
             [ -z "$ps" ] || wait "$ps" || true
             [ -z "$pc" ] || wait "$pc" || true
             all_shards=true
-            for name in "repository, vouch and stale tests ("{1,2}"/2)"; do
+            for name in "repository, vouch and stale tests ("{1..4}"/4)"; do
               grep -Fxq "$name" "$tmp/jobs" 2>/dev/null || { all_shards=false; break; }
             done
             if [ "$all_shards" = true ] && [ -s "$tmp/sync_ok" ] && [ -s "$tmp/core_ok" ]; then
@@ -170,7 +171,7 @@ jobs:
           GPUI_REF="${GPUI_REF:-$tag_sha}"
           [[ "$GPUI_REF" =~ ^[0-9a-f]{40}$ ]] || fail "gpui_ref is '$GPUI_REF': give the port's full 40-character commit SHA, so the dry run and the release build the same code"
           pf=$(mktemp -d "$RUNNER_TEMP/preflight-api.XXXXXX")
-          trap 'rm -rf "$pf"' EXIT
+          trap 'wait || true; rm -rf "$pf"' EXIT
           if [ "$DRY_RUN" = true ]; then mode=dry-run; else mode=release; fi
           values="$RUNNER_TEMP/preflight-values"
           (rc=0; gh api "repos/$GITHUB_REPOSITORY/actions/workflows/gpui.yml/runs?head_sha=$GPUI_REF&event=push&status=success&per_page=50" \
@@ -313,7 +314,7 @@ jobs:
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/checks.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&status=success&per_page=1" --jq '.workflow_runs[0].id // empty') || exit 0
           [ -n "$run" ] || exit 0
           jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | "\(.name)\t\(.conclusion)"') || exit 0
-          for name in "repository, vouch and stale tests ("{1,2}"/2)"; do
+          for name in "repository, vouch and stale tests ("{1..4}"/4)"; do
             grep -Fxq "$name"$'\t'"success" <<<"$jobs" || exit 0
           done
           if grep -Fxq $'typecheck and tests\tsuccess' <<<"$jobs"; then
@@ -461,10 +462,7 @@ jobs:
       ARDIA_ARCH: arm64
       TREE: ${{ needs.preflight.outputs.tree }}
       GPUI_TARGET_DIR: ${{ github.workspace }}/.gpui-target
-      APPCAST_DELTAS: ${{ vars.APPCAST_DELTAS != '' && vars.APPCAST_DELTAS || (contains(inputs.version, '-nightly.') && '1' || '3') }}
-      APPCAST_DELTA_JOBS: ${{ vars.APPCAST_DELTA_JOBS }}
-      APPCAST_CROSS_APP_DELTAS: ${{ vars.APPCAST_CROSS_APP_DELTAS }}
-      APPCAST_DELTA_SKIP_FIRST_APPLY: "1"
+      ARDIA_DEFER_SIGNING: "1"
     steps:
       - name: Parallel checkout
         run: git config --global checkout.workers 0
@@ -534,16 +532,11 @@ jobs:
           restore-keys: |
             gpui-release-target-arm64-v4-${{ needs.preflight.outputs.cache_scope }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('gpui/Cargo.lock', 'gpui/rust-toolchain.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
             gpui-release-target-arm64-v4-${{ needs.preflight.outputs.cache_scope }}-${{ steps.xcode.outputs.build }}-
-      - id: sparkle-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/ardia/sparkle-2.9.6
-          key: sparkle-sdk-v1-${{ hashFiles('scripts/release/sparkle.sh') }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Finish toolchain, engine, symbols and Sparkle setup
+      - name: Finish toolchain, engine and symbols setup
         env:
           GH_TOKEN: ${{ github.token }}
           PORT_SHA: ${{ needs.preflight.outputs.port_sha }}
@@ -559,8 +552,6 @@ jobs:
           }
           (cd "$GPUI_TREE" && python3 -I "$GITHUB_WORKSPACE/scripts/ci/gpui-cache-times.py" restore "$PORT_SHA" "$GPUI_TARGET_DIR/gpui-source-times.json") &
           p_times=$!
-          (scripts/release/sparkle.sh >"$prep/sparkle.out" 2>"$prep/sparkle.err") &
-          p_sparkle=$!
           wait_bg rustup
           wait_bg metal
           wait_bg engine
@@ -585,16 +576,9 @@ jobs:
           ) &
           p_sym=$!
           wait "$p_times"
-          wait "$p_sparkle" || { cat "$prep/sparkle.err" >&2; exit 1; }
           wait "$p_elig"
           wait "$p_sym"
-          echo "SPARKLE_BIN=$(cat "$prep/sparkle.out")/bin" >> "$GITHUB_ENV"
           echo "- GPUI port: \`$(git -C "$GPUI_TREE" rev-parse HEAD)\`, engine \`${key:0:12}\`" >> "$GITHUB_STEP_SUMMARY"
-      - if: ${{ success() && steps.sparkle-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/ardia/sparkle-2.9.6
-          key: sparkle-sdk-v1-${{ hashFiles('scripts/release/sparkle.sh') }}
       - name: Build
         run: |
           args=("$VERSION" --phase build)
@@ -618,7 +602,113 @@ jobs:
             ~/.cargo/git/db
             .gpui-target
           key: gpui-release-target-arm64-v4-${{ needs.preflight.outputs.cache_scope }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('gpui/Cargo.lock', 'gpui/rust-toolchain.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.preflight.outputs.port_sha }}
-      - id: signing
+      - &clean-checkout
+        name: Checkout untouched
+        run: |
+          port_checkout=""
+          [ ! -e gpui/.git ] || port_checkout=":!gpui"
+          changed=$(git status --porcelain --untracked-files=all -- . ':!dist' ':!.gpui-target' ${port_checkout:+"$port_checkout"})
+          if [ -n "$port_checkout" ]; then
+            port_raw=$(git -C gpui status --porcelain --untracked-files=all)
+            if [ -n "$port_raw" ]; then
+              port_changed=$(printf '%s\n' "$port_raw" | sed 's|^\(...\)|\1gpui/|')
+              if [ -n "$changed" ]; then
+                changed="${changed}"$'\n'"${port_changed}"
+              else
+                changed="$port_changed"
+              fi
+            fi
+          fi
+          [ -z "$changed" ] || { echo "::error::release changed files in the checkout:"; echo "$changed"; exit 1; }
+      - &mac-archive
+        name: Pack unsigned archive
+        if: steps.paths.outcome == 'success'
+        env:
+          DIST: ${{ steps.paths.outputs.dist }}
+        run: COPYFILE_DISABLE=1 tar --no-mac-metadata -cf "$RUNNER_TEMP/build.tar" -C "$DIST" Ardia.xcarchive provenance.txt
+      - &mac-upload
+        if: steps.paths.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsigned-${{ env.ARDIA_ARCH }}
+          path: ${{ runner.temp }}/build.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-logs
+          path: ${{ steps.paths.outputs.dist }}/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  sign-package:
+    needs: [preflight, build]
+    if: ${{ needs.preflight.outputs.promoted != 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 150
+    env:
+      ARDIA_ARCH: arm64
+      APPCAST_DELTAS: ${{ vars.APPCAST_DELTAS != '' && vars.APPCAST_DELTAS || (contains(inputs.version, '-nightly.') && '1' || '3') }}
+      APPCAST_DELTA_JOBS: ${{ vars.APPCAST_DELTA_JOBS }}
+      APPCAST_CROSS_APP_DELTAS: ${{ vars.APPCAST_CROSS_APP_DELTAS }}
+      APPCAST_DELTA_SKIP_FIRST_APPLY: "1"
+    steps:
+      - &mac-parallel
+        name: Parallel checkout
+        run: git config --global checkout.workers 0
+      - &mac-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - &mac-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - &mac-paths
+        id: paths
+        run: |
+          . scripts/lib/releases.sh
+          dir="dist/$VERSION"
+          if [ "$DRY_RUN" = true ]; then dir="$dir-rc"; fi
+          echo "dist=$dir$(mac_arch_suffix)" >> "$GITHUB_OUTPUT"
+      - &mac-download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unsigned-${{ env.ARDIA_ARCH }}
+          path: ${{ runner.temp }}/unsigned
+      - &mac-restore
+        name: Validate and finish the unsigned archive
+        env:
+          DIST: ${{ steps.paths.outputs.dist }}
+          PORT_SHA: ${{ needs.preflight.outputs.port_sha }}
+        run: |
+          set -euo pipefail
+          . scripts/release/lib.sh
+          . scripts/release/engine-checks.sh
+          arch="$(mac_arch)"
+          archive="$DIST/Ardia.xcarchive"
+          python3 -I .github/release/unpack-build.py "$RUNNER_TEMP/unsigned/build.tar" "$DIST" "$VERSION"
+          rm "$RUNNER_TEMP/unsigned/build.tar"
+          built_app="$archive/Products/Applications/Ardia.app"
+          [ "$(plutil -extract ArdiaMacApp raw "$built_app/Contents/Info.plist")" = gpui ]
+          [ "$(lipo -archs "$built_app/Contents/MacOS/Ardia")" = "$arch" ]
+          if [ "$arch" = x86_64 ]; then
+            [ "$(plutil -extract SUFeedURL raw "$built_app/Contents/Info.plist")" = https://ardia.dev/appcast-x86_64.xml ]
+          fi
+          [ "$(plutil -extract ArdiaGpuiCommit raw "$built_app/Contents/Info.plist")" = "$PORT_SHA" ]
+          git cat-file -e "$PORT_SHA^{commit}" 2>/dev/null || git fetch --no-tags --depth 1 origin "$PORT_SHA"
+          port_build_matches "$GITHUB_WORKSPACE" "$PORT_SHA" "$DIST/provenance.txt" 0
+          echo "ARDIACORE_FRAMEWORK_ENGINE=$(provenance_line "$DIST/provenance.txt" "engine key")" >> "$GITHUB_ENV"
+          sdk="$(scripts/release/sparkle.sh)"
+          codesign --force --deep --sign - "$built_app"
+          codesign --verify --deep --strict "$built_app"
+          scripts/release/finish-archive.sh "$archive" "$sdk"
+          echo "SPARKLE_BIN=$sdk/bin" >> "$GITHUB_ENV"
+      - &mac-signing
+        id: signing
         name: Signing
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -647,14 +737,6 @@ jobs:
           channel="$(channel_of "$VERSION")"
           archive="$DIST/Ardia.xcarchive"
           app="$DIST/export/Ardia.app"
-          built_app="$archive/Products/Applications/Ardia.app"
-          [ "$(plutil -extract ArdiaMacApp raw "$built_app/Contents/Info.plist")" = gpui ]
-          [ "$(lipo -archs "$built_app/Contents/MacOS/Ardia")" = "$arch" ]
-          if [ "$arch" = x86_64 ]; then
-            [ "$(plutil -extract SUFeedURL raw "$built_app/Contents/Info.plist")" = https://ardia.dev/appcast-x86_64.xml ]
-          fi
-          grep -Fxq "gpui port $PORT_SHA" "$DIST/provenance.txt"
-          [ "$(plutil -extract ArdiaGpuiCommit raw "$built_app/Contents/Info.plist")" = "$PORT_SHA" ]
           work="$(mktemp -d "$RUNNER_TEMP/release-pack.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
           base_feed="$work/appcast.xml"
@@ -676,11 +758,13 @@ jobs:
           fi
           engine_tree="$ARDIACORE_FRAMEWORK_ENGINE"
           engine_table_name="$(mac_engine_table "$arch")"
-          engine_table="${ARDIACORE_ENGINE_TABLE:-$GPUI_TREE/packages/ardiacore/$engine_table_name}"
+          engine_table="$work/port-engines.tsv"
+          git show "$PORT_SHA:packages/ardiacore/$engine_table_name" > "$engine_table" || : > "$engine_table"
           if ! awk -v t="$engine_tree" '$1 == t { found = 1 } END { exit !found }' "$engine_table"; then
             engine_table="$root/packages/ardiacore/$engine_table_name"
           fi
           read -r engine_release engine_built <<<"$(awk -v t="$engine_tree" '$1 == t { print $2, ($4 == "" ? $1 : $4); exit }' "$engine_table")"
+          [ -n "$engine_release" ] || die "no published engine for $engine_tree in $engine_table_name"
           case "$engine_release" in engine-*) engine_tag="$engine_release" ;; *) engine_tag="v$engine_release" ;; esac
           engine_source="$REPO_URL/releases/download/$engine_tag/$(mac_engine_asset "$engine_built" "$arch" -source)"
           identity="$(security find-identity -v -p codesigning | awk -v n="Developer ID Application" 'index($0, n) && !found { print $2; found = 1 }')"
@@ -765,36 +849,8 @@ jobs:
       - &remove-signing
         if: always()
         name: Remove signing
-        run: |
-          secrets="$RUNNER_TEMP/release-signing"
-          if [ -f "$secrets/release.keychain-db" ]; then security delete-keychain "$secrets/release.keychain-db" || true; fi
-          rm -rf "$secrets"
-          printf '%s=\n' RELEASE_PROVISIONING_PROFILE SPARKLE_KEY_FILE NOTARY_KEY SMOKE_SIGNING_IDENTITY >> "$GITHUB_ENV"
-          [ ! -e "$secrets" ] || { echo "::error::couldn't remove $secrets"; exit 1; }
-          if security find-identity -v -p codesigning | grep 'Developer ID Application: .*(U5L5T3NGVV)' >/dev/null; then
-            echo "::error::a Developer ID identity is still in the keychain search list"
-            exit 1
-          fi
-          echo "signing keychain and key files removed"
-      - &clean-checkout
-        name: Checkout untouched
-        if: steps.signing.outcome == 'success'
-        run: |
-          port_checkout=""
-          [ ! -e gpui/.git ] || port_checkout=":!gpui"
-          changed=$(git status --porcelain --untracked-files=all -- . ':!dist' ':!.gpui-target' ${port_checkout:+"$port_checkout"})
-          if [ -n "$port_checkout" ]; then
-            port_raw=$(git -C gpui status --porcelain --untracked-files=all)
-            if [ -n "$port_raw" ]; then
-              port_changed=$(printf '%s\n' "$port_raw" | sed 's|^\(...\)|\1gpui/|')
-              if [ -n "$changed" ]; then
-                changed="${changed}"$'\n'"${port_changed}"
-              else
-                changed="$port_changed"
-              fi
-            fi
-          fi
-          [ -z "$changed" ] || { echo "::error::release changed files in the checkout:"; echo "$changed"; exit 1; }
+        run: .github/release/signing.sh cleanup
+      - *clean-checkout
       - name: Update signature
         env:
           DIST: ${{ steps.paths.outputs.dist }}
@@ -848,16 +904,59 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: build-logs
+          name: sign-package-logs
           path: ${{ steps.paths.outputs.dist }}/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  gpui-invariants:
+    needs: [preflight, sign-package]
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Parallel checkout
+        run: git config --global checkout.workers 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-zip
+          path: ${{ runner.temp }}/release
+      - name: GPUI UI, navigation and idle invariants
+        run: |
+          set -eo pipefail
+          (
+            set -e
+            unpacked=$(mktemp -d "$RUNNER_TEMP/gpui-ux-app.XXXXXX")
+            data=
+            trap 'rm -rf "$unpacked" "${data:-$unpacked}"' EXIT
+            data=$(mktemp -d "$HOME/.gpui-ux.XXXXXX")
+            ditto -x -k "$RUNNER_TEMP/release/Ardia-$VERSION.zip" "$unpacked"
+            scripts/release/launch-check.sh "$unpacked/Ardia.app"
+            node scripts/gpui-ux-invariants.mjs "$unpacked/Ardia.app" "$data"
+          ) 2>&1 | tee "$RUNNER_TEMP/gpui-ux.log"
+      - name: GPUI UX report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gpui-ux-report
+          path: ${{ runner.temp }}/gpui-ux.log
           if-no-files-found: ignore
           retention-days: 14
 
   gpui-smoke:
     env:
       GPUI_SMOKE_SCOPE: carryover
-    needs: [preflight, build]
-    runs-on: blacksmith-6vcpu-macos-26
+    needs: [preflight, sign-package]
+    runs-on: macos-26
     timeout-minutes: 45
     defaults:
       run:
@@ -889,27 +988,6 @@ jobs:
         with:
           path: ~/.cache/ardia/sparkle-2.9.6
           key: sparkle-sdk-v1-${{ hashFiles('scripts/release/sparkle.sh') }}
-      - name: GPUI UI, navigation and idle invariants
-        run: |
-          set -eo pipefail
-          (
-            set -e
-            unpacked=$(mktemp -d "$RUNNER_TEMP/gpui-ux-app.XXXXXX")
-            data=
-            trap 'rm -rf "$unpacked" "${data:-$unpacked}"' EXIT
-            data=$(mktemp -d "$HOME/.gpui-ux.XXXXXX")
-            ditto -x -k "$RUNNER_TEMP/release/Ardia-$VERSION.zip" "$unpacked"
-            scripts/release/launch-check.sh "$unpacked/Ardia.app"
-            node scripts/gpui-ux-invariants.mjs "$unpacked/Ardia.app" "$data"
-          ) 2>&1 | tee "$RUNNER_TEMP/gpui-ux.log"
-      - name: GPUI UX report
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: gpui-ux-report
-          path: ${{ runner.temp }}/gpui-ux.log
-          if-no-files-found: ignore
-          retention-days: 14
       - &timeout
         name: timeout, which Blacksmith's macOS image leaves out
         run: scripts/ci/ensure-timeout.sh
@@ -944,7 +1022,12 @@ jobs:
           . scripts/release/keychains.sh
           restore_keychains "$RUNNER_TEMP/keychains.restore"
       - *remove-signing
-      - if: ${{ !cancelled() && steps.smoke-zips.outputs.cache-hit != 'true' }}
+      - if: ${{ success() && steps.smoke-sparkle.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/ardia/sparkle-2.9.6
+          key: sparkle-sdk-v1-${{ hashFiles('scripts/release/sparkle.sh') }}
+      - if: ${{ success() && steps.smoke-zips.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/smoke-zips
@@ -957,9 +1040,9 @@ jobs:
   gpui-update-smoke:
     env:
       GPUI_SMOKE_SCOPE: updates
-    needs: [preflight, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: blacksmith-6vcpu-macos-26
+    needs: [preflight, sign-package]
+    if: ${{ !cancelled() && needs.sign-package.result == 'success' }}
+    runs-on: macos-26
     timeout-minutes: 45
     defaults:
       run:
@@ -1000,9 +1083,7 @@ jobs:
       ARDIA_ARCH: x86_64
       TREE: ${{ needs.preflight.outputs.tree }}
       GPUI_TARGET_DIR: ${{ github.workspace }}/.gpui-target
-      APPCAST_DELTAS: ${{ vars.APPCAST_DELTAS != '' && vars.APPCAST_DELTAS || (contains(inputs.version, '-nightly.') && '1' || '3') }}
-      APPCAST_DELTA_JOBS: ${{ vars.APPCAST_DELTA_JOBS }}
-      APPCAST_CROSS_APP_DELTAS: ${{ vars.APPCAST_CROSS_APP_DELTAS }}
+      ARDIA_DEFER_SIGNING: "1"
     steps:
       - name: Parallel checkout
         run: git config --global checkout.workers 0
@@ -1083,12 +1164,6 @@ jobs:
           restore-keys: |
             gpui-release-target-x86_64-v3-${{ needs.preflight.outputs.cache_scope }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('gpui/Cargo.lock', 'gpui/rust-toolchain.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
             gpui-release-target-x86_64-v3-${{ needs.preflight.outputs.cache_scope }}-${{ steps.xcode.outputs.build }}-
-      - id: sparkle-cache
-        if: steps.engine.outputs.available == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/ardia/sparkle-2.9.6
-          key: sparkle-sdk-v1-${{ hashFiles('scripts/release/sparkle.sh') }}
       - if: steps.engine.outputs.available == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
@@ -1108,8 +1183,6 @@ jobs:
           [ "$release_key" = "$key" ] || { echo "::error::the release checkout keys the port commit $PORT_SHA as ${release_key:0:12}, the port keys itself ${key:0:12}"; exit 1; }
           (cd "$GPUI_TREE" && python3 -I "$GITHUB_WORKSPACE/scripts/ci/gpui-cache-times.py" restore "$PORT_SHA" "$GPUI_TARGET_DIR/gpui-source-times.json") &
           p_times=$!
-          (scripts/release/sparkle.sh >"$RUNNER_TEMP/prep/sparkle.out" 2>"$RUNNER_TEMP/prep/sparkle.err") &
-          p_sparkle=$!
           framework=$("$GITHUB_WORKSPACE/scripts/build-gpui-macos.sh" --release --arch x86_64 --engine-commit "$PORT_SHA" --print-framework) \
             || { echo "::error::couldn't fetch the Intel engine $ARDIACORE_ENGINE_TABLE lists for the GPUI app's engine key"; exit 1; }
           engine_tag=$(awk '{ print $2; exit }' "$(dirname "$framework")/.complete")
@@ -1133,10 +1206,8 @@ jobs:
           done
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           wait "$p_times"
-          wait "$p_sparkle" || { cat "$prep/sparkle.err" >&2; exit 1; }
           wait "$p_elig"
           wait "$p_sym"
-          echo "SPARKLE_BIN=$(cat "$prep/sparkle.out")/bin" >> "$GITHUB_ENV"
           echo "- Intel Mac: GPUI port \`$(git -C "$GPUI_TREE" rev-parse HEAD)\`, engine \`${key:0:12}\` (mac-x64)" >> "$GITHUB_STEP_SUMMARY"
       - name: Build
         if: steps.engine.outputs.available == 'true'
@@ -1158,51 +1229,64 @@ jobs:
             ~/.cargo/git/db
             .gpui-target
           key: gpui-release-target-x86_64-v3-${{ needs.preflight.outputs.cache_scope }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('gpui/Cargo.lock', 'gpui/rust-toolchain.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.preflight.outputs.port_sha }}
-      - id: signing
-        if: steps.engine.outputs.available == 'true'
-        name: Signing
-        env:
-          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
-          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
-          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
-          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
-          ALLOW_MISSING_NOTARY: ${{ inputs.dry_run && '1' || '0' }}
-        run: .github/release/signing.sh setup
+      - *clean-checkout
+      - *mac-archive
+      - *mac-upload
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: intel-build-logs
+          path: ${{ steps.paths.outputs.dist }}/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  intel-sign-package:
+    needs: [preflight, intel-build]
+    if: ${{ needs.preflight.outputs.promoted != 'true' && needs.intel-build.outputs.engine == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 150
+    outputs:
+      engine: ${{ needs.intel-build.outputs.engine }}
+    env:
+      ARDIA_ARCH: x86_64
+      APPCAST_DELTAS: ${{ vars.APPCAST_DELTAS != '' && vars.APPCAST_DELTAS || (contains(inputs.version, '-nightly.') && '1' || '3') }}
+      APPCAST_DELTA_JOBS: ${{ vars.APPCAST_DELTA_JOBS }}
+      APPCAST_CROSS_APP_DELTAS: ${{ vars.APPCAST_CROSS_APP_DELTAS }}
+    steps:
+      - *mac-parallel
+      - *mac-checkout
+      - *mac-node
+      - *mac-paths
+      - *mac-download
+      - *mac-restore
+      - *mac-signing
       - *mac-sign-package
       - *remove-signing
       - *clean-checkout
       - name: Update signature
-        if: steps.engine.outputs.available == 'true'
         env:
           DIST: ${{ steps.paths.outputs.dist }}
         run: .github/release/check-sparkle.sh "$DIST" "$VERSION"
       - name: Package layout
-        if: steps.engine.outputs.available == 'true'
         env:
           REQUIRE_STAPLE: ${{ env.ALLOW_UNNOTARIZED != '1' && '1' || '0' }}
           DIST: ${{ steps.paths.outputs.dist }}
         run: scripts/release/check-packages.sh "$DIST" "$VERSION"
       - name: The app's symbols
-        if: steps.engine.outputs.available == 'true'
         env:
           DIST: ${{ steps.paths.outputs.dist }}
         run: |
           for file in "$DIST/Ardia-$VERSION-x86_64-symbols.tar.xz" "$DIST/Ardia-$VERSION-x86_64-uuids.txt"; do
             [ -f "$file" ] && [ -s "$file" ] || { echo "::error::no $file: a release without symbols can't name its crashes"; exit 1; }
           done
-      - if: steps.engine.outputs.available == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: intel-release-zip
           path: ${{ steps.paths.outputs.dist }}/Ardia-${{ inputs.version }}-x86_64.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
-      - if: steps.engine.outputs.available == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: intel-release-symbols
           path: |
@@ -1211,8 +1295,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
-      - if: steps.engine.outputs.available == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: intel-release
           path: |
@@ -1227,15 +1310,15 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: intel-build-logs
+          name: intel-sign-package-logs
           path: ${{ steps.paths.outputs.dist }}/*.log
           if-no-files-found: ignore
           retention-days: 14
 
   intel-launch:
-    needs: [preflight, intel-build]
-    if: ${{ needs.intel-build.outputs.engine == 'true' }}
-    runs-on: macos-26
+    needs: [preflight, intel-sign-package]
+    if: ${{ needs.intel-sign-package.outputs.engine == 'true' }}
+    runs-on: blacksmith-6vcpu-macos-27
     timeout-minutes: 45
     env:
       ARDIA_ARCH: x86_64
@@ -1297,6 +1380,26 @@ jobs:
       version: ${{ inputs.version }}
       cpu: arm64
 
+  linux-arm64-flatpak:
+    needs: linux-arm64
+    if: ${{ !cancelled() && needs.linux-arm64.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-arm64-flatpak
+          path: ${{ runner.temp }}/linux
+      - name: Verify arm64 Flatpak before publishing
+        working-directory: ${{ runner.temp }}/linux
+        run: |
+          set -euo pipefail
+          if grep -q '^flatpak dropped:' flatpak-provenance.txt; then
+            test ! -e "Ardia-$VERSION-linux-arm64.flatpak"
+          else
+            sha256sum -c "Ardia-$VERSION-linux-arm64.flatpak.sha256"
+          fi
+
   linux-arm64-sign:
     needs: linux-arm64
     if: ${{ !cancelled() && needs.linux-arm64.result == 'success' }}
@@ -1351,7 +1454,6 @@ jobs:
           fi
       - if: always()
         run: rm -f "$RUNNER_TEMP/linux-update-key.pem" "$RUNNER_TEMP/linux-rpm-key.asc"
-      - run: scripts/linux/release-assets.sh "$RUNNER_TEMP/linux-arm64" "$VERSION" --cpu arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: linux-arm64-signed
@@ -1424,7 +1526,7 @@ jobs:
           sparse-checkout: scripts/linux
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: linux
+          name: linux-rpm-unsigned
           path: ${{ runner.temp }}/linux
       - name: Sign the .rpm and build its dnf and zypper repository
         id: sign
@@ -1554,20 +1656,24 @@ jobs:
       - preflight
       - checks
       - checks-macos
-      - build
+      - sign-package
+      - gpui-invariants
       - gpui-smoke
       - gpui-update-smoke
-      - intel-build
+      - intel-sign-package
       - intel-launch
       - linux
       - linux-sign
       - linux-rpm-sign
+      - linux-arm64-flatpak
       - linux-arm64-sign
       - windows
       - windows-sign
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && ((needs.checks.result == 'success' && needs.checks-macos.result == 'success' && needs.build.result == 'success' && needs.gpui-smoke.result == 'success' && needs.gpui-update-smoke.result == 'success') || needs.preflight.outputs.promoted == 'true') }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && ((needs.checks.result == 'success' && needs.checks-macos.result == 'success' && needs.sign-package.result == 'success' && needs.gpui-invariants.result == 'success' && needs.gpui-smoke.result == 'success' && needs.gpui-update-smoke.result == 'success') || needs.preflight.outputs.promoted == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
+    outputs:
+      primary_outcome: ${{ steps.publish-arm64.outcome }}
     permissions:
       contents: write
       actions: read
@@ -1585,13 +1691,14 @@ jobs:
           SOURCE_RUN_ID: ${{ needs.preflight.outputs.source_run_id || github.run_id }}
           PROMOTED: ${{ needs.preflight.outputs.promoted }}
           HAS_SYMBOLS: ${{ needs.preflight.outputs.promoted != 'true' || needs.preflight.outputs.source_has_symbols == 'true' }}
-          HAS_INTEL: ${{ (needs.intel-build.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel == 'true') }}
-          HAS_INTEL_ZIP: ${{ (needs.intel-build.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel_zip == 'true') }}
-          HAS_INTEL_SYMBOLS: ${{ (needs.intel-build.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel_symbols == 'true') }}
+          HAS_INTEL: ${{ (needs.intel-sign-package.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel == 'true') }}
+          HAS_INTEL_ZIP: ${{ (needs.intel-sign-package.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel_zip == 'true') }}
+          HAS_INTEL_SYMBOLS: ${{ (needs.intel-sign-package.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel_symbols == 'true') }}
           HAS_LINUX: ${{ needs.linux.result == 'success' || needs.preflight.outputs.source_has_linux == 'true' }}
           HAS_LINUX_UPDATE: ${{ (needs.linux.result == 'success' && needs.linux-sign.result == 'success') || needs.preflight.outputs.source_has_linux == 'true' }}
           HAS_LINUX_RPM: ${{ (needs.linux.result == 'success' && needs.linux-rpm-sign.result == 'success' && needs.linux-rpm-sign.outputs.signed == 'true') || needs.preflight.outputs.source_has_linux_rpm == 'true' }}
           HAS_LINUX_ARM64: ${{ needs.linux-arm64-sign.result == 'success' || needs.preflight.outputs.source_has_linux_arm64 == 'true' }}
+          HAS_LINUX_ARM64_FLATPAK: ${{ (needs.linux-arm64-sign.result == 'success' && needs.linux-arm64-flatpak.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_linux_arm64 == 'true' && needs.preflight.outputs.source_has_linux_arm64_flatpak == 'true') }}
           HAS_WINDOWS: ${{ needs.windows.result == 'success' || needs.preflight.outputs.source_has_windows == 'true' }}
           HAS_WINDOWS_UPDATE: ${{ (needs.windows.result == 'success' && needs.windows-sign.result == 'success') || needs.preflight.outputs.source_has_windows == 'true' }}
         run: |
@@ -1618,6 +1725,7 @@ jobs:
           [ "$HAS_LINUX" != true ] || fetch linux "dist/$VERSION/linux" 1
           [ "$HAS_LINUX_UPDATE" != true ] || fetch linux-update "dist/$VERSION/linux" 1
           [ "$HAS_LINUX_ARM64" != true ] || fetch linux-arm64-signed "dist/$VERSION/linux-arm64" 1
+          [ "$HAS_LINUX_ARM64_FLATPAK" != true ] || fetch linux-arm64-flatpak "$RUNNER_TEMP/linux-arm64-flatpak" 1
           [ "$HAS_LINUX_RPM" != true ] || fetch linux-rpm "$RUNNER_TEMP/linux-rpm" 0
           if [ "$HAS_WINDOWS" = true ]; then
             for w in windows-release-x64 windows-release-arm64 windows-release-source; do
@@ -1634,7 +1742,7 @@ jobs:
             if [ "$name" = linux-rpm ]; then
               if [ "$rc" = 0 ]; then
                 rpm_status=success
-                cp -af "$dl/out/$name/." "$dest/"
+                cp -alf "$dl/out/$name/." "$dest/" 2>/dev/null || cp -af "$dl/out/$name/." "$dest/"
               else
                 rpm_status=failure
               fi
@@ -1643,7 +1751,7 @@ jobs:
               cat "$dl/$name.log"
               failed=1
             elif [ "$rc" = 0 ]; then
-              cp -af "$dl/out/$name/." "$dest/"
+              cp -alf "$dl/out/$name/." "$dest/" 2>/dev/null || cp -af "$dl/out/$name/." "$dest/"
             fi
           done
           echo "linux_rpm_outcome=$rpm_status" >> "$GITHUB_OUTPUT"
@@ -1720,6 +1828,27 @@ jobs:
       - name: gpg, to check a carried rpm repository's signature
         continue-on-error: true
         run: command -v gpg >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gnupg; }
+      - name: Merge Linux arm64 Flatpak bundle
+        if: needs.linux-arm64-sign.result == 'success' || needs.preflight.outputs.source_has_linux_arm64 == 'true'
+        run: |
+          set -euo pipefail
+          arm_dir="dist/$VERSION/linux-arm64"
+          fp_dir="$RUNNER_TEMP/linux-arm64-flatpak"
+          if [ -d "$fp_dir" ]; then
+            for f in "$fp_dir"/Ardia-"$VERSION"-linux-arm64.flatpak "$fp_dir"/Ardia-"$VERSION"-linux-arm64.flatpak.sha256; do
+              [ -f "$f" ] && { cp -lf "$f" "$arm_dir/" 2>/dev/null || cp -f "$f" "$arm_dir/"; }
+            done
+            if [ -f "$fp_dir/flatpak-provenance.txt" ]; then
+              grep -v '^flatpak deferred:' "$arm_dir/provenance.txt" >"$arm_dir/provenance.tmp" || true
+              cat "$fp_dir/flatpak-provenance.txt" >>"$arm_dir/provenance.tmp"
+              mv "$arm_dir/provenance.tmp" "$arm_dir/provenance.txt"
+            fi
+          fi
+          if grep -q '^flatpak deferred:' "$arm_dir/provenance.txt"; then
+            grep -v '^flatpak deferred:' "$arm_dir/provenance.txt" >"$arm_dir/provenance.tmp" || true
+            echo "flatpak dropped: linux-arm64-flatpak did not finish" >>"$arm_dir/provenance.tmp"
+            mv "$arm_dir/provenance.tmp" "$arm_dir/provenance.txt"
+          fi
       - name: Linux arm64 assets complete
         if: needs.linux-arm64-sign.result == 'success' || needs.preflight.outputs.source_has_linux_arm64 == 'true'
         run: scripts/linux/release-assets.sh "dist/$VERSION/linux-arm64" "$VERSION" --cpu arm64 >/dev/null
@@ -1797,7 +1926,7 @@ jobs:
           if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
           .claude/skills/release/scripts/publish.sh "${args[@]}"
       - name: Check Intel release artifacts
-        if: ${{ (needs.intel-build.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel == 'true') }}
+        if: ${{ (needs.intel-sign-package.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel == 'true') }}
         env:
           PROMOTED: ${{ needs.preflight.outputs.promoted }}
           PORT_SHA: ${{ needs.preflight.outputs.port_sha }}
@@ -1816,7 +1945,7 @@ jobs:
           done
       - id: publish-intel
         name: Publish the Intel app
-        if: ${{ (needs.intel-build.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel == 'true') }}
+        if: ${{ (needs.intel-sign-package.result == 'success' && needs.intel-launch.result == 'success') || (needs.preflight.outputs.promoted == 'true' && needs.preflight.outputs.source_has_intel == 'true') }}
         env:
           ARDIA_ARCH: x86_64
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -1842,6 +1971,20 @@ jobs:
           else
             echo "- Intel Mac publication incomplete. Apple Silicon publication succeeded." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  site-downloads:
+    needs: [preflight, windows, linux, publish]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.publish.outputs.primary_outcome == 'success' && (needs.windows.result == 'success' || needs.preflight.outputs.source_has_windows == 'true' || needs.linux.result == 'success' || needs.preflight.outputs.source_has_linux == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Refresh the published downloads from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run deploy.yml --ref main -f service=site
 
   arch:
     needs: [preflight, linux, linux-sign, publish]

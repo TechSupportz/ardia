@@ -2,6 +2,7 @@
 mod common;
 
 mod apply_closes;
+mod apply_moves;
 mod capture_target;
 mod content_blocker;
 mod coordinator;
@@ -9,6 +10,8 @@ mod download_watch;
 mod drain;
 mod drain_store_stuck;
 mod engine_bridge_visibility;
+mod engine_made_windows;
+mod extension_groups;
 mod fixed_bugs_app_props;
 mod hardening;
 mod history_downloads;

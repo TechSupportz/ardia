@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "ardia/desktop/ac_desktop_memory_policy.h"
 #include "ardia/linux/ac_linux_app_launch_policy.h"
 #include "ardia/linux/ac_linux_cast_core.h"
 #include "ardia/linux/ac_linux_hand_off_launch.h"
@@ -37,6 +38,7 @@ constexpr char kV8HighPriorityFeatures[] =
     "V8ConcurrentSparkplug,V8ConcurrentSparkplugHighPriorityThreads,"
     "V8ConcurrentMaglevHighPriorityThreads,"
     "V8ConcurrentMarkingHighPriorityThreads";
+constexpr char kCanvasDeferredFlushFeature[] = "Canvas2dDeferredFlush";
 constexpr char kProfileDiskCacheBytes[] = "536870912";
 constexpr size_t kVersionLimit = 64;
 
@@ -533,10 +535,18 @@ void InitializeLinuxLaunchConfig() {
     }
   }
   MergeLinuxFeatures(command, kEnableFeaturesSwitch, kV8HighPriorityFeatures);
+  MergeLinuxFeaturesUnlessListed(command, kEnableFeaturesSwitch,
+                                 kCanvasDeferredFlushFeature,
+                                 kDisableFeaturesSwitch);
   MergeLinuxFeatures(command, kDisableFeaturesSwitch, kApprovalDebuggingFeature);
   MergeLinuxFeaturesUnlessListed(command, kDisableFeaturesSwitch,
                                  kFrozenTabMemoryPollFeature,
                                  kEnableFeaturesSwitch);
+  ardia::desktop_memory::Apply(
+      command, [](base::CommandLine* line, std::string_view features) {
+        MergeLinuxFeaturesUnlessListed(line, kDisableFeaturesSwitch, features,
+                                       kEnableFeaturesSwitch);
+      });
   if (!command->HasSwitch(switches::kDiskCacheSize)) {
     command->AppendSwitchASCII(switches::kDiskCacheSize,
                                kProfileDiskCacheBytes);

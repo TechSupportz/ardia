@@ -118,6 +118,8 @@ if (is_mac) {
   ardia_sources += [
     "ac_external_apps.h",
     "ac_external_apps.mm",
+    "ac_memory_mac.cc",
+    "ac_memory_mac.h",
     "ac_reauth.cc",
     "pip/ac_pip_glass_controls_mac.h",
     "pip/ac_pip_glass_controls_mac.mm",
@@ -171,6 +173,8 @@ if (!is_win) {
     "ac_local_storage.cc",
     "ac_passwords_page.cc",
     "ac_registrable_domains.cc",
+    "ac_sync_owner.cc",
+    "ac_web_apps.cc",
   ]
 }
 
@@ -238,6 +242,7 @@ source_set("ardia") {
     "//chrome/browser/ui/tabs:tab_strip",
     "//chrome/browser/ui/views/overlay",
     "//chrome/browser/ui/zoom",
+    "//chrome/browser/web_applications",
     "//chrome/common",
     "//chrome/common/extensions/api",
     "//components/autofill/core/browser",
@@ -316,6 +321,16 @@ source_set("ardia") {
   }
 
   if (is_mac) {
+    deps += [
+      "//ardia/core/mojom",
+      "//chrome/browser/webdata_services",
+      "//components/webdata/common",
+      "//components/webdata_services",
+      "//ipc",
+      "//mojo/public/cpp/bindings",
+      "//sql",
+    ]
+
     frameworks = [ "QuartzCore.framework" ]
 
     frameworks += [

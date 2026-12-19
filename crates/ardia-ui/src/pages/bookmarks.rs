@@ -2,6 +2,7 @@ pub mod edits;
 pub mod model;
 pub mod open;
 
+use crate::primitives::tokens::typography::TextRole;
 use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -14,8 +15,8 @@ use ardia_state::omnibox::url::resolve_input;
 use ardia_state::{BookmarkId, ProfileId, TabId, WindowId};
 use ardia_theme::tokens::{radius, space};
 use gpui::{
-    AnyElement, App, ElementId, Entity, FocusHandle, FontWeight, Hsla, MouseButton, Pixels, Point,
-    SharedString, Window, div, prelude::*,
+    AnyElement, App, ElementId, Entity, FocusHandle, MouseButton, Pixels, Point, SharedString,
+    Window, div, prelude::*,
 };
 
 use self::edits::RemovedBookmarks;
@@ -30,33 +31,13 @@ use crate::msg::Emit;
 use crate::primitives::controls::{ButtonKind, IconButton, PushButton};
 use crate::primitives::cover_probe::CoverProbe;
 use crate::primitives::favicon::render_favicon;
-use crate::primitives::icons::{Icon, icon};
+use crate::primitives::icons::Icon;
+use crate::primitives::list;
 use crate::primitives::text_input::TextInput;
 use crate::primitives::virtual_list::{self, VirtualItem, virtual_list};
 use crate::window::chrome::Chrome;
 
-pub const PAGE_TOOLBAR_HEIGHT: f32 = 64.0;
-pub const PAGE_TOOLBAR_PAD: f32 = space::XXXL;
-pub const PAGE_SIDE_WIDTH: f32 = 200.0;
-pub const SEARCH_MAX_WIDTH: f32 = 480.0;
 pub const MENU_WIDTH: f32 = 240.0;
-const ROW_SELECTED_DARK: f32 = 0x59 as f32 / 255.0;
-const ROW_SELECTED_LIGHT: f32 = 0x33 as f32 / 255.0;
-const DROP_TARGET_ALPHA: f32 = 0x40 as f32 / 255.0;
-const SELECTED_CHEVRON: f32 = 0xCC as f32 / 255.0;
-
-pub fn row_selected(p: &Palette) -> Hsla {
-    p.form_accent.opacity(if p.dark {
-        ROW_SELECTED_DARK
-    } else {
-        ROW_SELECTED_LIGHT
-    })
-}
-
-pub fn drop_target(p: &Palette) -> Hsla {
-    p.form_accent.opacity(DROP_TARGET_ALPHA)
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuKind {
     Organize,
@@ -276,9 +257,9 @@ impl Render for BookmarkDrag {
             .h(px(model::ROW))
             .px(px(space::ML))
             .gap(px(space::ML))
-            .rounded(px(radius::tile()))
-            .bg(row_selected(&p))
-            .opacity(model::DRAG_OPACITY)
+            .rounded(px(radius::control()))
+            .bg(p.row_selected)
+            .opacity(ardia_theme::tokens::opacity::NEAR_OPAQUE)
             .flex()
             .items_center()
             .child(glyph)
@@ -353,7 +334,7 @@ impl PageCtx {
         self.ui.update(cx, |_, cx| {
             cx.spawn(async move |ui, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(model::UNDO_VISIBLE_MS))
+                    .timer(Duration::from_millis(model::UNDO_TIMEOUT_MS))
                     .await;
                 let _ = ui.update(cx, |ui, cx| {
                     if ui.undo.as_ref().is_some_and(|u| u.generation == generation) {
@@ -591,14 +572,6 @@ impl PageCtx {
     }
 }
 
-fn bookmark_profile(profile: &ProfileId) -> ProfileId {
-    if profile.is_incognito() {
-        profile.incognito_original()
-    } else {
-        profile.clone()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct RowData {
     id: BookmarkId,
@@ -674,7 +647,7 @@ pub struct BookmarksPage {
 
 impl BookmarksPage {
     pub fn new(c: &Chrome, tab: &ardia_state::tabs::Tab, initial_query: &str) -> Self {
-        let profile = bookmark_profile(&tab.profile_id);
+        let profile = tab.profile_id.suggestion_source();
         BookmarksPage {
             tab: tab.id.clone(),
             window: tab.window_id.clone(),
@@ -882,51 +855,12 @@ fn header(
             )
             .into_any_element()
     };
-    div()
-        .flex_none()
-        .h(px(PAGE_TOOLBAR_HEIGHT))
-        .px(px(PAGE_TOOLBAR_PAD))
-        .flex()
-        .items_center()
-        .gap(px(space::XL))
-        .child(
-            div()
-                .w(px(PAGE_SIDE_WIDTH))
-                .flex_none()
-                .text_size(px(crate::primitives::tokens::type_size::display()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child(crate::i18n::t("Bookmarks")),
-        )
-        .child(
-            div().flex_1().flex().justify_center().child(
-                div()
-                    .w_full()
-                    .max_w(px(SEARCH_MAX_WIDTH))
-                    .h(px(30.))
-                    .px(px(space::ML))
-                    .rounded(px(radius::tile()))
-                    .bg(p.field)
-                    .border(px(0.5))
-                    .border_color(p.field_border)
-                    .flex()
-                    .items_center()
-                    .gap(px(space::M))
-                    .child(icon(Icon::Search, 12., p.text_tertiary))
-                    .child(div().flex_1().min_w_0().child(search.clone())),
-            ),
-        )
-        .child(
-            div()
-                .w(px(PAGE_SIDE_WIDTH))
-                .flex_none()
-                .flex()
-                .justify_end()
-                .items_center()
-                .gap(px(space::M))
-                .child(actions),
-        )
-        .into_any_element()
+    super::shell::page_header(
+        "Bookmarks",
+        Some(crate::primitives::controls::search_field_box(search, &p)),
+        Some(actions),
+        &p,
+    )
 }
 
 fn folder_tree(
@@ -970,7 +904,7 @@ fn folder_tree(
                     div()
                         .flex_none()
                         .rounded(px(radius::control()))
-                        .when(highlighted, |this| this.bg(drop_target(&p)))
+                        .when(highlighted, |this| this.bg(list::drop_target_fill(&p)))
                         .child(tree_row(
                             ctx.host.as_ref(),
                             ("bookmarks-tree-row", index),
@@ -1013,86 +947,81 @@ pub fn tree_row(
 ) -> AnyElement {
     let p = *p;
     let id: ElementId = id.into();
-    let chevron_ink = if selected {
-        gpui::white().opacity(SELECTED_CHEVRON)
-    } else {
-        p.text_secondary
-    };
-    div()
-        .id(id.clone())
-        .h(px(height))
-        .rounded(px(radius::control()))
-        .flex()
-        .items_center()
-        .pl(px(space::XS + row.depth as f32 * model::TREE_INDENT))
-        .pr(px(space::M))
-        .cursor_pointer()
-        .when(selected, |this| this.bg(p.form_accent))
-        .when(!selected, |this| {
-            this.hover(move |style| style.bg(p.row_hover))
-        })
+    let selector = format!("bookmarks-folder:{}", row.title);
+    crate::primitives::list::ListRow::new(id.clone(), &p)
+        .label(row.title.clone())
+        .selected(selected)
+        .height(height)
         .on_click(move |_, window, cx| on_select(window, cx))
+        .debug_selector(move || selector)
+        .cursor_pointer()
         .child(
             div()
-                .id(ElementId::NamedChild(Arc::new(id), "chevron".into()))
-                .w(px(model::TREE_CHEVRON_BOX))
-                .h(px(height))
                 .flex_none()
                 .flex()
                 .items_center()
-                .justify_center()
-                .when(row.has_children, |this| {
-                    this.on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_toggle(window, cx);
-                    })
-                    .child(crate::bookmarks_bar::sf_semibold(
-                        host,
-                        if expanded {
-                            "chevron.down"
-                        } else {
-                            "chevron.right"
-                        },
-                        model::TREE_CHEVRON,
-                        model::TREE_CHEVRON_BOX,
-                        chevron_ink,
-                    ))
-                }),
-        )
-        .child(
-            div()
-                .size(px(model::TREE_FOLDER_BOX))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(crate::bookmarks_bar::sf(
-                    host,
-                    "folder",
-                    model::TREE_FOLDER_ICON,
-                    model::TREE_FOLDER_BOX,
-                    if selected { p.on_accent } else { p.icon },
-                )),
+                .ml(px(row.depth as f32 * model::TREE_INDENT))
+                .child(
+                    div()
+                        .id(ElementId::NamedChild(Arc::new(id), "chevron".into()))
+                        .w(px(model::TREE_CHEVRON_BOX))
+                        .h(px(height))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(row.has_children, |this| {
+                            this.on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_toggle(window, cx);
+                            })
+                            .child(crate::bookmarks_bar::sf_semibold(
+                                host,
+                                if expanded {
+                                    "chevron.down"
+                                } else {
+                                    "chevron.right"
+                                },
+                                model::TREE_CHEVRON,
+                                model::TREE_CHEVRON_BOX,
+                                p.text_secondary,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .size(px(model::TREE_FOLDER_BOX))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(crate::bookmarks_bar::sf(
+                            host,
+                            "folder",
+                            model::TREE_FOLDER_ICON,
+                            model::TREE_FOLDER_BOX,
+                            p.icon,
+                        )),
+                ),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .ml(px(space::S))
                 .truncate()
                 .text_size(px(crate::primitives::tokens::type_size::body()))
-                .text_color(if selected { p.on_accent } else { p.text })
+                .text_color(p.text)
                 .child(SharedString::from(row.title.clone())),
         )
         .into_any_element()
 }
 
-fn aims_drops(
-    row: gpui::Stateful<gpui::Div>,
+fn aims_drops<Row: InteractiveElement>(
+    row: Row,
     ctx: &PageCtx,
     target: Target,
     probe: &CoverProbe,
-) -> gpui::Stateful<gpui::Div> {
+) -> Row {
     let (mover, aim, moving_probe) = (ctx.clone(), target.clone(), probe.clone());
     let (lander, landing_probe) = (ctx.clone(), probe.clone());
     row.on_drag_move::<BookmarkDrag>(move |event, window, cx| {
@@ -1251,20 +1180,29 @@ fn list_card(
             } else {
                 ("bookmark", "This folder is empty")
             };
-            empty_state(ctx.host.as_ref(), glyph, text, &p)
+            crate::primitives::list::empty_state_with(
+                crate::bookmarks_bar::sf(
+                    ctx.host.as_ref(),
+                    glyph,
+                    crate::primitives::tokens::empty_state::ICON,
+                    crate::primitives::tokens::empty_state::ICON_BOX,
+                    p.text_tertiary,
+                ),
+                text,
+                None,
+                &p,
+            )
+            .size_full()
+            .into_any_element()
         }
         Some(tree) => rows_view(ctx, tree, &view),
     };
-    div()
+    crate::primitives::list::group_box(&p)
         .flex_1()
         .min_w_0()
         .h_full()
         .flex()
         .flex_col()
-        .rounded(px(radius::panel()))
-        .bg(p.group_box)
-        .border(px(0.5))
-        .border_color(p.group_stroke)
         .overflow_hidden()
         .child(
             div()
@@ -1275,52 +1213,18 @@ fn list_card(
                 .items_center()
                 .gap(px(space::M))
                 .child(
-                    div()
+                    TextRole::Label
+                        .apply(div())
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(crate::primitives::tokens::type_size::body()))
-                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
                         .child(title),
                 )
                 .children(open_all),
         )
-        .child(div().flex_none().h(px(1.)).bg(p.divider))
+        .child(crate::primitives::shapes::Divider::horizontal(&p).thick())
         .child(div().flex_1().min_h_0().child(body))
-        .into_any_element()
-}
-
-fn empty_state(host: &dyn UiHost, glyph: &str, title: &'static str, p: &Palette) -> AnyElement {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(space::M))
-        .pb(px(80.))
-        .child(
-            div()
-                .size(px(40.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(crate::bookmarks_bar::sf(
-                    host,
-                    glyph,
-                    30.,
-                    40.,
-                    p.text_tertiary,
-                )),
-        )
-        .child(
-            div()
-                .text_size(px(crate::primitives::tokens::type_size::title()))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_secondary)
-                .child(title),
-        )
         .into_any_element()
 }
 
@@ -1436,13 +1340,6 @@ fn bookmark_row(
         index: row.index,
         folder: row.folder,
     };
-    let fill = if row.selected {
-        Some(row_selected(&p))
-    } else if row.highlighted {
-        Some(drop_target(&p))
-    } else {
-        None
-    };
     let click = ctx.clone();
     let middle = ctx.clone();
     let right = ctx.clone();
@@ -1459,30 +1356,24 @@ fn bookmark_row(
             .left(px(space::M))
             .right(px(space::M))
             .h(px(model::DROP_LINE))
-            .rounded(px(model::DROP_LINE / 2.))
+            .rounded(px(ardia_theme::tokens::capsule(model::DROP_LINE)))
             .bg(p.form_accent)
             .when(top, |this| this.top(px(-model::DROP_LINE / 2.)))
             .when(!top, |this| this.bottom(px(-model::DROP_LINE / 2.)))
     };
-    div()
-        .id(("bookmark-row", row.index))
+    list::ListRow::new(("bookmark-row", row.index), &p)
+        .label(row.title.clone())
+        .selected(selected)
+        .drop_target(row.highlighted)
+        .density(list::ListRowDensity::Option)
+        .padding(space::ML, list::option_row::PAD_Y)
+        .height(model::ROW)
+        .flex_none()
         .debug_selector({
             let title = row.title.clone();
             move || format!("bookmark-row:{title}")
         })
         .group(group.clone())
-        .relative()
-        .flex_none()
-        .h(px(model::ROW))
-        .rounded(px(radius::tile()))
-        .flex()
-        .items_center()
-        .px(px(space::ML))
-        .gap(px(space::ML))
-        .when_some(fill, |this, fill| this.bg(fill))
-        .when(fill.is_none(), |this| {
-            this.hover(move |style| style.bg(p.row_hover))
-        })
         .on_click(move |event, window, cx| {
             let target = format!("bookmark-row:{}", id.as_str());
             if crate::click_chain::click(&target, event, window) >= 2 {
@@ -1540,7 +1431,8 @@ fn bookmark_row(
                 .group_hover(group, |style| style.opacity(1.))
                 .child(
                     IconButton::new(("bookmark-more", row.index), Icon::Ellipsis, &p)
-                        .symbol(ctx.host.clone(), "ellipsis")
+                        .size(ardia_theme::tokens::icon_button::L)
+                        .glyph(crate::primitives::controls::ROW_GLYPH)
                         .tooltip("More actions", &p)
                         .on_click(move |_, window, cx| {
                             let at = window.mouse_position();
@@ -1642,34 +1534,23 @@ fn undo_toast(ctx: &PageCtx, count: usize) -> AnyElement {
         .flex()
         .justify_center()
         .child(
-            div()
-                .id("bookmarks-undo")
-                .debug_selector(|| "bookmarks-undo".into())
-                .max_w(px(420.))
-                .px(px(space::XL))
-                .py(px(space::ML))
-                .rounded(px(radius::panel()))
-                .bg(p.toast_fill)
-                .border(px(0.5))
-                .border_color(p.popover_border)
-                .flex()
-                .items_center()
-                .gap(px(space::ML))
-                .child(
-                    div()
-                        .text_size(px(crate::primitives::tokens::type_size::body()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .child(format!("{} deleted", model::plural(count, "item"))),
-                )
-                .child(
+            crate::primitives::toasts::toast_card(
+                &p,
+                format!("{} deleted", model::plural(count, "item")),
+                None,
+                None,
+                None,
+                vec![
                     div()
                         .debug_selector(|| "bookmarks-undo-action".into())
                         .child(
                             PushButton::new("bookmarks-undo-action", "Undo", &p)
                                 .on_click(move |_, _, cx| undo.undo(cx)),
-                        ),
-                ),
+                        )
+                        .into_any_element(),
+                ],
+            )
+            .debug_selector(|| "bookmarks-undo".into()),
         )
         .into_any_element()
 }

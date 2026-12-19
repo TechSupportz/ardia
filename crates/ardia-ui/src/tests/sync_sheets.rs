@@ -6,6 +6,7 @@ use gpui::{
     VisualTestContext, WindowHandle, px, size,
 };
 
+use super::support::{OpenWindow, settings_window};
 use crate::host_data::{SyncDevice, SyncStatus, SyncedProfile};
 use crate::mock::{HostCall, MockUiHost};
 use crate::msg::Msg;
@@ -14,7 +15,7 @@ use crate::sync_api::{
     DeviceKind, FolderInfo, PhraseProblem, RemoteProfile, SyncAction, SyncAnswer, SyncEngineView,
     SyncState, SyncedDevice,
 };
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
+use crate::{UiHost, bind_global_keybindings};
 
 fn open(cx: &mut TestAppContext, host: &Arc<MockUiHost>) -> WindowHandle<SettingsWindowView> {
     host.open_window(WindowKind::Main, Some("https://example.com"));
@@ -27,25 +28,19 @@ fn open_settings(
 ) -> WindowHandle<SettingsWindowView> {
     cx.update(bind_global_keybindings);
     let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
+    let handle = settings_window(cx, shared);
     cx.run_until_parked();
     handle
 }
 
 fn run(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>, command: &str) {
-    handle
-        .update(cx, |view, window, cx| {
-            view.handle(
-                Msg::Command(SharedString::from(format!("settings:sync:{command}"))),
-                window,
-                cx,
-            )
-        })
-        .expect("open");
+    handle.with_view(cx, |view, window, cx| {
+        view.handle(
+            Msg::Command(SharedString::from(format!("settings:sync:{command}"))),
+            window,
+            cx,
+        )
+    });
     cx.run_until_parked();
 }
 
@@ -53,9 +48,7 @@ fn sheet(
     cx: &mut TestAppContext,
     handle: WindowHandle<SettingsWindowView>,
 ) -> Option<&'static str> {
-    handle
-        .read_with(cx, |view, _| view.sync.sheet_name())
-        .expect("open")
+    handle.read_view(cx, |view, _| view.sync.sheet_name())
 }
 
 fn shown(
@@ -112,6 +105,12 @@ fn turning_on_shows_the_recovery_kit(cx: &mut TestAppContext) {
     );
     assert!(shown(cx, handle, "sync-kit-preview"));
     assert!(shown(cx, handle, "sync-kit-warning"));
+    host.queue_sync_answer(SyncAnswer::Flag(false));
+    run(cx, handle, "menu:kitCopy");
+    assert!(shown(cx, handle, "sync-kit-error"));
+    host.queue_sync_answer(SyncAnswer::Flag(true));
+    run(cx, handle, "menu:kitCopy");
+    assert!(!shown(cx, handle, "sync-kit-error"));
     host.queue_sync_answer(SyncAnswer::Path(Some(
         "/Users/me/Desktop/Ardia Recovery Kit.pdf".into(),
     )));
@@ -154,20 +153,17 @@ fn the_phrase_sheet_counts_words_and_shows_errors(cx: &mut TestAppContext) {
     assert!(shown(cx, handle, "sync-phrase-folder"));
     assert!(shown(cx, handle, "sync-phrase-change"));
     let input: Entity<crate::primitives::text_input::TextInput> = handle
-        .read_with(cx, |view, _| view.sync.phrase_input.clone())
-        .expect("open")
+        .read_view(cx, |view, _| view.sync.phrase_input.clone())
         .expect("input");
     let words = ["abandon"; 24].join(" ");
     cx.update(|cx| input.update(cx, |input, cx| input.set_text(words.clone(), false, cx)));
     cx.run_until_parked();
     host.queue_sync_answer(SyncAnswer::Phrase(Err(PhraseProblem::Checksum)));
     run(cx, handle, "phraseConnect");
-    let error = handle
-        .read_with(cx, |view, _| match &view.sync.sheet {
-            Some(crate::settings::sync_sheets::SyncSheet::Phrase { error, .. }) => error.clone(),
-            _ => None,
-        })
-        .expect("open");
+    let error = handle.read_view(cx, |view, _| match &view.sync.sheet {
+        Some(crate::settings::sync_sheets::SyncSheet::Phrase { error, .. }) => error.clone(),
+        _ => None,
+    });
     assert_eq!(
         error.as_deref(),
         Some("This recovery phrase is not valid. Please check for typos.")
@@ -495,8 +491,7 @@ fn locked_on(legacy: &str, folder_info: Option<FolderInfo>) -> SyncStatus {
 
 fn type_words(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>) -> String {
     let input: Entity<crate::primitives::text_input::TextInput> = handle
-        .read_with(cx, |view, _| view.sync.phrase_input.clone())
-        .expect("open")
+        .read_view(cx, |view, _| view.sync.phrase_input.clone())
         .expect("input");
     let words = ["abandon"; 24].join(" ");
     cx.update(|cx| input.update(cx, |input, cx| input.set_text(words.clone(), false, cx)));
@@ -508,12 +503,10 @@ fn phrase_error(
     cx: &mut TestAppContext,
     handle: WindowHandle<SettingsWindowView>,
 ) -> Option<String> {
-    handle
-        .read_with(cx, |view, _| match &view.sync.sheet {
-            Some(crate::settings::sync_sheets::SyncSheet::Phrase { error, .. }) => error.clone(),
-            _ => None,
-        })
-        .expect("open")
+    handle.read_view(cx, |view, _| match &view.sync.sheet {
+        Some(crate::settings::sync_sheets::SyncSheet::Phrase { error, .. }) => error.clone(),
+        _ => None,
+    })
 }
 
 #[gpui::test]
@@ -578,14 +571,12 @@ fn a_locked_sheet_submits_to_the_saved_folder_over_stale_cached_folder_info(
     ));
     cx.run_until_parked();
     run(cx, handle, "lockedPhrase");
-    let shown_folder = handle
-        .read_with(cx, |view, _| match &view.sync.sheet {
-            Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, .. }) => {
-                folder.as_ref().map(|info| info.path.clone())
-            }
-            _ => None,
-        })
-        .expect("open");
+    let shown_folder = handle.read_view(cx, |view, _| match &view.sync.sheet {
+        Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, .. }) => {
+            folder.as_ref().map(|info| info.path.clone())
+        }
+        _ => None,
+    });
     assert_eq!(shown_folder.as_deref(), Some(legacy));
     assert!(!shown(cx, handle, "sync-phrase-no-saved-folder"));
     type_words(cx, handle);
@@ -620,15 +611,12 @@ fn a_locked_sheet_without_a_saved_folder_says_so_even_with_a_default_folder(
     assert_eq!(sheet(cx, handle), Some("phrase"));
     assert!(shown(cx, handle, "sync-phrase-folder"));
     assert!(shown(cx, handle, "sync-phrase-no-saved-folder"));
-    let placeholder = handle
-        .read_with(cx, |view, _| match &view.sync.sheet {
-            Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, change, .. }) => {
-                (folder.is_none())
-                    .then(|| crate::settings::sync_sheets::phrase_folder_placeholder(*change))
-            }
-            _ => None,
-        })
-        .expect("open");
+    let placeholder = handle.read_view(cx, |view, _| match &view.sync.sheet {
+        Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, change, .. }) => (folder
+            .is_none())
+        .then(|| crate::settings::sync_sheets::phrase_folder_placeholder(*change)),
+        _ => None,
+    });
     assert_eq!(
         placeholder,
         Some(crate::settings::sync_sheets::NO_SAVED_FOLDER_LABEL)
@@ -654,14 +642,12 @@ fn a_locked_sheet_opened_before_the_folder_lookup_answers_uses_the_saved_folder(
     cx.run_until_parked();
     run(cx, handle, "lockedPhrase");
     assert_eq!(sheet(cx, handle), Some("phrase"));
-    let folder = handle
-        .read_with(cx, |view, _| match &view.sync.sheet {
-            Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, .. }) => {
-                folder.as_ref().map(|info| info.path.clone())
-            }
-            _ => None,
-        })
-        .expect("open");
+    let folder = handle.read_view(cx, |view, _| match &view.sync.sheet {
+        Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, .. }) => {
+            folder.as_ref().map(|info| info.path.clone())
+        }
+        _ => None,
+    });
     assert_eq!(folder.as_deref(), Some(legacy));
     type_words(cx, handle);
     host.queue_sync_answer(SyncAnswer::Phrase(Ok(())));
@@ -704,9 +690,7 @@ fn a_missing_folder_offers_recreate_and_reports_what_it_found(cx: &mut TestAppCo
             .iter()
             .any(|a| matches!(a, SyncAction::RecreateFolder))
     );
-    let said = handle
-        .read_with(cx, |view, _| view.sync.recreated.clone())
-        .expect("open");
+    let said = handle.read_view(cx, |view, _| view.sync.recreated.clone());
     assert_eq!(
         said,
         Some((
@@ -742,14 +726,12 @@ fn phrase_folder(
     cx: &mut TestAppContext,
     handle: WindowHandle<SettingsWindowView>,
 ) -> Option<String> {
-    handle
-        .read_with(cx, |view, _| match view.sync.sheet.as_ref() {
-            Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, .. }) => {
-                folder.as_ref().map(|info| info.path.clone())
-            }
-            _ => None,
-        })
-        .expect("open")
+    handle.read_view(cx, |view, _| match view.sync.sheet.as_ref() {
+        Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, .. }) => {
+            folder.as_ref().map(|info| info.path.clone())
+        }
+        _ => None,
+    })
 }
 
 #[gpui::test]
@@ -856,11 +838,13 @@ fn send_tab_and_your_devices_menus_read_like_the_old_ones() {
         id: "P".into(),
         name: "Mantra’s iPhone".into(),
         kind: DeviceKind::Phone,
+        os: None,
     };
     let mac = SendTarget {
         id: "M".into(),
         name: "Studio".into(),
         kind: DeviceKind::Mac,
+        os: None,
     };
     assert!(send_tab_entry(&tab, &[]).is_none());
     let one = send_tab_entry(&tab, std::slice::from_ref(&phone)).expect("one");
@@ -882,6 +866,7 @@ fn send_tab_and_your_devices_menus_read_like_the_old_ones() {
             url: "https://a.com".into(),
             title: String::new(),
         }],
+        os: None,
     }];
     let menu = titles(&overflow_menu_with(&state, &window, &devices));
     let at = menu
@@ -899,12 +884,61 @@ fn send_tab_and_your_devices_menus_read_like_the_old_ones() {
             url: "https://b.com".into(),
             title: "B".into(),
         }],
+        os: None,
     });
     assert!(
         titles(&overflow_menu_with(&state, &window, &two))
             .iter()
             .any(|t| t == "Your Devices")
     );
+    let synced = |name: &str, kind: DeviceKind, os: &str| {
+        let only = [RemoteTabs {
+            device_id: "X".into(),
+            name: name.into(),
+            kind,
+            tabs: two[0].tabs.clone(),
+            os: Some(os.into()),
+        }];
+        match crate::popovers::context_menu::find(
+            &overflow_menu_with(&state, &window, &only),
+            &[&format!(
+                "Your {} Tabs",
+                crate::sync_api::device_label_for(kind, name, Some(os))
+            )],
+        ) {
+            Some(MenuEntry::Submenu(sub)) => (sub.title.to_string(), sub.icon),
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+    use crate::primitives::icons::Icon;
+    assert_eq!(
+        synced("Ann’s Desktop", DeviceKind::Mac, "Windows 11"),
+        (
+            "Your Ann’s Desktop Tabs".into(),
+            Some(Icon::DesktopComputer)
+        )
+    );
+    assert_eq!(
+        synced("ThinkPad", DeviceKind::Mac, "Linux 6.8"),
+        ("Your ThinkPad Tabs".into(), Some(Icon::Laptop))
+    );
+    assert_eq!(
+        synced("Pixel 9", DeviceKind::Phone, "Android 15"),
+        ("Your Android Tabs".into(), Some(Icon::Iphone))
+    );
+    let pc = SendTarget {
+        id: "W".into(),
+        name: "Office PC".into(),
+        kind: DeviceKind::Mac,
+        os: Some("Windows 11".into()),
+    };
+    match send_tab_entry(&tab, &[pc]) {
+        Some(MenuEntry::Item(item)) => {
+            assert_eq!(item.title.as_ref(), "Send to Office PC");
+            assert_eq!(item.icon, Some(Icon::DesktopComputer));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[gpui::test]

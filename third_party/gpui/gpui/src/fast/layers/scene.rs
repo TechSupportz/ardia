@@ -597,7 +597,17 @@ pub(crate) fn translate_operation(
             region.content_mask = translate_bounds(region.content_mask, delta);
             PaintOperation::VisualEffect(region)
         }
-        PaintOperation::StartGroup(alpha) => PaintOperation::StartGroup(*alpha),
+        PaintOperation::StartGroup(style) => {
+            let mut style = *style;
+            if let Some(blur) = &mut style.blur {
+                blur.bounds = translate_bounds(blur.bounds, delta);
+            }
+            if let Some(surface) = &mut style.surface {
+                surface.bounds = translate_bounds(surface.bounds, delta);
+                surface.content_mask = translate_bounds(surface.content_mask, delta);
+            }
+            PaintOperation::StartGroup(style)
+        }
         PaintOperation::StartWarpedGroup(alpha, warp) => {
             let mut warp = (**warp).clone();
             warp.stage_bounds = translate_bounds(warp.stage_bounds, delta);
@@ -615,7 +625,38 @@ pub(crate) fn insert_effect(
     match translate_operation(operation, delta) {
         PaintOperation::LiquidGlass(region) => scene.insert_liquid_glass(region),
         PaintOperation::VisualEffect(region) => scene.insert_visual_effect(region),
-        PaintOperation::StartGroup(alpha) => scene.push_group(alpha),
+        PaintOperation::StartGroup(style) => scene.push_styled_group(style),
+        PaintOperation::StartWarpedGroup(alpha, warp) => scene.push_warped_group(alpha, *warp),
+        PaintOperation::EndGroup => scene.pop_group(),
+        _ => {}
+    }
+}
+
+pub(crate) fn insert_effect_clipped(
+    scene: &mut Scene,
+    operation: &PaintOperation,
+    delta: Point<ScaledPixels>,
+    viewport: Bounds<ScaledPixels>,
+) {
+    match translate_operation(operation, delta) {
+        PaintOperation::LiquidGlass(mut region) => {
+            region.content_mask = region.content_mask.intersect(&viewport);
+            if !region.visible_bounds().is_empty() {
+                scene.insert_liquid_glass(region);
+            }
+        }
+        PaintOperation::VisualEffect(mut region) => {
+            region.content_mask = region.content_mask.intersect(&viewport);
+            if !region.visible_bounds().is_empty() {
+                scene.insert_visual_effect(region);
+            }
+        }
+        PaintOperation::StartGroup(mut style) => {
+            if let Some(surface) = &mut style.surface {
+                surface.content_mask = surface.content_mask.intersect(&viewport);
+            }
+            scene.push_styled_group(style);
+        }
         PaintOperation::StartWarpedGroup(alpha, warp) => scene.push_warped_group(alpha, *warp),
         PaintOperation::EndGroup => scene.pop_group(),
         _ => {}
@@ -651,7 +692,7 @@ pub(crate) fn replay_effect(
             let fallback = translate_list(source.fallback_at(index));
             target.insert_visual_effect_or(region, fallback);
         }
-        PaintOperation::StartGroup(alpha) => target.push_group(alpha),
+        PaintOperation::StartGroup(style) => target.push_styled_group(style),
         PaintOperation::StartWarpedGroup(alpha, warp) => target.push_warped_group(alpha, *warp),
         PaintOperation::EndGroup => target.pop_group(),
         _ => {}
@@ -724,5 +765,69 @@ mod tests {
         assert!(holds_effects(&[PaintOperation::Primitive(
             Primitive::MonochromeSprite(sprite(SpriteAnimationId(0))),
         )]));
+    }
+
+    #[test]
+    fn insert_effect_clipped_intersects_liquid_glass_and_visual_effect_with_viewport() {
+        use super::insert_effect_clipped;
+        use crate::{
+            BackdropAppearance, Corners, LiquidGlassRegion, LiquidGlassStyle, Point, ScaledPixels,
+            Scene, Size, VisualEffectBlending, VisualEffectMaterial, VisualEffectRegion,
+            VisualEffectState,
+        };
+        let rect = |x, y, w, h| Bounds {
+            origin: Point::new(ScaledPixels(x), ScaledPixels(y)),
+            size: Size::new(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let viewport = rect(0., 50., 200., 100.);
+        let mut scene = Scene::default();
+        let inside_glass = PaintOperation::LiquidGlass(LiquidGlassRegion {
+            id: 1,
+            order: 0,
+            bounds: rect(10., 30., 80., 60.),
+            content_mask: rect(0., 0., 200., 200.),
+            corner_radius: ScaledPixels(8.),
+            tint: None,
+            style: LiquidGlassStyle::Regular,
+            group_id: None,
+            alpha: 1.,
+            triangle: None,
+        });
+        let outside_glass = PaintOperation::LiquidGlass(LiquidGlassRegion {
+            id: 2,
+            order: 0,
+            bounds: rect(10., 0., 80., 40.),
+            content_mask: rect(0., 0., 200., 200.),
+            corner_radius: ScaledPixels(8.),
+            tint: None,
+            style: LiquidGlassStyle::Regular,
+            group_id: None,
+            alpha: 1.,
+            triangle: None,
+        });
+        let inside_effect = PaintOperation::VisualEffect(VisualEffectRegion {
+            id: 3,
+            order: 0,
+            bounds: rect(10., 30., 80., 60.),
+            content_mask: rect(0., 0., 200., 200.),
+            continuous: false,
+            corner_radii: Corners::default(),
+            material: VisualEffectMaterial::Sidebar,
+            blending: VisualEffectBlending::WithinWindow,
+            state: VisualEffectState::Active,
+            emphasized: false,
+            appearance: BackdropAppearance::System,
+            layers: None,
+            alpha: 1.,
+            triangle: None,
+        });
+        insert_effect_clipped(&mut scene, &inside_glass, Point::default(), viewport);
+        insert_effect_clipped(&mut scene, &outside_glass, Point::default(), viewport);
+        insert_effect_clipped(&mut scene, &inside_effect, Point::default(), viewport);
+        assert_eq!(scene.liquid_glass_regions.len(), 1);
+        assert_eq!(scene.liquid_glass_regions[0].id, 1);
+        assert_eq!(scene.liquid_glass_regions[0].content_mask, viewport);
+        assert_eq!(scene.visual_effect_regions.len(), 1);
+        assert_eq!(scene.visual_effect_regions[0].content_mask, viewport);
     }
 }

@@ -15,12 +15,14 @@ use crate::host::UiHost;
 use crate::look::Look;
 use crate::msg::Emit;
 use crate::primitives::text_input::TextInput;
-use crate::scale::px;
 use crate::sidebar::model::{Sections, shared_sections_for};
 use crate::window::chrome::{Chrome, ChromeUi};
 use crate::window::layout::{ChromeLayout, Rect};
 use crate::window::parts::PaneParts;
-use crate::window::place_at::PlaceAt;
+
+mod draws;
+
+pub use draws::{TabStripSpec, draw_card, draw_sidebar, draw_tab_strip};
 
 pub struct ChromeProps {
     state: Arc<BrowserState>,
@@ -104,7 +106,12 @@ impl DragSource {
             emit: c.emit.clone(),
             host: Arc::clone(c.host),
             ui: c.ui.clone(),
-            profile: c.sections.profile.clone(),
+            profile: c
+                .sections
+                .profile
+                .as_ref()
+                .filter(|profile| *profile != &c.window.profile_id)
+                .cloned(),
             rename_input: c.rename_input.clone(),
             toast_focus: c.toast_focus.cloned(),
         }
@@ -115,6 +122,17 @@ impl DragSource {
             && self.layout == *c.layout
             && self.ui == *c.ui
             && self.look.same(c.look)
+    }
+
+    fn matches_beside_a_moving_card(&self, c: &Chrome) -> bool {
+        Arc::ptr_eq(&self.window, c.window)
+            && self.layout.same_beside_a_moving_card(c.layout)
+            && self.ui.same_beside_a_moving_card(c.ui)
+            && self.look.same(c.look)
+    }
+
+    fn matches_apart_from_window(&self, other: &DragSource) -> bool {
+        self.layout == other.layout && self.ui == other.ui && self.look.same(&other.look)
     }
 }
 
@@ -143,11 +161,35 @@ impl ChromeProps {
         Arc::ptr_eq(&self.state, c.state) && self.same_chrome(c)
     }
 
+    fn matches_beside_a_moving_card(&self, c: &Chrome) -> bool {
+        Arc::ptr_eq(&self.state, c.state)
+            && Rc::ptr_eq(&self.sections, c.sections)
+            && match (&self.active, c.active) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.source.matches_beside_a_moving_card(c)
+    }
+
     pub(crate) fn same_for_parts(&self, other: &Self) -> bool {
         self.sections.structural_generation == other.sections.structural_generation
-            && self.source.matches(&other.chrome())
+            && (self.same_page_for_parts(other) || self.switched_tab_for_parts(other))
+    }
+
+    fn same_page_for_parts(&self, other: &Self) -> bool {
+        self.source.matches(&other.chrome())
             && self.active.as_ref().map(|tab| &tab.id) == other.active.as_ref().map(|tab| &tab.id)
             && page_details_only(&self.state, &other.state)
+    }
+
+    fn switched_tab_for_parts(&self, other: &Self) -> bool {
+        self.source.matches_apart_from_window(&other.source)
+            && crate::window::active_switch::active_tab_only(
+                &self.state,
+                &other.state,
+                &self.window.id,
+            )
     }
 
     pub fn chrome(&self) -> Chrome<'_> {
@@ -191,10 +233,38 @@ pub trait PaneSpec: PartialEq + Clone + 'static {}
 
 impl<T: PartialEq + Clone + 'static> PaneSpec for T {}
 
-#[derive(Default)]
-struct Panes(std::collections::HashMap<EntityId, Rc<PaneParts>>);
+struct Panes {
+    parts: std::collections::HashMap<EntityId, Rc<PaneParts>>,
+    _hot_reload: gpui::Subscription,
+}
 
 impl gpui::Global for Panes {}
+
+fn panes(cx: &mut App) -> &mut Panes {
+    if !cx.has_global::<Panes>() {
+        let _hot_reload = cx.observe_global::<gpui::HotReloadGeneration>(invalidate_every_pane);
+        cx.set_global(Panes {
+            parts: Default::default(),
+            _hot_reload,
+        });
+    }
+    cx.global_mut::<Panes>()
+}
+
+fn invalidate_every_pane(cx: &mut App) {
+    let Some(panes) = cx.try_global::<Panes>() else {
+        return;
+    };
+    let every: Vec<_> = panes
+        .parts
+        .iter()
+        .map(|(pane, parts)| (*pane, Rc::clone(parts)))
+        .collect();
+    for (pane, parts) in every {
+        parts.invalidate(cx);
+        cx.notify(pane);
+    }
+}
 
 pub struct Pane<S: PaneSpec> {
     parts: Rc<PaneParts>,
@@ -210,12 +280,10 @@ impl<S: PaneSpec> Pane<S> {
         cx: &mut Context<Self>,
     ) -> Self {
         let pane = cx.entity_id();
-        cx.default_global::<Panes>()
-            .0
-            .insert(pane, Rc::clone(&parts));
+        panes(cx).parts.insert(pane, Rc::clone(&parts));
         cx.on_release(move |_, cx| {
             if cx.has_global::<Panes>() {
-                cx.global_mut::<Panes>().0.remove(&pane);
+                cx.global_mut::<Panes>().parts.remove(&pane);
             }
             take_holed(pane);
         })
@@ -228,11 +296,37 @@ impl<S: PaneSpec> Pane<S> {
         }
     }
 
-    fn accept(&mut self, source: &Chrome, spec: &S, keep_background: bool) -> bool {
+    fn accept(
+        &mut self,
+        source: &Chrome,
+        spec: &S,
+        keep: Keep,
+        command: Option<(Weak<BrowserState>, Weak<BrowserState>)>,
+    ) -> bool {
         let previous = self.props.as_ref().filter(|(_, old)| old == spec);
         if previous.is_some_and(|(props, _)| props.matches(source)) {
             return false;
         }
+        if keep == Keep::BesideMovingCard
+            && previous.is_some_and(|(props, _)| props.matches_beside_a_moving_card(source))
+        {
+            return false;
+        }
+        if let Some((before, after)) = command
+            && after.as_ptr() == Arc::as_ptr(source.state)
+            && previous.is_some_and(|(props, _)| {
+                before.as_ptr() == Arc::as_ptr(&props.state)
+                    && props.same_chrome(&Chrome {
+                        drag_source: Default::default(),
+                        window: &props.window,
+                        ..*source
+                    })
+            })
+        {
+            self.props = Some((Rc::new(ChromeProps::of(source)), spec.clone()));
+            return false;
+        }
+        let keep_background = keep == Keep::Background;
         let reusable = keep_background
             && previous.is_some_and(|(props, _)| {
                 props.source.matches(source)
@@ -257,7 +351,8 @@ impl<S: PaneSpec> Render for Pane<S> {
             self.props.as_ref().map(|(props, spec)| {
                 crate::window::parts::building_in(&self.parts, props, stamp, || {
                     props.with_window(window, |chrome, window| {
-                        (self.draw)(chrome, spec, window, cx)
+                        let app: &mut App = cx;
+                        gpui::call_hot_fn4(self.draw, chrome, spec, window, app)
                     })
                 })
             })
@@ -331,6 +426,7 @@ pub struct PaneSlot<S: PaneSpec> {
     parts: Rc<PaneParts>,
     entity: Entity<Pane<S>>,
     notified: bool,
+    command: Option<(Weak<BrowserState>, Weak<BrowserState>)>,
     live: bool,
     _stir_watch: gpui::Subscription,
 }
@@ -353,9 +449,18 @@ impl<S: PaneSpec> PaneSlot<S> {
             parts,
             entity,
             notified: false,
+            command: None,
             live: false,
             _stir_watch,
         }
+    }
+
+    pub(super) fn keep_for_command(
+        &mut self,
+        before: &Arc<BrowserState>,
+        after: &Arc<BrowserState>,
+    ) {
+        self.command = Some((Arc::downgrade(before), Arc::downgrade(after)));
     }
 
     pub fn set_live(&mut self, live: bool) {
@@ -378,24 +483,22 @@ impl<S: PaneSpec> PaneSlot<S> {
     }
 
     pub fn place(&mut self, source: &Chrome, spec: &S, cx: &mut App) -> AnyElement {
-        self.place_inner(source, spec, false, cx)
+        self.place_inner(source, spec, Keep::Nothing, cx)
     }
 
-    fn place_inner(
-        &mut self,
-        source: &Chrome,
-        spec: &S,
-        keep_background: bool,
-        cx: &mut App,
-    ) -> AnyElement {
-        let changed = self
-            .entity
-            .update(cx, |pane, _| pane.accept(source, spec, keep_background));
+    fn place_inner(&mut self, source: &Chrome, spec: &S, keep: Keep, cx: &mut App) -> AnyElement {
+        let changed = self.entity.update(cx, |pane, _| {
+            pane.accept(source, spec, keep, self.command.take())
+        });
         let notified = std::mem::take(&mut self.notified);
         let live = self.parts.is_live(self.live);
         let stirred = self.parts.stirred.take();
         let fresh = draws_fresh_now(self.entity.entity_id(), live, stirred, changed, notified);
-        let view = if fresh {
+        let view = if keep == Keep::BesideMovingCard
+            && let Some(clip) = source.layout.sidebar_clip
+        {
+            return draws::stationary(self.entity.clone().into(), clip, fresh);
+        } else if fresh {
             self.entity.clone().into_any_element()
         } else {
             self.entity
@@ -476,6 +579,14 @@ pub fn redraw_here() -> Redraw {
     }
 }
 
+pub fn redraw_here_keeping_parts() -> Redraw {
+    Redraw {
+        pane: DRAWING_PANE.with(Cell::get),
+        part: None,
+        keeps_parts: true,
+    }
+}
+
 pub fn redraw_part() -> Redraw {
     Redraw {
         pane: DRAWING_PANE.with(Cell::get),
@@ -488,7 +599,7 @@ impl Redraw {
     pub fn run(self, window: &mut Window, cx: &mut App) {
         let parts = self
             .pane
-            .and_then(|pane| cx.try_global::<Panes>()?.0.get(&pane).cloned());
+            .and_then(|pane| cx.try_global::<Panes>()?.parts.get(&pane).cloned());
         if let Some(parts) = &parts {
             parts.note_activity();
         }
@@ -507,33 +618,33 @@ impl Redraw {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keep {
+    Nothing,
+    Background,
+    BesideMovingCard,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct SidebarSpec {
     pub rect: Rect,
 }
 
-pub fn draw_sidebar(
-    c: &Chrome,
-    spec: &SidebarSpec,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    crate::sidebar::group_list::motion::with_folds(window, cx, |window| {
-        if c.layout.sidebar.is_some() {
-            crate::sidebar::docked_sidebar(c, window, spec.rect)
+impl PaneSlot<SidebarSpec> {
+    pub(super) fn place_sidebar(
+        &mut self,
+        source: &Chrome,
+        spec: &SidebarSpec,
+        card_moving: bool,
+        cx: &mut App,
+    ) -> AnyElement {
+        let keep = if card_moving {
+            Keep::BesideMovingCard
         } else {
-            crate::sidebar::sidebar_body(c, window)
-        }
-    })
-}
-
-#[derive(Clone, PartialEq)]
-pub struct TabStripSpec {
-    pub rect: Rect,
-}
-
-pub fn draw_tab_strip(c: &Chrome, spec: &TabStripSpec, _: &mut Window, _: &mut App) -> AnyElement {
-    crate::sidebar::tab_strip::tab_strip(&c.ink(), spec.rect)
+            Keep::Nothing
+        };
+        self.place_inner(source, spec, keep, cx)
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -554,62 +665,8 @@ impl PaneSlot<CardSpec> {
         spec: &CardSpec,
         cx: &mut App,
     ) -> AnyElement {
-        self.place_inner(source, spec, true, cx)
+        self.place_inner(source, spec, Keep::Background, cx)
     }
-}
-
-pub fn draw_card(c: &Chrome, spec: &CardSpec, window: &mut Window, cx: &mut App) -> AnyElement {
-    let card = spec.card;
-    let toolbar_row = spec.toolbar_row;
-    let bookmarks_bar = spec.bookmarks_bar;
-    let share_bar = spec.share_bar;
-    div()
-        .id("content-card")
-        .debug_selector(|| "content-card".into())
-        .place_at(card)
-        .rounded(px(c.layout.frame.radius))
-        .map(|this| crate::content::split_view::card_fill(this, c, card, c.p.card))
-        .when(toolbar_row > 0.0 && !spec.collapsed_toolbar, |this| {
-            this.child(match c.active {
-                Some(tab) if spec.developer_bar => {
-                    crate::content::developer_bar::developer_bar(c, tab, card.w)
-                }
-                _ => crate::content::toolbar::toolbar(c, card, None),
-            })
-        })
-        .when(bookmarks_bar > 0.0, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(toolbar_row))
-                    .w(px(card.w))
-                    .h(px(bookmarks_bar))
-                    .child(crate::chrome_slots::compose(
-                        crate::chrome_slots::SlotId::BookmarksBar,
-                        c.window.id.as_str(),
-                        None,
-                        || crate::bookmarks_bar::bookmarks_bar(c, card.w, window, cx),
-                    )),
-            )
-        })
-        .when(share_bar > 0.0, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(toolbar_row + bookmarks_bar))
-                    .w(px(card.w))
-                    .h(px(share_bar))
-                    .overflow_hidden()
-                    .children(
-                        spec.share_tab
-                            .as_ref()
-                            .and_then(|tab| crate::media::share::share_bar(c, tab)),
-                    ),
-            )
-        })
-        .into_any_element()
 }
 
 #[cfg(test)]

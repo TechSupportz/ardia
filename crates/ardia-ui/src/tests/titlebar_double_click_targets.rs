@@ -3,7 +3,7 @@ use ardia_state::{Action, PageUpdate};
 use gpui::accesskit::Action as A11yAction;
 use gpui::{
     Bounds, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, PressMark,
-    TestAppContext, VisualTestContext, point, px, size,
+    TestAppContext, point, px, size,
 };
 
 use super::support::{Browser, CLICK_REACH};
@@ -129,6 +129,7 @@ fn finished_download() -> Action {
             filename: "report.pdf".into(),
             path: "/tmp/report.pdf".into(),
             state: ardia_state::downloads::DownloadState::Finished,
+            failure_reason: None,
             paused: false,
             dangerous: None,
             received: 25.0,
@@ -165,6 +166,7 @@ fn open_with_history(cx: &mut TestAppContext, layout: &Layout, history: bool) ->
         },
     );
     browser.act(cx, finished_download());
+    browser.land_downloads(cx);
     let tab = browser.new_tab(cx, "https://example.com/article");
     browser.act(
         cx,
@@ -178,6 +180,9 @@ fn open_with_history(cx: &mut TestAppContext, layout: &Layout, history: bool) ->
         },
     );
     browser.redraw(cx);
+    if crate::sidebar::motion_clock::stepped() {
+        browser.settle_strip(cx);
+    }
     browser
 }
 
@@ -202,10 +207,7 @@ fn top_bar_area(browser: &Browser, cx: &mut TestAppContext, layout: &Layout) -> 
         .iter()
         .map(|selector| bar(browser, cx, layout, selector).bottom())
         .fold(px(0.0), |lowest, bottom| lowest.max(bottom));
-    let width = browser
-        .handle
-        .update(cx, |_, window, _| window.viewport_size().width)
-        .expect("the window is open");
+    let width = browser.update(cx, |_, window, _| window.viewport_size().width);
     Bounds::new(point(px(0.0), px(0.0)), size(width, bottom))
 }
 
@@ -214,18 +216,12 @@ fn pressable_inside(
     cx: &mut TestAppContext,
     area: Bounds<Pixels>,
 ) -> Vec<Target> {
-    browser
-        .handle
-        .update(cx, |_, window, _| window.activate_a11y_for_tests())
-        .expect("the window is open");
+    browser.update(cx, |_, window, _| window.activate_a11y_for_tests());
     browser.redraw(cx);
     browser.redraw(cx);
-    let (tree, scale) = browser
-        .handle
-        .update(cx, |_, window, _| {
-            (window.a11y_tree_for_tests(), window.scale_factor())
-        })
-        .expect("the window is open");
+    let (tree, scale) = browser.update(cx, |_, window, _| {
+        (window.a11y_tree_for_tests(), window.scale_factor())
+    });
     let tree = tree.expect("an accessibility tree once assistive technology is active");
     tree.nodes
         .iter()
@@ -249,7 +245,7 @@ fn pressable_inside(
 }
 
 fn press(browser: &Browser, cx: &mut TestAppContext, at: Point<Pixels>, click_count: usize) {
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_event(MouseDownEvent {
         button: MouseButton::Left,
         position: at,
@@ -267,7 +263,7 @@ fn press(browser: &Browser, cx: &mut TestAppContext, at: Point<Pixels>, click_co
 }
 
 fn zooms(browser: &Browser, cx: &mut TestAppContext) -> usize {
-    VisualTestContext::from_window(browser.handle.into(), cx).titlebar_double_clicks()
+    browser.visual(cx).titlebar_double_clicks()
 }
 
 fn still_open(browser: &Browser, cx: &mut TestAppContext) -> bool {
@@ -281,8 +277,7 @@ struct DoubleClick {
 
 fn double_click(browser: &Browser, cx: &mut TestAppContext, at: Point<Pixels>) -> DoubleClick {
     cx.executor().advance_clock(CLICK_REACH);
-    let counter =
-        VisualTestContext::from_window(browser.handle.into(), cx).titlebar_double_click_counter();
+    let counter = browser.visual(cx).titlebar_double_click_counter();
     let before = counter();
     for click_count in [1, 2] {
         if still_open(browser, cx) {
@@ -335,6 +330,7 @@ fn empty_band(browser: &Browser, cx: &mut TestAppContext, layout: &Layout) -> Po
 
 #[gpui::test]
 fn double_clicking_any_top_bar_control_high_or_centred_never_zooms(cx: &mut TestAppContext) {
+    let _clock = super::support::SteppedClock::start();
     let off_mac: &[Control] = if ardia_state::shortcuts::Platform::current().is_mac() {
         &[]
     } else {
@@ -382,8 +378,12 @@ fn double_clicking_any_top_bar_control_high_or_centred_never_zooms(cx: &mut Test
                     layout.name,
                     target.label
                 );
+                if !outcome.closed {
+                    fresh.remove_window(cx);
+                }
             }
         }
+        browser.remove_window(cx);
     }
 }
 
@@ -566,9 +566,9 @@ fn right_clicking_a_linux_titlebar_ardia_draws_opens_the_desktops_window_menu() 
     }
 }
 
-#[cfg(target_os = "linux")]
 #[gpui::test]
 fn right_click_on_a_titlebar_requests_a_window_menu_at_the_pointer(cx: &mut TestAppContext) {
+    let _linux = super::support::DrawnPlatform::on(cx, ardia_state::platform::Platform::Linux);
     for layout in LAYOUTS {
         let browser = open(cx, layout);
         let position = if layout.bars.contains(&"sidebar-header") {
@@ -577,7 +577,7 @@ fn right_click_on_a_titlebar_requests_a_window_menu_at_the_pointer(cx: &mut Test
         } else {
             empty_band(&browser, cx, layout)
         };
-        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        let mut visual = browser.visual(cx);
         visual.simulate_event(MouseDownEvent {
             button: MouseButton::Right,
             position,
@@ -590,19 +590,16 @@ fn right_click_on_a_titlebar_requests_a_window_menu_at_the_pointer(cx: &mut Test
     }
 }
 
-#[cfg(target_os = "linux")]
 #[gpui::test]
 fn right_click_without_a_window_menu_keeps_the_sidebar_new_tab_menu(cx: &mut TestAppContext) {
+    let _linux = super::support::DrawnPlatform::on(cx, ardia_state::platform::Platform::Linux);
     for (layout, selector, opens_new_tab) in [
         (&LAYOUTS[0], "toolbar-sidebar", false),
         (&LAYOUTS[2], "arc-sidebar-toggle", true),
     ] {
         let browser = open(cx, layout);
-        let at = browser
-            .bounds(cx, selector)
-            .expect("visible toggle")
-            .center();
-        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        let at = browser.drawn(cx, selector).center();
+        let mut visual = browser.visual(cx);
         visual.set_window_controls(gpui::WindowControls {
             window_menu: false,
             ..Default::default()
@@ -619,19 +616,19 @@ fn right_click_without_a_window_menu_keeps_the_sidebar_new_tab_menu(cx: &mut Tes
     }
 }
 
-#[cfg(target_os = "linux")]
 #[gpui::test]
 fn right_clicking_the_app_menu_on_the_strip_or_floating_sidebar_keeps_new_tab(
     cx: &mut TestAppContext,
 ) {
+    let _linux = super::support::DrawnPlatform::on(cx, ardia_state::platform::Platform::Linux);
     for (layout, floating) in [(&LAYOUTS[3], false), (&LAYOUTS[2], true)] {
         let browser = open(cx, layout);
         if floating {
             super::support::float_the_sidebar(&browser, cx);
             assert!(browser.bounds(cx, "peek-sidebar").is_some());
         }
-        let at = browser.bounds(cx, "app-menu").expect("app menu").center();
-        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        let at = browser.drawn(cx, "app-menu").center();
+        let mut visual = browser.visual(cx);
         visual.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
         visual.run_until_parked();
         assert_eq!(visual.take_window_menu(), None);
@@ -674,7 +671,6 @@ fn appended_controls_can_grow_beside_a_replacement_toolbar(cx: &mut TestAppConte
     assert_eq!(control.size.width, toolbar.size.width - px(24.));
 }
 
-#[cfg(target_os = "linux")]
 #[gpui::test]
 fn right_clicking_contributed_toolbar_controls_keeps_the_window_menu_closed(
     cx: &mut TestAppContext,
@@ -682,6 +678,7 @@ fn right_clicking_contributed_toolbar_controls_keeps_the_window_menu_closed(
     use crate::chrome_slots::{self, Composition, Contribution, SlotId};
     use gpui::prelude::*;
 
+    let _linux = super::support::DrawnPlatform::on(cx, ardia_state::platform::Platform::Linux);
     let browser = open(cx, &LAYOUTS[0]);
     for root in [Composition::Wrap, Composition::Replace, Composition::Append] {
         let controls = [
@@ -719,11 +716,11 @@ fn right_clicking_contributed_toolbar_controls_keeps_the_window_menu_closed(
         browser.redraw(cx);
         for (slot, _) in controls {
             let selector = slot.as_str();
-            let bounds = browser.bounds(cx, selector).expect(selector);
+            let bounds = browser.drawn(cx, selector);
             let edge = bounds.bottom_right() - point(px(EDGE), px(EDGE));
             let left = point(bounds.left(), bounds.center().y);
             for at in [bounds.center(), edge, left] {
-                let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+                let mut visual = browser.visual(cx);
                 visual.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
                 visual.run_until_parked();
                 assert_eq!(
@@ -734,7 +731,7 @@ fn right_clicking_contributed_toolbar_controls_keeps_the_window_menu_closed(
             }
         }
         let at = empty_band(&browser, cx, &LAYOUTS[0]);
-        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        let mut visual = browser.visual(cx);
         visual.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
         visual.run_until_parked();
         assert_eq!(visual.take_window_menu(), Some(at), "{root:?}");
@@ -746,9 +743,9 @@ fn right_clicking_contributed_toolbar_controls_keeps_the_window_menu_closed(
     }
 }
 
-#[cfg(target_os = "linux")]
 #[gpui::test]
 fn right_clicking_top_bar_controls_does_not_open_the_window_menu(cx: &mut TestAppContext) {
+    let _linux = super::support::DrawnPlatform::on(cx, ardia_state::platform::Platform::Linux);
     for layout in LAYOUTS {
         let browser = open(cx, layout);
         let area = top_bar_area(&browser, cx, layout);
@@ -762,7 +759,7 @@ fn right_clicking_top_bar_controls_does_not_open_the_window_menu(cx: &mut TestAp
         assert!(!targets.is_empty());
         for target in targets {
             let browser = open(cx, layout);
-            let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+            let mut visual = browser.visual(cx);
             visual.simulate_event(MouseDownEvent {
                 button: MouseButton::Right,
                 position: target.bounds.center(),
@@ -778,6 +775,8 @@ fn right_clicking_top_bar_controls_does_not_open_the_window_menu(cx: &mut TestAp
                 layout.name,
                 target.label
             );
+            browser.remove_window(cx);
         }
+        browser.remove_window(cx);
     }
 }

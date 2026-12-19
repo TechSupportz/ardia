@@ -1,6 +1,20 @@
 # Linux CI
 
 The Linux engine builds in the engine workflows. The Linux engine fixture workflow exercises its native host and build fixtures.
+
+## GPUI test runners
+
+Linux shards run prebuilt binaries. They still need the crate sources scanned by the telemetry and UI tests,
+the app tests scanned by the control scope guard, and both font families referenced by `test-fonts.conf`.
+Keep runtime reads in the shard checkout and its `workflow-paths.test.mjs` contract. Rust embeds stay on the builder.
+
+The shards, script tests, RPM host setup and verification jobs set `ARDIA_APT_OFFLINE=1` for a single install. Every six days
+a trusted run saves the requested package list and SHA-256 manifest alongside the archives. APT resolves the
+request using only those local sources. A stale or incomplete cache falls back to the Ubuntu mirror.
+Portable shards use `ARDIA_APT_CACHE_EXTRA` to match the full cache while omitting Mesa from the install.
+Keep Mesa whenever `gpui_linux` runs, since its ordinary tests create headless WGPU renderers.
+Packaging jobs with several installs keep the shared package lists instead.
+
 ## Native GPUI packages
 
 The Release workflow calls Linux separately for x64 and arm64. Full CI runs both CPUs. To check one CPU
@@ -34,9 +48,9 @@ Linux CI follows the Mac's prebuilt-engine model. Chromium is compiled only on a
 
 | Piece | What it does |
 | --- | --- |
-| [`.github/workflows/linux-engine-fixtures.yml`](../.github/workflows/linux-engine-fixtures.yml) | Runs on pull requests and pushes to `main` that touch what the Linux build and its fixture suites read (not the Mac, iPhone, Android or Windows native code beyond the few files the parity fixtures compare against, which `scripts/ci/workflow-paths.test.mjs` checks), and by hand: a vouch `gate` job for pull requests from forks, then the engine fixture job on Blacksmith's `blacksmith-8vcpu-ubuntu-2404` |
-| [`.github/actions/linux-setup`](../.github/actions/linux-setup/action.yml) | Ubuntu packages for the fixtures (clang, dbus, NSS tools, gnome-keyring, PyGObject), Node 24, pnpm and `pnpm install --frozen-lockfile`. Packages go through [`scripts/linux/apt-install.sh`](apt-install.sh): no Recommends, and the package lists and `.deb`s a run fetched are kept in the actions cache (one entry per job and package list, renewed weekly), so a run installs them without the Ubuntu mirror and updates the lists only when they no longer suffice. It prints how many MB apt fetched and how long each apt command took |
-| [`scripts/engine/linux-fixtures.sh`](../engine/linux-fixtures.sh) | Runs the bootstrap test and the Python engine suites. `--shard I/N` selects a subset, and the suites and fixture modules share one `--jobs` pool, longest suite first. A Chromium-side test that compiles C++ scenarios under ASan/UBSan builds them through [`sanitized_scenarios.py`](../../engine/chromium/src/chrome/browser/ardia/tests/sanitized_scenarios.py): one object per source in parallel, each with its own 180 s budget, at `-O0` unless the scenario binary's runtime needs `-O1`, so no single serial `-O2` compile of many sources outruns its budget while it shares the runner with every other fixture module |
+| [`.github/workflows/linux-engine-fixtures.yml`](../.github/workflows/linux-engine-fixtures.yml) | Runs on pull requests and pushes to `main` that touch what the Linux build and its fixture suites read (not the Mac, iPhone, Android or Windows native code beyond the few files the parity fixtures compare against, which `scripts/ci/workflow-paths.test.mjs` checks), and by hand: a vouch `gate` job for pull requests from forks, then one free `ubuntu-24.04` job for scoped pull requests or six for the full suite |
+| [`.github/actions/linux-setup`](../.github/actions/linux-setup/action.yml) | Ubuntu packages for the fixtures (clang, dbus, NSS tools, gnome-keyring, PyGObject), Node 24, pnpm and `pnpm install --frozen-lockfile`. Packages go through [`scripts/linux/apt-install.sh`](apt-install.sh): no Recommends, and the package lists and `.deb`s a run fetched are kept in the actions cache (one entry per job and package list, renewed weekly), so a run installs them without the Ubuntu mirror and updates the lists only when they no longer suffice. Node and pnpm setup overlap apt on the sync shard. Workspace installation and sandbox setup wait for apt. Pull requests and exact cache hits skip repacking the cache |
+| [`scripts/engine/linux-fixtures.sh`](../engine/linux-fixtures.sh) | Runs the bootstrap test and the Python engine suites. `--shard I/N` selects a subset, and the suites and fixture modules share one `--jobs` pool, longest estimated task first. Split import tests by class because each class compiles a private binary. Keep the single Zen class intact. Shared desktop operations and the CLI sanitizer scenarios use a private directory per method, so each method can run separately. When updating weights, use the task timings in the fixture logs from a full matrix run. A Chromium-side test that compiles C++ scenarios under ASan/UBSan builds them through [`sanitized_scenarios.py`](../../engine/chromium/src/chrome/browser/ardia/tests/sanitized_scenarios.py): one object per source in parallel, each with its own 180 s budget, at `-O0` unless the scenario binary's runtime needs `-O1`, so no single serial `-O2` compile of many sources outruns its budget while it shares the runner with every other fixture module |
 | [`scripts/linux/publish-engine.sh`](publish-engine.sh) | Builder side: stages, strips and archives an engine from a Chromium out dir; `--upload` publishes it and adds its table row |
 | [`packages/ardiacore/prebuilt-engines-linux.tsv`](../packages/ardiacore/prebuilt-engines-linux.tsv) | `key<TAB>tag<TAB>sha256` for each Linux engine published in ardia-browser/ardia, and a fourth field, the key it was published under, when that engine's sources are this key's (rows carried over when the key changed) |
 | `packages/ardiacore/scripts/fetch-engine.sh --arch linux-x86_64` | Dispatches to [`scripts/linux/fetch-engine.sh`](fetch-engine.sh); the Mac path is unchanged |
@@ -148,19 +162,26 @@ package job red after almost every merge.
     `engine/ardiacore-linux/tests`.
 
   On failure it uploads every check's log.
-- **`gpui-x64`.** In order, it:
-  1. reads the version from `version.env` (the `identity` job), or takes the release's version;
-  2. restores the uBlock Origin that the `ubo` job prepared with `crates/ardia-app/resources/ubo.sh`;
-  3. builds `libardia_app_host.so` from `crates/ardia-app-host` against glibc 2.28 with
-     `scripts/linux/build-gpui.sh`, and `ardia-update-verify` beside it, at once;
-  4. fetches the engine (cached per engine key and table): the exact one for a release, else the nearest;
-  5. runs `scripts/linux/package.py --out <engine> --app-lib <libardia_app_host.so>
+- **`gpui-x64` and `gpui-arm64`.** The paid runners compile `libardia_app_host.so` and `ardia-update-verify`
+  in parallel, then upload `linux-ci-bins-<cpu>`. Each architecture starts its own consumers immediately.
+  Unversioned builds use the `ci-package` profile. Versioned builds keep the separate `release` profile.
+  Only the short smoke run sets `FAST_CI=1` to link against the host. Full CI and releases use cargo-zigbuild
+  and enforce glibc 2.28 so the same library can run on AlmaLinux 9.
+- **Releases.** On free native Ubuntu runners, `release-packages-<cpu>` and `release-flatpak-<cpu>` independently
+  stage the same binaries, exact engine, pinned CLI and uBlock Origin with `release.sh`. The first builds and checks
+  the native packages while the second exports the Flatpak repository. Both bundles run on free x64 Ubuntu.
+  The x64 export job also runs the Flatpak install and DRM tests alongside bundling. The arm64 export job passes
+  its repository to `release-bundle-arm64`. The assembly jobs join the results and record the bundle checksum or
+  omission in provenance. The release caller checks the arm64 bundle before publishing.
+- **Packaging and verification.** The free jobs run these checks according to the selected depth and CPU.
+  1. Restore uBlock Origin and fetch the exact engine for a release or the nearest for CI.
+  2. Run `scripts/linux/package.py --out <engine> --app-lib <libardia_app_host.so>
      --content-blocker <uBlock Origin> --update-verify <path> --deb <path>
      --rpm <path> --appimage <path> --fast` (a release runs `scripts/linux/release.sh`, which also adds `--version` and
      the pinned `ardia` command). `--fast` compresses every format at its quickest level (`xz -0`, a zstd `-1` `.deb`,
      AppImage and `.rpm`), since CI packages are tested and thrown away; `release.sh` never passes it, so releases keep
-     `xz -6`, `dpkg-deb -Zxz`, zstd 19 squashfs and `w19T.zstdio`. package.py prints how long each format took;
-  6. runs `scripts/linux/smoke-gpui.mjs` on the tarball under Xvfb and, at the same time, on a headless sway with
+     `xz -6`, `dpkg-deb -Zxz`, zstd 19 squashfs and `w19T.zstdio`. package.py prints how long each format took.
+  3. Run `scripts/linux/smoke-gpui.mjs` on the tarball under Xvfb and, at the same time, on a headless sway with
      `--wayland` (each with its own display, scratch data folder and output folder): the layout, then `hello`, `status`, a loaded tab,
      that tab's solid-colour page on the X screen (`scripts/linux/screen_color.py` reads the root window; a tab can
      finish loading while its page never draws) and `quit` over `ArdiaControl.sock` (layout only while the engine
@@ -174,21 +195,32 @@ package job red after almost every merge.
      still stops the recorder and keeps what it filmed. A Wayland stage that aims the cursor after a layout change (leaving full
      screen) waits until grim shows the page back where it was, never only for the page's own viewport report: the
      hosted page reports its new size before the app's next commit moves its subsurface, and sway routes the warp,
-     and the button that follows it, by the layout it shows at that moment;
-  7. on a full run or a release, writes the Flathub files for that tarball (`linux_formats.py flathub`, screenshots
-     pinned to the run's commit), lints the manifest with Flathub's `flatpak-builder-lint` (its image pinned by digest)
-     and validates the metainfo offline with that image's `appstreamcli`; a failure fails a full run and only warns
-     in a release, which doesn't ship these files;
-  8. installs the `.deb` with `scripts/linux/deb-install-test.sh` in Debian 13 and Ubuntu 24.04 containers
+     and the button that follows it, by the layout it shows at that moment.
+
+     Headless sway can focus a window with no keyboard on the seat. The smoke keeps an idle `wtype -` connected
+     across the input checks so the seat keeps a keyboard between chords. Before the first Ctrl+T it waits for
+     sway to focus `ardia` and for GPUI to dispatch the initial modifiers to a focused window after binding the
+     keyboard. The GPUI debug event carries no key or modifier values.
+  4. On a full run or a release, write the Flathub files for that tarball (`linux_formats.py flathub`, screenshots
+     pinned to the run's commit), lint the manifest with Flathub's `flatpak-builder-lint` (its image pinned by digest)
+     and validate the metainfo offline with that image's `appstreamcli`; a failure fails a full run and only warns
+     in a release, which doesn't ship these files.
+  5. Install the `.deb` with `scripts/linux/deb-install-test.sh` in Debian 13 and Ubuntu 24.04 containers
      (dependencies resolve, every library is found, `chrome-sandbox` is setuid root, the AppArmor profile only where
-     the 4.0 ABI is, `apt purge` leaves nothing); a failure fails the job;
-  9. uploads the packages, their SHA-256 files and `provenance.txt` as the `linux` artifact, and the smoke report,
+     the 4.0 ABI is, `apt purge` leaves nothing); a failure blocks CI or drops the release .deb.
+  6. Upload the packages, their SHA-256 files and `provenance.txt` as the `linux` artifact, and the smoke report,
      with both smoke videos and their `recorder.log`, as `smoke-gpui-linux-x64`, for 14 days.
-- **Distribution packages.** On full runs `gpui-x64` also builds the `.rpm` and, once the engine loads
-  `libardia_app.so`, the Flatpak (`package.py --flatpak-repo`: `flatpak-builder` exports it to an OSTree repository and
-  the install test installs `dev.ardia.Ardia//stable` from that repository, skipping `flatpak build-bundle`, whose
-  single-threaded LZMA static delta took 150 seconds, #7446; a release still builds and install-tests the single-file
-  `.flatpak` bundle through `release.sh`), and runs `scripts/linux/deb-install-test.sh`,
+- **Distribution packages.** On full non-release runs, the six `gpui-install` jobs start host apt after restoring
+  its cache. Only that step passes eatmydata through sudo. Artifact downloads, other cache restores and container
+  preparation overlap apt, and packaging waits for apt and the engine. The sparse checkout includes the files
+  that `engine/engine-key.sh --platform linux --paths` reads from the working tree.
+  The weekly AlmaLinux and Fedora RPM caches keep distribution repository metadata alongside the RPMs
+  when both fit in 250 MiB. On an exact hit DNF tries the cached tools and dependencies first, then refreshes
+  from mirrors if needed. The signed Ardia repository always refreshes for each test scenario.
+  The Flatpak jobs use `package.py --fast --flatpak-repo` to export `dev.ardia.Ardia//stable` to a local
+  `bare-user-only` OSTree repository. This skips archive compression, debug extension generation and the bundle's
+  LZMA compression. Releases keep the default export format, including when `release.sh` defers bundling.
+  The matrix runs `scripts/linux/deb-install-test.sh`,
   `scripts/linux/rpm-install-test.sh` (which signs the `.rpm` and its repository with a key made for the run; pull
   requests never see `LINUX_RPM_GPG_PRIVATE_KEY`) and `scripts/linux/flatpak-install-test.sh` in parallel. The Flatpak test launches Ardia on Xvfb with a scratch data folder
   and drives it over its control socket, as `smoke-gpui.mjs` does, since the GPUI app needs X11 and has no DevTools

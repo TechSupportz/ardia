@@ -11,6 +11,7 @@ use super::vsync_clock::VsyncClock;
 const IDLE_TIMEOUT: f64 = 0.1;
 const ENDING_GRACE: f64 = 0.05;
 const REFRESH_SLACK: f64 = 0.001;
+const MATERIAL_MEMORY: f64 = 1.0;
 
 /// Where a trackpad gesture is, from an `NSEvent`'s `phase` and `momentumPhase`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,13 +61,30 @@ pub enum GestureTransition {
 pub struct GesturePresenter {
     active: bool,
     last_event: f64,
+    first_present: f64,
     last_present: Option<f64>,
     last_commit: Option<f64>,
     finished_at: Option<f64>,
     clock: VsyncClock,
+    defers_to_material_motion: bool,
+    last_material_motion: Option<f64>,
 }
 
 impl GesturePresenter {
+    pub(crate) fn deferring_to_material_motion() -> Self {
+        Self {
+            defers_to_material_motion: true,
+            ..Self::default()
+        }
+    }
+
+    fn enters_on_gesture(&self, now: f64) -> bool {
+        !self.defers_to_material_motion
+            || self
+                .last_material_motion
+                .is_some_and(|moved| now - moved < MATERIAL_MEMORY)
+    }
+
     /// Whether the window is in gesture mode.
     pub fn is_active(&self) -> bool {
         self.active
@@ -85,7 +103,7 @@ impl GesturePresenter {
                 if self.active {
                     self.last_event = now;
                     GestureTransition::Stay
-                } else if dirtied {
+                } else if dirtied && self.enters_on_gesture(now) {
                     self.active = true;
                     self.last_event = now;
                     self.last_present = None;
@@ -115,7 +133,7 @@ impl GesturePresenter {
             Some(Some(last_shown)) => shown(now).is_some_and(|next| next > last_shown),
             _ => self
                 .last_present
-                .is_none_or(|last| now - last >= refresh_interval - REFRESH_SLACK),
+                .is_none_or(|last| now >= last + refresh_interval - REFRESH_SLACK),
         }
     }
 
@@ -126,7 +144,12 @@ impl GesturePresenter {
             .and_then(|commit| self.clock.next_refresh_commit(commit, refresh_interval));
         match (next_refresh, self.last_present) {
             (Some(at), _) => at.max(now),
-            (None, Some(last)) => (last + refresh_interval).max(now),
+            (None, Some(last)) => {
+                let elapsed = last - self.first_present;
+                let slots = (elapsed / refresh_interval).round();
+                let late = (elapsed - slots * refresh_interval).clamp(0., REFRESH_SLACK);
+                (last + refresh_interval - late).max(now)
+            }
             (None, None) => now,
         }
     }
@@ -134,6 +157,9 @@ impl GesturePresenter {
     /// Records that a frame that started drawing at `started` committed at
     /// `committed`.
     pub fn presented(&mut self, started: f64, committed: f64) {
+        if self.last_present.is_none() {
+            self.first_present = started;
+        }
         self.last_present = Some(started);
         self.last_commit = Some(committed);
     }
@@ -164,6 +190,11 @@ impl GesturePresenter {
     }
 
     pub fn note_material_motion(&mut self, now: f64) {
+        self.last_material_motion = Some(now);
+        self.continue_motion(now);
+    }
+
+    pub(super) fn continue_motion(&mut self, now: f64) {
         if !self.active {
             return;
         }
@@ -174,6 +205,7 @@ impl GesturePresenter {
     }
 
     pub fn enter_for_material_motion(&mut self, now: f64) -> GestureTransition {
+        self.last_material_motion = Some(now);
         if self.active {
             self.note_material_motion(now);
             return GestureTransition::Stay;
@@ -302,6 +334,66 @@ mod tests {
     }
 
     #[test]
+    fn timer_jitter_does_not_accumulate_before_the_first_display_timestamp() {
+        for hz in [60., 90., 120., 144., 165., 240.] {
+            let interval = 1. / hz;
+            let mut presenter = GesturePresenter::default();
+            presenter.after_event(1., GesturePhase::Moving, true);
+            let mut start = 1.;
+            for step in 1..=240 {
+                let end = start + 0.0015;
+                presenter.presented(start, end);
+                let due = presenter.next_present_at(end, interval);
+                assert!(due >= start + interval - REFRESH_SLACK - 1e-9);
+                let jitter = [0.0001, 0.0006, 0.0003, 0.0008][step % 4];
+                start = due + jitter;
+                assert!(presenter.may_present(start, interval));
+                let expected = 1. + step as f64 * interval;
+                assert!((start - expected).abs() <= 0.00081, "{hz} Hz at {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_overrun_does_not_trigger_catch_up_frames_or_cross_gestures() {
+        let mut presenter = GesturePresenter::default();
+        presenter.after_event(1., GesturePhase::Moving, true);
+        presenter.presented(1., 1.002);
+        let late = 1. + 4. * REFRESH + 0.002;
+        presenter.presented(late, late + 0.001);
+        assert!(!presenter.may_present(late + 0.001, REFRESH));
+        assert!(presenter.next_present_at(late, REFRESH) >= late + REFRESH - REFRESH_SLACK);
+        presenter.abandon();
+        presenter.enter_for_material_motion(2.001);
+        presenter.presented(2.001, 2.003);
+        assert_eq!(presenter.next_present_at(2.003, REFRESH), 2.001 + REFRESH);
+    }
+
+    #[test]
+    fn switching_refresh_rates_preserves_the_draw_floor_until_feedback_takes_over() {
+        let mut presenter = GesturePresenter::default();
+        presenter.enter_for_material_motion(1.);
+        let mut start = 1.;
+        for hz in [60., 120., 120., 60., 120.] {
+            let interval = 1. / hz;
+            presenter.presented(start, start + 0.001);
+            let due = presenter.next_present_at(start, interval);
+            assert!((start + interval - REFRESH_SLACK..=start + interval).contains(&due));
+            assert!(presenter.may_present(due, interval));
+            start = due + 0.0006;
+        }
+        presenter.observe_display(1.103, 1.13);
+        presenter.presented(1.109, 1.110);
+        let opens = presenter.next_present_at(1.111, 0.01);
+        assert!(opens > 1.113 && opens < 1.1131);
+        let missed = opens + 0.011;
+        presenter.presented(missed, missed + 0.001);
+        assert!(!presenter.may_present(missed + 0.002, 0.01));
+        let recovered = presenter.next_present_at(missed + 0.002, 0.01);
+        assert!((recovered - opens - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
     fn with_display_feedback_one_frame_presents_per_refresh_slot() {
         let refresh = 0.01;
         let mut presenter = GesturePresenter::default();
@@ -345,6 +437,52 @@ mod tests {
         assert_eq!(presenter.tick(1.12), GestureTransition::Stay);
         assert_eq!(presenter.tick(1.131), GestureTransition::Exit);
         assert!(!presenter.is_active());
+    }
+
+    #[test]
+    fn every_interactive_frame_keeps_the_same_presenter_until_settle_ends() {
+        let mut presenter = GesturePresenter::default();
+        presenter.continue_motion(0.);
+        assert!(!presenter.is_active());
+        presenter.after_event(0.99, GesturePhase::Moving, true);
+        presenter.after_event(1.0, GesturePhase::Finished, true);
+        for step in 1..=30 {
+            let now = 1.0 + f64::from(step) * REFRESH;
+            if step > 2 {
+                presenter.observe_display(now - 2. * REFRESH + 0.003, now);
+            }
+            assert_eq!(presenter.tick(now), GestureTransition::Stay, "{step}");
+            assert!(presenter.may_present(now, REFRESH));
+            presenter.continue_motion(now);
+            presenter.presented(now, now + 0.003);
+        }
+        assert_eq!(presenter.tick(1.25 + ENDING_GRACE), GestureTransition::Exit);
+        assert!(presenter.last_material_motion.is_none());
+    }
+
+    #[test]
+    fn a_deferring_presenter_keeps_pure_gpui_scrolls_on_the_display_link() {
+        let mut presenter = GesturePresenter::deferring_to_material_motion();
+        assert_eq!(
+            presenter.after_event(1.0, GesturePhase::Moving, true),
+            GestureTransition::Stay
+        );
+        assert!(!presenter.is_active());
+        assert_eq!(
+            presenter.enter_for_material_motion(1.1),
+            GestureTransition::Enter
+        );
+        assert_eq!(presenter.tick(1.2), GestureTransition::Exit);
+        assert_eq!(
+            presenter.after_event(1.5, GesturePhase::Moving, true),
+            GestureTransition::Enter,
+            "a gesture soon after native views moved enters eagerly"
+        );
+        presenter.abandon();
+        assert_eq!(
+            presenter.after_event(1.2 + MATERIAL_MEMORY, GesturePhase::Moving, true),
+            GestureTransition::Stay
+        );
     }
 
     #[test]

@@ -118,6 +118,10 @@ chromium-adaptive-dark-web-content.patch
 chromium-hidden-document-pip-focus.patch
 chromium-extension-tab-opener.patch
 chromium-hidden-window-navigate.patch
+chromium-isolated-world-trusted-events.patch
+chromium-lazy-subframe-input-hook.patch
+chromium-blink-memory-monitor-off.patch
+chromium-selector-token-collector-fast-path.patch
 chromium-win-rtl-unittest-domsub.patch
 chromium-win-mac-host-sdk-any-toolchain.patch
 chromium-win-app-message-pump.patch
@@ -138,3 +142,4 @@ chromium-win-hosted-theme-change.patch
 chromium-win-renderer-efficiency.patch
 chromium-win-app-user-model-id.patch
 chromium-win-companion-fullscreen.patch
+chromium-win-hot-cold-split.patch

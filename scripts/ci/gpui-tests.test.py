@@ -6,6 +6,8 @@ import itertools
 import json
 import os
 import re
+import select
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -21,75 +23,6 @@ spec.loader.exec_module(gpui)
 
 MODULE = re.compile(r"\bmod\s+(\w+)\s*([;{])")
 INCLUDED_SOURCE = re.compile(r"\binclude!\s*\(\s*\"([^\"]+\.rs)\"\s*\)")
-MACOS_FILE = re.compile(r"^\s*#!\[cfg\(target_os\s*=\s*\"macos\"\)\]", re.MULTILINE)
-CFG_TOKEN = re.compile(r'\w+|"(?:[^"\\]|\\.)*"|[(),=]')
-
-
-def cfg_predicate(tokens, at=0):
-    name = tokens[at]
-    if at + 1 < len(tokens) and tokens[at + 1] == "=":
-        return ("=", name, tokens[at + 2].strip('"')), at + 3
-    if at + 1 < len(tokens) and tokens[at + 1] == "(":
-        children, at = [], at + 2
-        while tokens[at] != ")":
-            child, at = cfg_predicate(tokens, at)
-            children.append(child)
-            if tokens[at] == ",":
-                at += 1
-        return (name, children), at + 1
-    return ("?", name), at + 1
-
-
-def implies_macos(predicate):
-    kind = predicate[0]
-    if kind == "=":
-        return predicate[1:] == ("target_os", "macos")
-    if kind == "all":
-        return any(implies_macos(child) for child in predicate[1])
-    if kind == "any":
-        return bool(predicate[1]) and all(implies_macos(child) for child in predicate[1])
-    if kind == "not":
-        return len(predicate[1]) == 1 and holds_off_macos(predicate[1][0])
-    return False
-
-
-def holds_off_macos(predicate):
-    kind = predicate[0]
-    if kind == "all":
-        return all(holds_off_macos(child) for child in predicate[1])
-    if kind == "any":
-        return any(holds_off_macos(child) for child in predicate[1])
-    if kind == "not":
-        return len(predicate[1]) == 1 and implies_macos(predicate[1][0])
-    return False
-
-
-def macos_cfg(condition):
-    tokens = CFG_TOKEN.findall(condition)
-    try:
-        predicate, at = cfg_predicate(tokens)
-    except IndexError:
-        return False
-    return at == len(tokens) and implies_macos(predicate)
-
-
-def macos_gate(attributes):
-    return any(macos_cfg(condition) for condition in re.findall(r"#\[cfg\((.*?)\)\]", attributes, re.DOTALL))
-
-
-def attributes_before(text, offset):
-    start = text.rfind("\n", 0, offset) + 1
-    lines = [text[start:offset]]
-    unclosed = 0
-    while start > 0:
-        previous = text.rfind("\n", 0, start - 1) + 1
-        line = text[previous:start - 1].strip()
-        if not unclosed and not (line.startswith("#[") or line.endswith("]")):
-            break
-        unclosed += line.count("]") - line.count("[")
-        lines.insert(0, line)
-        start = previous
-    return "\n".join(lines)
 
 
 def crate_roots(crate, files):
@@ -122,17 +55,20 @@ def rust_files_built_off_macos(planner, root):
     }
     full = planner.plan(packages, [], full=True)
     built_off_macos = set(full["linux_crates_csv"].split(",")) | set(full["windows_test_crates_csv"].split(","))
-    macos_only = {}
+    reached = {}
 
-    def walk(path, macos, folder):
-        if path not in files or macos_only.get(path) is False or (path in macos_only and macos):
+    def walk(path, allowed: frozenset[str], folder):
+        if not allowed or path not in files:
             return
         text = path.read_text(errors="replace")
-        macos = macos or bool(MACOS_FILE.search(text))
-        macos_only[path] = macos
-        modules = [(found, attributes_before(text, found.start())) for found in MODULE.finditer(text)]
+        effective = allowed & planner.file_inner_allowed_os(text)
+        previous = reached.get(path, frozenset())
+        if effective <= previous:
+            return
+        reached[path] = previous | effective
+        modules = [(found, planner.attributes_before(text, found.start())) for found in MODULE.finditer(text)]
         inline = [
-            (found.end() - 1, gpui.brace_end(text, found.end() - 1), found.group(1), macos_gate(attributes))
+            (found.end() - 1, gpui.brace_end(text, found.end() - 1), found.group(1), planner.attr_allowed_os(attributes))
             for found, attributes in modules if found.group(2) == "{"
         ]
         for found, attributes in modules:
@@ -141,14 +77,21 @@ def rust_files_built_off_macos(planner, root):
             name = found.group(1)
             enclosing = sorted((module for module in inline if module[0] < found.start() < module[1]), key=lambda module: module[0])
             scope = folder.joinpath(*(module[2] for module in enclosing))
-            gated = macos or macos_gate(attributes) or any(module[3] for module in enclosing)
-            named = re.search(r'#\[path\s*=\s*"([^"]+)"\]', attributes)
+            child_allowed = effective
+            for module in enclosing:
+                child_allowed &= module[3]
             base = scope if enclosing else path.parent
-            candidates = [Path(os.path.normpath(base / named.group(1)))] if named else [scope / f"{name}.rs", scope / name / "mod.rs"]
-            for child in candidates:
-                walk(child, gated, child.parent if named or child.name == "mod.rs" else child.with_suffix(""))
+            for rel, platforms in planner.module_paths(attributes):
+                path_allowed = child_allowed & platforms
+                if rel:
+                    child = Path(os.path.normpath(base / rel))
+                    walk(child, path_allowed, child.parent)
+                else:
+                    walk(scope / f"{name}.rs", path_allowed, scope / name)
+                    walk(scope / name / "mod.rs", path_allowed, scope / name)
         for found in INCLUDED_SOURCE.finditer(text):
-            walk(path.parent / found.group(1), macos or macos_gate(attributes_before(text, found.start())), folder)
+            attributes = planner.attributes_before(text, found.start())
+            walk(path.parent / found.group(1), effective & planner.attr_allowed_os(attributes), folder)
 
     for crate in crates:
         found = names.get(crate)
@@ -159,16 +102,16 @@ def rust_files_built_off_macos(planner, root):
         }
         for start in crate_roots(crate, files):
             macos = start.parent == crate / "tests" and start.stem in harnesses
-            walk(start, macos, start.parent)
+            walk(start, frozenset({"macos"}) if macos else planner.ALL_OS, start.parent)
     owned = {crate for crate in crates if names.get(crate) and names[crate].group(1) in built_off_macos}
     problems = []
     for path in sorted(files):
         relative = path.relative_to(root).as_posix()
         if not planner.mac_only(relative) or not any(path.is_relative_to(crate) for crate in owned):
             continue
-        if path not in macos_only:
+        if path not in reached:
             problems.append(f"{relative} is reached from no crate root this check reads")
-        elif macos_only[path] is False:
+        elif reached[path] != {"macos"}:
             problems.append(f"{relative} builds on Linux or Windows")
     return problems
 
@@ -193,6 +136,139 @@ class CoverageTest(unittest.TestCase):
             report["listed"] = sorted(expected if listed is None else listed)
         path.write_text(json.dumps(report))
         return path
+
+    def test_focused_macos_reuses_combined_flags_and_excludes_incidental_suites(self):
+        packages = ["ardia-ui", "ardia-shell", "ardia-hotpatch", "ardia-theme", "ardia-browsing-core"]
+        harness = ("gpui_platform", "attached_macos")
+        macos = self.reports / "macos.json"
+        builds, lists, runs = [], [], []
+        portable = "ardia-ui/ardia_ui/primitives::file_drag::tests::a_symlink_in_place_of_the_download_never_leaves_the_window"
+        native = "tests::native_menus::the_overflow_menu_matches_the_old_one"
+        selected = {f"ardia-ui/ardia_ui/{native}", "ardia-hotpatch/ardia-hotpatch/hotpatch"}
+        active = set()
+
+        def build(flags, expected, *, target_flags=("--lib", "--bins", "--tests"), active_artifacts, **options):
+            self.assertNotIn("--tests", target_flags)
+            builds.append(["--locked", *flags, *target_flags])
+            exe = self.reports / target_flags[-1]
+            active.add(exe)
+            active_artifacts.add(exe)
+            return {pair: (exe, self.reports) for pair in expected}, []
+
+        def listing(command):
+            self.assertEqual(command[:3], ["cargo", "nextest", "list"])
+            lists.append(command[command.index("--locked"):command.index("--message-format")])
+            suites = {}
+            for package, target, names in (
+                ("ardia-ui", "ardia_ui", [native, portable.split("/")[-1], "ignored"]),
+                ("ardia-hotpatch", "ardia-hotpatch", ["hotpatch"]),
+                ("ardia-ui", "unselected", ["collision", "ignored"]),
+            ):
+                suites[f"{package}::{target}"] = {
+                    "package-name": package, "binary-name": target,
+                    "testcases": {name: {"ignored": name == "ignored"} for name in names},
+                }
+            return json.dumps({"rust-suites": suites})
+
+        def run(command):
+            self.assertEqual(command[:3], ["cargo", "nextest", "run"])
+            runs.append(command[command.index("--locked"):command.index("--config-file")])
+            config = Path(command[command.index("--config-file") + 1])
+            self.assertIn("serial-bundle-script", config.read_text())
+            self.assertIn(f"test(={native})", command[-1])
+            self.assertIn("test(=hotpatch)", command[-1])
+            self.assertNotIn(portable.split("/")[-1], command[-1])
+            self.assertNotIn("collision", command[-1])
+            config.with_name("junit.xml").write_text(
+                f'<testsuite><testcase classname="ardia-ui::ardia_ui" name="{native}" />'
+                '<testcase classname="ardia-hotpatch::ardia-hotpatch" name="hotpatch" /></testsuite>'
+            )
+
+        workspace = gpui.workspace_packages()
+        with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+            stack.enter_context(patch.object(gpui, "workspace_packages", return_value=workspace))
+            stack.enter_context(patch.object(gpui, "build_all_tests", side_effect=build))
+            stack.enter_context(patch.object(gpui, "capture", side_effect=listing))
+            stack.enter_context(patch.object(gpui, "invoke", side_effect=run))
+            stack.enter_context(patch.object(gpui, "wait_for_ffmpeg"))
+            harness_run = stack.enter_context(patch.object(gpui, "run_harness_binary"))
+            prune = stack.enter_context(patch.object(gpui, "prune_stale_artifacts"))
+            gpui.run_macos(packages, macos, run_attached=True, prune_stale=True)
+            incomplete = self.write("linux", [], [], shard=(1, 1))
+            with self.assertRaisesRegex(ValueError, portable):
+                gpui.verify(macos, [incomplete])
+            linux = self.write("linux", [portable], [portable], shard=(1, 1))
+            gpui.verify(macos, [linux])
+            with self.assertRaisesRegex(ValueError, "uncovered test"):
+                gpui.verify(macos)
+        self.assertEqual(builds, [[
+            "--locked", *gpui.package_flags(["ardia-ui", "ardia-hotpatch"], [harness]),
+            "--lib", "--bin", "ardia-hotpatch", "--test", "attached_macos", "--test", "integration",
+        ]])
+        self.assertEqual(lists, builds)
+        self.assertCountEqual(runs, builds)
+        prune.assert_called_once_with(active)
+        self.assertEqual(len(active), 1)
+        harness_run.assert_called_once()
+        selected.add("gpui_platform/attached_macos/@harness")
+        self.assertEqual(json.loads(macos.read_text()), gpui.report(
+            selected | {portable}, {"ardia-ui/ardia_ui/ignored"}, selected,
+        ))
+
+    def test_focused_macos_runs_window_zoom_once_outside_nextest(self):
+        macos = self.reports / "macos.json"
+        pair = ("gpui_macos", "window_zoom")
+        exe = self.reports / "window_zoom"
+        listed = ({"rust-suites": {}}, set(), set(), {}, [])
+        with patch.object(gpui, "build_all_tests", return_value=({pair: (exe, self.reports)}, [])) as build, \
+                patch.object(gpui, "list_nextest", return_value=listed) as listing, \
+                patch.object(gpui, "run_harness_binary", return_value="") as run, contextlib.redirect_stdout(io.StringIO()):
+            gpui.run_macos(["gpui_macos"], macos)
+        build.assert_called_once()
+        self.assertEqual(build.call_args.args[1], [pair])
+        self.assertEqual(build.call_args.kwargs["target_flags"], ["--lib", "--test", "window_zoom"])
+        self.assertIn(" - (binary_id(=gpui_macos::window_zoom))", listing.call_args.kwargs["filter_expr"])
+        run.assert_called_once_with(exe, self.reports, capture_output=True)
+        self.assertEqual(json.loads(macos.read_text())["passed"], ["gpui_macos/window_zoom/@harness"])
+
+    def test_macos_batches_sharing_a_serial_group_cannot_overlap(self):
+        for pattern in ("bundle_script::", "secret_service"):
+            library = {f"demo/demo/tests::{pattern}one"}
+            integration = {f"demo/integration/{pattern}two"}
+            self.assertEqual(gpui.macos_batch_workers([library, integration]), 1)
+            self.assertEqual(gpui.macos_batch_workers([{"demo/demo/ordinary"}, integration]), 2)
+
+    def test_macos_empty_focus_never_falls_back_to_workspace_tests(self):
+        empty = ({"rust-suites": {}}, set(), set(), {}, [])
+        with patch.object(gpui, "build_all_tests", return_value=({}, [])) as build, \
+                patch.object(gpui, "list_nextest", return_value=empty) as listing, \
+                patch.object(gpui, "run_nextest") as run, contextlib.redirect_stdout(io.StringIO()):
+            macos = self.reports / "macos.json"
+            gpui.run_macos(["ardia-theme", "ardia-browsing-core"], macos, unify_packages=["gpui_apple"])
+            gpui.verify(macos)
+        build.assert_not_called()
+        listing.assert_not_called()
+        run.assert_not_called()
+
+    def test_macos_all_tests_keeps_one_unfiltered_build_list_and_run(self):
+        packages = ["ardia-theme", "ardia-browsing-core"]
+        flags = gpui.package_flags([*packages, "gpui_apple"])
+        full = ["--locked", *flags, "--lib", "--bins", "--tests"]
+        name = "ardia-theme/ardia_theme/portable"
+        suite = {"package-name": "ardia-theme", "binary-name": "ardia_theme", "testcases": {"portable": {"ignored": False}}}
+        listed = ({"rust-suites": {"ardia-theme": suite}}, {name}, set(), {}, ["ardia-theme"])
+        with patch.object(gpui, "build_all_tests", return_value=({}, [])) as build, \
+                patch.object(gpui, "list_nextest", return_value=listed) as listing, \
+                patch.object(gpui, "run_nextest", return_value={name}) as run, \
+                patch.object(gpui, "discover_selectors") as discover, contextlib.redirect_stdout(io.StringIO()):
+            macos = self.reports / "macos.json"
+            gpui.run_macos(packages, macos, all_tests=True, unify_packages=["gpui_apple"])
+            gpui.verify(macos)
+        discover.assert_not_called()
+        build.assert_called_once_with(flags, [], require_translate_shim=False, active_artifacts=None)
+        for command in (listing, run):
+            command.assert_called_once()
+            self.assertEqual(command.call_args.args[0], full)
 
     def test_linux_plus_macos_covers_full_macos_inventory(self):
         portable = "ardia-state/ardia_state/store::save"
@@ -254,6 +330,86 @@ class CoverageTest(unittest.TestCase):
 
 
 class DiscoveryTest(unittest.TestCase):
+    def test_conditional_alias_keeps_the_unconditional_test_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "lib.rs").write_text(
+                '#[cfg_attr(feature = "fast", path = "shared.rs")]\nmod desktop;\nmod shared;\n'
+            )
+            (root / "desktop.rs").touch()
+            (root / "shared.rs").write_text(
+                '#[cfg(windows)] #[test] fn works() {}\n#[cfg(windows)] mod native {}\n'
+            )
+            prefixes, direct = gpui.scan_source_tree(root, "windows")
+            self.assertEqual(direct, {("shared", "works"), ("desktop", "works")})
+            self.assertEqual(prefixes, {"shared::native::", "desktop::native::"})
+
+    def test_cfg_attr_paths_share_the_declared_test_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "lib.rs").write_text(
+                '#[cfg_attr(unix, path = "posix.rs")]\n'
+                '#[cfg_attr(not(unix), allow(dead_code), path = "other.rs")]\n'
+                'pub(crate) mod desktop;\n'
+            )
+            for backend in ("posix.rs", "other.rs"):
+                (root / backend).write_text("#[test]\nfn works() {}\n")
+            prefixes = gpui.resolve_mod_prefixes(root, list(root.glob("*.rs")))
+            for backend in ("posix.rs", "other.rs"):
+                self.assertEqual(prefixes[(root / backend).resolve()], {"desktop"})
+            self.assertNotIn("desktop::", gpui.scan_source_tree(root, "macos")[0])
+            self.assertIn("desktop::", gpui.scan_source_tree(root, "windows")[0])
+            (root / "lib.rs").write_text('#[cfg_attr(target_os = "linux", path = "posix.rs")] mod desktop;')
+            self.assertIn("desktop::", gpui.scan_source_tree(root, "macos")[0])
+
+    def test_focused_macos_selects_only_gates_and_branches_that_differ_from_linux(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "lib.rs"
+            for condition, mac, win in (
+                ("unix", False, False),
+                ("not(windows)", False, False),
+                ('any(target_os = "macos", target_os = "linux")', False, False),
+                ('target_os = "macos"', True, False),
+                ('not(any(target_os = "linux", windows))', True, False),
+                ("windows", False, True),
+                ("not(unix)", False, True),
+            ):
+                with self.subTest(condition=condition):
+                    source.write_text(
+                        f'#[cfg({condition})] mod gated {{ #[test] fn nested() {{}} }}\n'
+                        f'#[cfg({condition})] #[test] fn direct() {{}}\n'
+                        f'#[cfg_attr({condition}, allow(dead_code))] #[test] fn attr() {{}}\n'
+                        f'#[test] fn body() {{ #[cfg({condition})] work(); }}\n'
+                    )
+                    for platform, selected in (("macos", mac), ("windows", win)):
+                        prefixes, direct = gpui.scan_source_tree(source, platform)
+                        self.assertEqual(prefixes, {"gated::"} if selected else set())
+                        self.assertEqual(direct, {("", fn) for fn in ("direct", "attr", "body")} if selected else set())
+                    source.write_text(f'#![cfg({condition})]\n#[test] fn inner() {{}}')
+                    self.assertEqual(gpui.scan_source_tree(source, "macos")[0], {""} if mac else set())
+            source.write_text(
+                '#[cfg_attr(unix, allow(dead_code))] mod shared {}\n'
+                '#[cfg_attr(target_os = "macos", allow(dead_code))] mod native {}\n'
+                '#[cfg(unix)] mod posix {\n'
+                '    #[test] fn shared() { if cfg!(unix) {} }\n'
+                '    #[test] fn darwin() { if cfg!(target_os = "macos") {} }\n'
+                '    #[test] fn fallback() { if cfg!(target_os = "linux") {} }\n'
+                '}\n'
+            )
+            self.assertEqual(gpui.scan_source_tree(source, "macos"), (
+                {"native::"}, {("posix", "darwin"), ("posix", "fallback")},
+            ))
+
+    def test_darwin_filesystem_and_vault_calls_keep_native_coverage(self):
+        fs = gpui.discover_selectors("ardia-fs")
+        for module in ("posix", "beneath", "opened_file", "atomic", "file_coordination"):
+            self.assertTrue(gpui.is_selected(fs, "ardia_fs", f"{module}::tests::example"))
+        sync = gpui.discover_selectors("ardia-sync")
+        self.assertTrue(gpui.is_selected(sync, "ardia_sync", "tests::vault_creation_write_and_read_safety_guards"))
+        self.assertFalse(gpui.is_selected(
+            sync, "ardia_sync", "store::migrate::tests::discarding_never_follows_a_linked_legacy_copy",
+        ))
+
     def test_focused_windows_includes_tests_that_read_windows_release_inputs(self):
         selectors = gpui.discover_selectors("ardia-app", platform="windows")
         self.assertTrue(gpui.is_selected(
@@ -267,13 +423,16 @@ class DiscoveryTest(unittest.TestCase):
     def test_discovers_macos_modules_and_direct_tests(self):
         ui_selectors = gpui.discover_selectors("ardia-ui")
         self.assertTrue(gpui.is_selected(
-            ui_selectors, "ardia_ui", "tests::shortcut_rebinds::cmd_d_duplicates_once_bookmark_lets_it_go",
+            ui_selectors, "ardia_ui", "tests::native_menus::the_overflow_menu_matches_the_old_one",
         ))
         self.assertTrue(gpui.is_selected(
             ui_selectors, "ardia_ui", "primitives::web_image::platform::tests::a_null_from_image_io_is_never_released",
         ))
         self.assertTrue(gpui.is_selected(
             ui_selectors, "ardia_ui", "tests::a11y_coverage::old_labels_in_peek",
+        ))
+        self.assertFalse(gpui.is_selected(
+            ui_selectors, "ardia_ui", "tests::shortcut_rebinds::cmd_d_duplicates_once_bookmark_lets_it_go",
         ))
         self.assertFalse(gpui.is_selected(
             ui_selectors, "ardia_ui", "tests::strip_reveal::opening_a_wide_group_reveals_the_selected_member_not_the_group_start",
@@ -292,6 +451,10 @@ class DiscoveryTest(unittest.TestCase):
         ))
         app_selectors = gpui.discover_selectors("ardia-app")
         self.assertTrue(gpui.is_selected(
+            app_selectors, "ardia_app",
+            "control_peer::macos::a_failed_lookup_with_a_null_pointer_is_an_unknown_peer_and_releases_nothing",
+        ))
+        self.assertTrue(gpui.is_selected(
             app_selectors, "integration", "macos_integration::private_pasteboard::concealed_type",
         ))
         self.assertTrue(gpui.is_selected(
@@ -306,12 +469,13 @@ class DiscoveryTest(unittest.TestCase):
         ))
 
     def test_expected_macos_harnesses_cover_every_workspace_custom_harness(self):
-        crates = sorted(path.name for path in (gpui.REPO / "crates").iterdir() if (path / "Cargo.toml").exists())
+        crates = sorted(gpui.workspace_packages())
         harnesses = gpui.expected_macos_harnesses(crates, run_visual=True, run_attached=True)
         self.assertIn(("ardia-engine", "appkit_main_thread"), harnesses)
         self.assertIn(("ardia-engine", "framework_load"), harnesses)
         self.assertIn(("ardia-app", "webkit_native"), harnesses)
         self.assertIn(("ardia-ui", "shots"), harnesses)
+        self.assertIn(("gpui_macos", "window_zoom"), harnesses)
         self.assertIn(("gpui_platform", "attached_macos"), harnesses)
         self.assertNotIn(("ardia-app", "refusal_dialog_attached"), harnesses)
         self.assertNotIn(("ardia-app-host", "fake_engine"), harnesses)
@@ -426,11 +590,12 @@ class DiscoveryTest(unittest.TestCase):
             self.assertEqual(text.count("[[profile.ci.overrides]]"), 2 if serial_bundle_script else 1)
 
     def test_unified_package_flags_include_harness_packages_and_features(self):
-        linux_flags = gpui.package_flags(["ardia-app", "ardia-import-readers", "ardia-fs", "ardia-sync", "ardia-webkit", "ardia-state"], gpui.LINUX_HARNESSES)
+        linux_flags = gpui.package_flags(["ardia-app", "ardia-import-readers", "ardia-fs", "ardia-platform", "ardia-sync", "ardia-webkit", "ardia-state"], gpui.LINUX_HARNESSES)
         self.assertIn("gpui_platform", linux_flags)
         self.assertIn("ardia-app-host", linux_flags)
         self.assertIn("ardia-import-readers/test-hooks", linux_flags)
         self.assertIn("ardia-fs/test-hooks", linux_flags)
+        self.assertIn("ardia-platform/test-hooks", linux_flags)
         self.assertIn("ardia-sync/test-hooks", linux_flags)
         self.assertIn("ardia-webkit/test-hooks", linux_flags)
         self.assertIn("ardia-state/test-hooks", linux_flags)
@@ -442,6 +607,7 @@ class DiscoveryTest(unittest.TestCase):
         self.assertNotIn("gpui_platform/x11", win_flags)
         self.assertNotIn("ardia-import-readers/test-hooks", win_flags)
         self.assertNotIn("ardia-fs/test-hooks", win_flags)
+        self.assertNotIn("ardia-platform/test-hooks", win_flags)
         self.assertNotIn("ardia-sync/test-hooks", win_flags)
         self.assertNotIn("ardia-webkit/test-hooks", win_flags)
         self.assertNotIn("ardia-state/test-hooks", win_flags)
@@ -746,7 +912,7 @@ class RunnerTest(unittest.TestCase):
         with patch.object(gpui, "list_libtests", side_effect=lambda exe, _m, *, ignored=False: listings[exe, ignored]):
             linux_jobs, linux_expected, _ = gpui.linux_libtest_jobs(standard, ["ardia-app"])
         self.assertEqual(win_expected, linux_expected)
-        self.assertEqual(gpui.libtest_test_weight("adopt::tests::backup_manifest_scan_and_partial_limits_are_enforced"), 20)
+        self.assertEqual(gpui.libtest_test_weight("adopt::tests::backup_manifest_scan_and_partial_limits_are_enforced"), 500)
         for label, jobs in (("windows", win_jobs), ("linux", linux_jobs)):
             by_name = {name: job for job in jobs for name in job.names}
             for prefix in ("race_lab::", "adopt::tests::", "shutdown_exit::"):
@@ -754,7 +920,7 @@ class RunnerTest(unittest.TestCase):
                 self.assertTrue(matched, label)
                 for name in matched:
                     self.assertEqual(by_name[name].names, [name], f"{label}: {name}")
-            self.assertEqual(by_name["adopt::tests::backup_manifest_scan_and_partial_limits_are_enforced"].weight, 20)
+            self.assertEqual(by_name["adopt::tests::backup_manifest_scan_and_partial_limits_are_enforced"].weight, 500)
             self.assertFalse(by_name["adopt::tests::backup_manifest_scan_and_partial_limits_are_enforced"].race)
             if label == "windows":
                 self.assertTrue(all(by_name[f"race_lab::{k}"].race for k in "abcde"))
@@ -789,6 +955,129 @@ class RunnerTest(unittest.TestCase):
             ],
         )
 
+    def test_linux_starts_expensive_ui_sweeps_on_separate_shards_before_ordinary_batches(self):
+        heavy = {
+            "tests::titlebar_double_click_targets::double_clicking_any_top_bar_control_high_or_centred_never_zooms": 1000,
+            "tests::config_matrix::the_fast_matrix_matches_its_baseline_for_folds_in_the_sidebar": 1150,
+            "tests::top_apps_boundary::a_row_swept_across_six_top_apps_and_collapsed_pinned_folders_never_flips_back": 1000,
+            "tests::top_apps_boundary::a_row_swept_across_nine_top_apps_and_collapsed_pinned_folders_never_flips_back": 1000,
+            "tests::nested_fold::nested_folds_of_400_tabs_with_the_active_tab_outside_stay_inside_the_frame_budget": 150,
+        }
+        ordinary = [
+            "onboarding::overlay_motion::tests::leaving_fades_out_and_grows_the_card_over_400ms",
+            "sidebar::strip_layout::tests::dragging_past_a_neighbours_centre_moves_the_slot",
+            "tests::nested_fold::nested_folds_of_20_tabs_with_the_active_tab_outside_stay_inside_the_frame_budget",
+            "tests::titlebar_double_click_targets::double_clicking_the_top_of_the_page_never_zooms",
+        ]
+        standard = [("ardia-ui", "ardia_ui", ("lib",), Path("ardia_ui"), self.scratch)]
+        with patch.object(gpui, "list_libtests", side_effect=[[], [*ordinary, *heavy]]):
+            jobs, expected, _ = gpui.linux_libtest_jobs(standard, ["ardia-ui"])
+        shards = [gpui.shard_libtest_jobs(jobs, index, 5) for index in range(1, 6)]
+        self.assertEqual(
+            {tuple(job.names): job.weight for shard in shards for job in shard[:1]},
+            {(name,): weight for name, weight in heavy.items()},
+        )
+        self.assertEqual([job.names for shard in shards for job in shard[1:]], [ordinary])
+        self.assertCountEqual((job.identity(n) for shard in shards for job in shard for n in job.names), expected)
+
+    def test_linux_balances_full_sweeps_and_starts_state_outliers_before_batches(self):
+        sweeps = [
+            f"tests::top_apps_boundary::a_row_swept_across_{layout}_top_apps_and_collapsed_pinned_folders_never_flips_back"
+            for layout in ("three", "six", "nine", "balanced")
+        ]
+        titlebar = "tests::titlebar_double_click_targets::double_clicking_any_top_bar_control_high_or_centred_never_zooms"
+        folds = "tests::config_matrix::the_fast_matrix_matches_its_baseline_for_folds_in_the_sidebar"
+        displays = "tests::top_apps_scale::top_apps_keep_their_columns_on_1x_and_3x_displays"
+        placement = "groups_placement_io_scale::scale_benchmarks_groups_placement_cycle_pin_unload_and_bookmarks"
+        cold_init = "race_lab::cold_init::class3_sync_cold_init"
+        ui = [
+            *sweeps, titlebar, folds, displays,
+            "tests::top_apps_boundary::a_row_held_at_the_edge_of_six_top_apps_settles_from_above",
+            "tests::top_apps_boundary::a_row_held_at_the_edge_of_six_top_apps_settles_from_below",
+            "tests::top_apps_scale::top_apps_keep_their_columns_at_every_fractional_scale",
+            "tests::config_matrix::the_fast_matrix_matches_its_baseline_for_keys_in_the_sidebar",
+            "tests::config_matrix::the_fast_matrix_matches_its_baseline_for_folds_in_the_top_strip",
+            *(f"tests::nested_fold::nested_folds_of_400_tabs_with_the_active_tab_{active}_stay_inside_the_frame_budget"
+              for active in ("inner", "outer", "outside")),
+        ]
+        state = [
+            "store::a_stale_base_is_refused_so_a_dispatch_in_between_is_never_lost",
+            placement,
+            "reduce_scale::a_page_update_and_a_tab_switch_cost_at_scale",
+            "action_sequences::any_sequence_of_actions_keeps_the_state_consistent",
+        ]
+        app = [
+            cold_init,
+            "race_lab::control_writes::class6_a_reply_only_writes_while_its_request_is_still_the_latest",
+            "adopt::tests::backup_manifest_scan_and_partial_limits_are_enforced",
+            "gpui_chaos_isolation::seeded_shared_top_apps_and_link_isolation",
+            "os_secrets::secret_service::test",
+        ]
+        standard = [
+            ("ardia-app", "ardia_app", ("lib",), Path("app"), self.scratch),
+            ("ardia-state", "integration", ("test",), Path("state"), self.scratch),
+            ("ardia-ui", "ardia_ui", ("lib",), Path("ui"), self.scratch),
+        ]
+        ordinary = [f"store::fast_{n}" for n in range(1600)]
+        with patch.object(gpui, "list_libtests", side_effect=[[], app, [], state + ordinary, [], ui]):
+            jobs, expected, _ = gpui.linux_libtest_jobs(standard, [row[0] for row in standard])
+        shards = [gpui.shard_libtest_jobs(jobs, i, 5) for i in range(1, 6)]
+        self.assertCountEqual((j.identity(n) for shard in shards for j in shard for n in j.names), expected)
+        weights = [sum(j.weight for j in shard) for shard in shards]
+        self.assertLessEqual(max(weights) - min(weights), 4)
+        leaders = {*sweeps, titlebar, folds, cold_init}
+        for count in (8, 12):
+            partitions = [gpui.shard_libtest_jobs(jobs, i, count) for i in range(1, count + 1)]
+            self.assertCountEqual((j.identity(n) for shard in partitions for j in shard for n in j.names), expected)
+            loads = [sum(j.weight for j in shard) for shard in partitions]
+            self.assertLessEqual(max(loads), min(loads) * 1.03)
+            if count == 12:
+                slow = leaders | {placement, displays}
+                self.assertEqual(sum(any(j.names[0] in slow for j in shard) for shard in partitions), len(slow))
+        outliers = set(ui + state)
+        for shard in shards:
+            started = []
+            with contextlib.redirect_stdout(io.StringIO()):
+                gpui.run_libtest_jobs(
+                    shard[::-1], workers=1, race_limit=1, race_first=False,
+                    run_job=lambda job: started.append(job) or set(job.names),
+                )
+            self.assertIn(started[0].names[0], leaders)
+            self.assertEqual([j.weight for j in started], sorted((j.weight for j in shard), reverse=True))
+            for job in started:
+                if outliers.intersection(job.names):
+                    self.assertEqual(len(job.names), 1)
+                    self.assertGreater(job.weight, gpui.LIBTEST_SECRET_SERVICE_WEIGHT)
+
+    def test_linux_splits_slow_ui_and_app_batches_and_frontloads_timeouts(self):
+        ui = [
+            "onboarding::setup_code::tests::lines_describe_what_a_code_brings",
+            "sidebar::strip_counts::tests::scrolls_stalls_and_picks_after_a_scroll_are_counted_per_strip",
+            "tests::ntp_placement::command_t_in_minimalism_after_an_engine_backed_new_tab_opens_the_command_bar",
+            "tests::toast_frames::copying_again_keeps_the_shown_toast_in_place_instead_of_dropping_it_in_again",
+            "popovers::toast::tests::a_pointer_that_jumps_to_the_next_toast_restarts_the_one_it_left",
+            "site::tests::prompt_input_waits_for_the_prompt_to_settle",
+            "tests::peek_split_find::peek_commands_close_promote_zoom_mute_and_find_act_on_the_peek",
+            "tests::window_forget::a_closed_browser_window_leaves_no_per_window_state_behind",
+        ]
+        app = [
+            "extension_package::tests::missing_manifest_and_bad_locales_answer_the_old_errors",
+            "notifications::platform::freedesktop::tests::an_unanswered_fresh_portal_post_is_withdrawn_using_its_reserved_id",
+            "shutdown_exit::a_write_that_finishes_but_fails_still_lets_the_quit_end_with_exit_0",
+        ]
+        standard = [
+            ("ardia-app", "ardia_app", ("lib",), Path("app"), self.scratch),
+            ("ardia-ui", "ardia_ui", ("lib",), Path("ui"), self.scratch),
+        ]
+        with patch.object(gpui, "list_libtests", side_effect=[[], app, [], ui]):
+            jobs, expected, _ = gpui.linux_libtest_jobs(standard, ["ardia-app", "ardia-ui"])
+        shards = [gpui.shard_libtest_jobs(jobs, i, 12) for i in range(1, 13)]
+        self.assertCountEqual((j.identity(n) for shard in shards for j in shard for n in j.names), expected)
+        self.assertEqual(sum(bool(shard) for shard in shards), len(expected))
+        weights = {job.names[0]: job.weight for job in jobs}
+        for timeout in app[1:]:
+            self.assertGreater(weights[timeout], weights[app[0]])
+
     def test_shard_libtest_jobs_spreads_heavy_singletons_and_race_jobs_evenly(self):
         app, integ, ui = Path("a.exe"), Path("i.exe"), Path("u.exe")
         jobs = [
@@ -820,6 +1109,44 @@ class RunnerTest(unittest.TestCase):
         weights = [sum(job.weight for job in shard) for shard in shards]
         self.assertLessEqual(max(weights) - min(weights), 12)
         self.assertEqual(gpui.shard_libtest_jobs(jobs, 1, 1), jobs)
+        initial = gpui.windows_shard_initial_loads(gpui.WINDOWS_HARNESSES, ["ardia-app", "gpui_windows"], 5)
+        self.assertEqual(initial, [720, 360, 120, 120, 0])
+        control_job = gpui.LibtestJob(
+            "ardia-app",
+            "ardia_app",
+            app,
+            self.scratch,
+            ["race_lab::control_writes::class6_a_reply_only_writes_while_its_request_is_still_the_latest"],
+            race=True,
+        )
+        adopt_job = gpui.LibtestJob(
+            "ardia-app",
+            "ardia_app",
+            app,
+            self.scratch,
+            ["adopt::tests::backup_manifest_scan_and_partial_limits_are_enforced"],
+        )
+        self.assertEqual(control_job.weight, 900)
+        self.assertEqual(adopt_job.weight, 500)
+        weighted = [
+            gpui.shard_libtest_jobs([control_job, adopt_job, *jobs], index, 5, initial_loads=initial)
+            for index in range(1, 6)
+        ]
+        self.assertIn(control_job, weighted[4])
+        self.assertNotIn(adopt_job, weighted[4])
+        self.assertEqual(sum(len(shard) for shard in weighted), len(jobs) + 2)
+
+    def test_windows_reserves_capacity_for_the_long_control_write_exploration(self):
+        standard = [("ardia-app", "ardia_app", ("lib",), Path("app.exe"), self.scratch)]
+        names = [gpui.CONTROL_WRITE_ORDERINGS, *[f"race_lab::other{i}" for i in range(99)]]
+        names.extend(f"ordinary{i}" for i in range(24000))
+        with patch.object(gpui, "list_libtests", side_effect=[[], names]):
+            jobs, expected, _ = gpui.windows_libtest_jobs(standard, ["ardia-app"])
+        initial = gpui.windows_shard_initial_loads(gpui.WINDOWS_HARNESSES, ["ardia-app", "gpui_windows"], 5)
+        shards = [gpui.shard_libtest_jobs(jobs, i, 5, initial_loads=initial) for i in range(1, 6)]
+        self.assertEqual([job.names for job in shards[4] if job.race], [[gpui.CONTROL_WRITE_ORDERINGS]])
+        self.assertLess(len(shards[4]), min(map(len, shards[:4])) / 2)
+        self.assertCountEqual([job.identity(n) for shard in shards for job in shard for n in job.names], expected)
 
     def test_libtest_jobs_run_everything_before_reporting_every_failure(self):
         jobs = [gpui.LibtestJob("p", "t", Path("x.exe"), self.scratch, [name]) for name in ("a", "b", "c")]
@@ -951,6 +1278,91 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("\u201cexpected \u2713 got \u2717\u201d", message)
         self.assertEqual(seen[0], ("utf-8", "replace", None))
 
+    def test_chunk_and_harness_timeouts_are_independent_and_below_job_limits(self):
+        for chunk, harness, expected in [("", "", (180, 600)), ("7", "29", (7, 29))]:
+            with patch.dict(os.environ, GPUI_TESTS_CHUNK_TIMEOUT=chunk, GPUI_TESTS_HARNESS_TIMEOUT=harness):
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                self.assertEqual((module.LIBTEST_CHUNK_TIMEOUT, module.HARNESS_TIMEOUT), expected)
+        for value in ("0", "-1", "1800", "invalid"):
+            with patch.dict(os.environ, GPUI_TESTS_CHUNK_TIMEOUT=value), self.assertRaisesRegex(SystemExit, "CHUNK_TIMEOUT"):
+                spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX process group")
+    def test_chunk_timeout_kills_a_child_holding_the_log_and_prints_every_test(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        program = self.scratch / "stuck-libtest"
+        program.write_text(
+            "#!/usr/bin/env python3\nimport os, time\n"
+            "if os.fork() == 0:\n"
+            "    print('test io::read ... waiting for pipe', flush=True)\n"
+            f"    os.write({writer}, b'!')\n"
+            "time.sleep(30)\n"
+        )
+        program.chmod(0o755)
+        names = ["io::open", "io::read", "io::write", "io::close"]
+        job = gpui.LibtestJob("ardia-app", "ardia_app", program, self.scratch, names)
+        popen = subprocess.Popen
+
+        def launch(*args, **kwargs):
+            process = popen(*args, pass_fds=(writer,), **kwargs)
+            os.close(writer)
+            self.assertTrue(select.select([reader], [], [], 5)[0])
+            self.assertEqual(os.read(reader, 1), b"!")
+            return process
+
+        with patch.object(gpui, "LIBTEST_CHUNK_TIMEOUT", 0), patch.object(subprocess, "Popen", side_effect=launch), \
+                contextlib.redirect_stdout(io.StringIO()) as progress, self.assertRaises(ValueError) as caught:
+            gpui.run_libtest_jobs([job], workers=2, race_limit=1)
+        self.assertTrue(select.select([reader], [], [], 5)[0])
+        self.assertEqual(os.read(reader, 1), b"")
+        output = progress.getvalue()
+        for detail in ["TIMEOUT", "ardia-app/ardia_app", program.name, *names, "waiting for pipe"]:
+            self.assertIn(detail, output)
+        self.assertLess(output.index("waiting for pipe"), output.index("FAILED"))
+        self.assertIn("timed out", str(caught.exception))
+
+    def test_windows_harness_timeout_kills_the_tree_and_falls_back_if_taskkill_fails(self):
+        exe = self.scratch / "attached_windows.exe"
+        for failure in (None, subprocess.CalledProcessError(1, "taskkill"), OSError(), subprocess.TimeoutExpired("taskkill", 10)):
+            with self.subTest(failure=failure), contextlib.ExitStack() as stack:
+                progress = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                stack.enter_context(patch.object(gpui.os, "name", "nt"))
+                stack.enter_context(patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True))
+                popen = stack.enter_context(patch.object(subprocess, "Popen"))
+                kill = stack.enter_context(patch.object(subprocess, "run", side_effect=failure))
+                process = popen.return_value
+                process.pid = 123
+                process.wait.side_effect = [subprocess.TimeoutExpired(str(exe), gpui.HARNESS_TIMEOUT), 1]
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    gpui.run_harness_binary(exe, self.scratch, capture_output=True)
+                self.assertEqual(popen.call_args.kwargs["creationflags"], 512)
+                self.assertTrue(popen.call_args.kwargs["stdout"].closed)
+                self.assertEqual(kill.call_args.args[0], ["taskkill", "/PID", "123", "/T", "/F"])
+                self.assertTrue(kill.call_args.kwargs["check"])
+                self.assertLess(kill.call_args.kwargs["timeout"], 30)
+                self.assertEqual(process.kill.call_count, int(failure is not None))
+                self.assertEqual(process.wait.call_args_list[0].kwargs["timeout"], gpui.HARNESS_TIMEOUT)
+                self.assertEqual(process.wait.call_count, 2)
+                self.assertIn(f"TIMEOUT after {gpui.HARNESS_TIMEOUT}s: harness {exe.name}", progress.getvalue())
+
+    def test_chunk_timeout_stops_the_queue_and_wakes_workers_waiting_for_race_slots(self):
+        jobs = [gpui.LibtestJob("p", "t", Path("x"), self.scratch, [str(i)], race=True) for i in range(5)]
+        active = threading.Barrier(2, timeout=5)
+        ran = []
+
+        def run(job):
+            ran.append(job)
+            active.wait()
+            raise subprocess.TimeoutExpired(job.names, 180)
+
+        with contextlib.redirect_stdout(io.StringIO()) as progress, self.assertRaises(ValueError) as caught:
+            gpui.run_libtest_jobs(jobs, workers=4, race_limit=2, run_job=run)
+        self.assertCountEqual(ran, jobs[:2])
+        self.assertIn("cancelled 3 queued chunks", progress.getvalue())
+        self.assertEqual(str(caught.exception).count("timed out"), 2)
+
     def test_a_chunk_returns_when_it_exits_even_if_a_child_keeps_its_output_open(self):
         if gpui.os.name == "nt":
             self.skipTest("needs a POSIX shell")
@@ -996,7 +1408,7 @@ class RunnerTest(unittest.TestCase):
     def test_windows_runs_chunked_libtests_then_its_harnesses_one_at_a_time_beside_doctests(self):
         doc_started = threading.Event()
 
-        def doctests(pkg_flags):
+        def doctests(pkg_flags, packages):
             doc_started.set()
             self.note(("doctests",))
             return 7, 1
@@ -1049,7 +1461,7 @@ class RunnerTest(unittest.TestCase):
         expected = {"gpui_windows/gpui_windows/w"}
         with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
             built = stack.enter_context(patch.object(
-                gpui, "build_all_tests", return_value=(self.executables([("gpui_platform", "attached_windows")]), []),
+                gpui, "build_focused_windows_tests", return_value=(self.executables([("gpui_platform", "attached_windows")]), [], []),
             ))
             stack.enter_context(patch.object(gpui, "windows_libtest_jobs", return_value=(jobs, expected, set())))
             stack.enter_context(patch.object(gpui, "run_libtest_jobs", return_value=expected))
@@ -1058,11 +1470,32 @@ class RunnerTest(unittest.TestCase):
             gpui.run_windows(["gpui_windows"], self.scratch / "windows.json", run_harnesses="focused")
         docs.assert_not_called()
         self.assertEqual(built.call_args.args[1], [("gpui_platform", "attached_windows")])
-        self.assertIn("gpui_platform", built.call_args.args[0])
+        self.assertEqual(built.call_args.args[0], ["gpui_windows"])
         self.assertEqual([call.args[0] for call in ran.call_args_list], [Path("attached_windows")])
         result = json.loads((self.scratch / "windows.json").read_text())
         self.assertEqual(result["harnesses"], ["gpui_platform/attached_windows"])
         self.assertEqual(result["passed"], ["gpui_windows/gpui_windows/w"])
+
+    def test_focused_windows_runs_and_verifies_a_harness_without_libtests(self):
+        report = self.scratch / "harness.json"
+        workspace = {
+            "portable": {"manifest_path": "portable/Cargo.toml", "targets": [{"name": "portable", "kind": ["lib"]}]},
+            "gpui_platform": {"manifest_path": "gpui_platform/Cargo.toml", "targets": [{"name": "attached_windows", "kind": ["test"]}]},
+        }
+        with patch.object(gpui, "workspace_packages", return_value=workspace), \
+                patch.object(gpui, "build_all_tests", return_value=(self.executables(gpui.WINDOWS_PLATFORM_HARNESSES), [])) as built, \
+                patch.object(gpui, "run_harness_binary", return_value="") as ran, \
+                patch.object(gpui, "run_doctests") as docs, contextlib.redirect_stdout(io.StringIO()):
+            gpui.run_windows(["portable"], report, run_harnesses="focused")
+            gpui.verify_shards("windows", [report])
+        built.assert_called_once()
+        self.assertEqual(built.call_args.args[0], ["-p", "gpui_platform"])
+        self.assertEqual(built.call_args.kwargs["target_flags"], ["--test", "attached_windows"])
+        ran.assert_called_once()
+        docs.assert_not_called()
+        self.assertEqual(json.loads(report.read_text())["listed"], [])
+        with self.assertRaisesRegex(ValueError, "zero tests listed"):
+            gpui.windows_libtest_jobs([], ["gpui_windows"], focused=True)
 
     def run_windows_shard(self, jobs, shard, ran):
         every_test = {job.identity(name) for job in jobs for name in job.names}
@@ -1071,7 +1504,7 @@ class RunnerTest(unittest.TestCase):
             ran.append([job.names for job in dealt])
             return {job.identity(name) for job in dealt for name in job.names}
 
-        def doctests(pkg_flags):
+        def doctests(pkg_flags, packages):
             self.note(("doctests", shard))
             return 7, 1
 
@@ -1095,6 +1528,28 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(built.call_args.args[1], list(gpui.WINDOWS_HARNESSES))
         return json.loads(output.read_text())
 
+    def test_focused_windows_shares_340_tests_and_87_chunks_with_the_attached_shard(self):
+        packages = ["ardia-app", "ardia-app-host", "gpui_windows"]
+        harnesses = gpui.windows_harnesses("focused", packages)
+        loads = gpui.windows_shard_initial_loads(harnesses, packages, 2)
+        jobs = [
+            gpui.LibtestJob(package, target, Path(target), self.scratch, chunk)
+            for package, target, size in (
+                ("ardia-app", "ardia_app", 171), ("ardia-app", "integration", 4),
+                ("ardia-app-host", "ardia_app_host", 2), ("gpui_windows", "gpui_windows", 162),
+            )
+            for chunk in gpui.libtest_chunks([f"test{i}" for i in range(size)], gpui.LIBTEST_CHUNK_TESTS)
+        ]
+        jobs.append(gpui.LibtestJob("ardia-app", "ardia_app", Path("ardia_app"), self.scratch, ["shutdown_exit::test"]))
+        self.assertEqual((sum(len(job.names) for job in jobs), len(jobs)), (340, 87))
+        shards = [gpui.shard_libtest_jobs(jobs, i, 2, initial_loads=loads) for i in (1, 2)]
+        self.assertCountEqual(shards[0] + shards[1], jobs)
+        self.assertGreaterEqual(min(map(len, shards)), len(jobs) // 4)
+        self.assertEqual(gpui.windows_shard_harnesses(harnesses, 1, 2), [harnesses[0]])
+        self.assertEqual(gpui.windows_shard_harnesses(harnesses, 2, 2), harnesses[1:])
+        totals = [load + sum(job.weight for job in shard) for load, shard in zip(loads, shards)]
+        self.assertLessEqual(abs(totals[0] - totals[1]), gpui.LIBTEST_CHUNK_TESTS)
+
     def test_windows_shards_split_every_chunk_exactly_once_and_share_one_build(self):
         jobs = [
             gpui.LibtestJob("ardia-app", "ardia_app", Path("a.exe"), self.scratch, [f"race_lab::r{i}"], race=True)
@@ -1109,7 +1564,8 @@ class RunnerTest(unittest.TestCase):
             reports.append(self.run_windows_shard(jobs, (index, 3), ran))
         dealt = [names for shard in ran for names in shard]
         self.assertEqual(sorted(map(tuple, dealt)), sorted(tuple(job.names) for job in jobs))
-        self.assertTrue(all(shard for shard in ran))
+        self.assertLessEqual(len(reports[0]["passed"]), len(reports[1]["passed"]))
+        self.assertLessEqual(len(reports[0]["passed"]), len(reports[2]["passed"]))
         passed = [set(report["passed"]) for report in reports]
         self.assertEqual(set().union(*passed), every_test)
         self.assertEqual(sum(map(len, passed)), len(every_test))
@@ -1183,11 +1639,11 @@ class RunnerTest(unittest.TestCase):
 
     def test_slow_libtest_chunks_name_their_tests(self):
         jobs = [gpui.LibtestJob("ardia-app", "ardia_app", Path("a.exe"), self.scratch, ["slow_one", "slow_two"])]
-        clock = itertools.count(0.0, gpui.LIBTEST_SLOW_SECONDS + 1.0)
+        clock = itertools.count(0.0, 25.3)
         out = io.StringIO()
         with patch.object(gpui.time, "monotonic", side_effect=lambda: next(clock)), contextlib.redirect_stdout(out):
             gpui.run_libtest_jobs(jobs, workers=1, race_limit=1, run_job=lambda job: set(job.names))
-        self.assertRegex(out.getvalue(), r"2 test\(s\) in \d+\.\ds: slow_one slow_two")
+        self.assertIn("2 test(s) in 25.3s: slow_one slow_two", out.getvalue())
         fast = itertools.count(0.0, 1.0)
         out = io.StringIO()
         with patch.object(gpui.time, "monotonic", side_effect=lambda: next(fast)), contextlib.redirect_stdout(out):
@@ -1220,7 +1676,7 @@ class RunnerTest(unittest.TestCase):
             self.note(("nextest", shard, options.get("partition")))
             return listing[shard][1]
 
-        def doctests(pkg_flags):
+        def doctests(pkg_flags, packages):
             self.note(("doctests", shard))
             return 5, 1
 
@@ -1269,7 +1725,7 @@ class RunnerTest(unittest.TestCase):
             self.run_linux_shard((2, 2), listing)
 
     def test_linux_harnesses_do_not_pull_in_unaffected_crates(self):
-        stack, mocks = self.portable_mocks(gpui.LINUX_HARNESSES, lambda flags: (0, 0))
+        stack, mocks = self.portable_mocks(gpui.LINUX_HARNESSES, lambda flags, packages: (0, 0))
         with stack, contextlib.redirect_stdout(io.StringIO()):
             built = stack.enter_context(mocks[0])
             for mock in mocks[1:]:
@@ -1279,7 +1735,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(built.call_args.args[1], [("ardia-app", "refusal_dialog_attached")])
 
     def test_linux_runs_nextest_and_each_harness_on_its_own_display(self):
-        stack, mocks = self.portable_mocks(gpui.LINUX_HARNESSES, lambda pkg_flags: (0, 0))
+        stack, mocks = self.portable_mocks(gpui.LINUX_HARNESSES, lambda pkg_flags, packages: (0, 0))
         with stack, contextlib.redirect_stdout(io.StringIO()):
             for mock in mocks:
                 stack.enter_context(mock)
@@ -1313,7 +1769,10 @@ class RunnerTest(unittest.TestCase):
         self.assertIn(("ardia-app", "hosted_input"), serial)
         self.assertIn(("ardia-app", "native_windows"), serial)
 
-        webkit_started = threading.Event()
+        concurrent = threading.Barrier(len(own_lane) + 1, timeout=5)
+        clippy_started = threading.Event()
+        attached_started = threading.Event()
+        headless_started = threading.Barrier(len(headless) + 1, timeout=5)
         scale_session = gpui.os.environ.get("ARDIA_SCALE_SESSION_DIR")
         listed = (
             {"rust-suites": {"ardia-app": {"package-name": "ardia-app", "binary-name": "ardia_app",
@@ -1322,36 +1781,118 @@ class RunnerTest(unittest.TestCase):
         )
 
         def nextest(*args, **kwargs):
-            self.assertTrue(webkit_started.wait(5), "webkit_native never ran beside nextest")
+            concurrent.wait()
             self.note(("nextest",))
             return {"ardia-app/ardia_app/a"}
 
         def harness(exe, manifest_dir, **options):
-            if exe.name == "webkit_native":
-                webkit_started.set()
+            if exe.name in ("webkit_native", "webkit_tab_stores"):
+                concurrent.wait()
+                self.assertTrue(clippy_started.wait(5), "Clippy waited for WebKit")
+            if exe.name in ("scale", "shots"):
+                part = options.get("env_extra", {}).get("ARDIA_SCALE_PART")
+                if exe.name == "scale":
+                    self.note(("scale part", part))
+                if part in (None, "owner"):
+                    headless_started.wait()
+                self.assertTrue(attached_started.wait(5), "headless blocked the attached harness")
             self.note(("harness", exe.name))
-            if exe.name == "scale":
-                self.note(("scale part", options.get("env_extra", {}).get("ARDIA_SCALE_PART")))
+            if exe.name == "attached_macos":
+                attached_started.set()
             return ""
+
+        def start_clippy(crates):
+            headless_started.wait()
+            self.note(("clippy",))
+            clippy_started.set()
+            return "lint"
 
         with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
             stack.enter_context(patch.object(gpui, "build_all_tests", return_value=(self.executables(harnesses), [])))
             stack.enter_context(patch.object(gpui, "list_nextest", return_value=listed))
             stack.enter_context(patch.object(gpui, "run_nextest", side_effect=nextest))
             stack.enter_context(patch.object(gpui, "run_harness_binary", side_effect=harness))
+            stack.enter_context(patch.object(gpui, "start_clippy", side_effect=start_clippy))
+            stack.enter_context(patch.object(gpui, "finish_clippy", side_effect=lambda lint: self.note(("finished",))))
+            stack.enter_context(patch.object(gpui, "wait_for_ffmpeg", side_effect=lambda: self.note(("ffmpeg",))))
             gpui.run_macos(
                 ["ardia-app", "ardia-engine", "ardia-ui"], self.scratch / "macos.json",
-                all_tests=True, run_visual=True, run_attached=True,
+                all_tests=True, run_visual=True, run_attached=True, macos_clippy=True,
             )
-        order = [e[1] if len(e) > 1 else e[0] for e in self.events]
-        done = order.index("nextest")
-        for _, name in serial:
-            self.assertGreater(order.index(name), done, f"{name} ran before nextest finished")
-        self.assertEqual(order[-1], "attached_macos")
+        order = [e[1] if e[0] == "harness" else e[0] for e in self.events if e[0] != "scale part"]
+        self.assertEqual(order[:2], ["nextest", "clippy"])
+        self.assertCountEqual(order[2:4], ["webkit_native", "webkit_tab_stores"])
+        foreground = [*(name for _, name in serial), "ffmpeg", "attached_macos"]
+        self.assertEqual(order[4:4 + len(foreground)], foreground)
+        self.assertEqual(order[-1], "finished")
         parts = sorted(e[1] for e in self.events if e[0] == "scale part")
         self.assertEqual(parts, [None] if scale_session is not None else sorted(gpui.MACOS_SCALE_PARTS))
         result = json.loads((self.scratch / "macos.json").read_text())
         self.assertEqual(set(result["passed"]), set(result["expected"]))
+
+    def test_warm_macos_runs_attached_during_build_and_clippy_during_prebuilt_nextest(self):
+        pair = ("gpui_platform", "attached_macos")
+        target = ["--test", pair[1]]
+        flags = gpui.package_flags(["ardia-app"], [pair])
+        suite = {"package-name": "ardia-app", "binary-name": "ardia_app", "testcases": {"a": {"ignored": False}}}
+        selected = {"ardia-app/ardia_app/a"}
+        listed = ({"rust-suites": {"app": suite}}, selected.copy(), set(), {}, ["app"])
+        for fail in (False, True):
+            with self.subTest(fail=fail), contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+                together = threading.Barrier(2, timeout=5)
+                self.events.clear()
+
+                def build(packages, expected, *, target_flags, **kwargs):
+                    self.assertEqual(packages, flags)
+                    if target_flags == target:
+                        self.note("prebuild")
+                    else:
+                        self.assertEqual(target_flags, ["--lib", *target])
+                        together.wait()
+                    return self.executables(expected), []
+
+                def harness(*args):
+                    self.note("attached")
+                    together.wait()
+                    return ""
+
+                def nextest(args, *rest, **options):
+                    self.assertEqual(args[0], "--binaries-metadata")
+                    self.assertEqual(Path(args[1]).read_text(), "metadata")
+                    self.note("nextest")
+                    if fail:
+                        raise ValueError("nextest failed")
+                    return selected.copy()
+
+                stack.enter_context(patch.dict(os.environ, GPUI_MACOS_WARM="true"))
+                stack.enter_context(patch.object(gpui, "expected_macos_harnesses", return_value=[pair]))
+                stack.enter_context(patch.object(gpui, "workspace_packages", return_value={}))
+                stack.enter_context(patch.object(gpui, "focused_selectors", return_value={"ardia-app": None}))
+                stack.enter_context(patch.object(gpui, "focused_test_batches", return_value=[
+                    (["ardia-app", pair[0]], ["--lib", *target], [pair]),
+                ]))
+                stack.enter_context(patch.object(gpui, "build_all_tests", side_effect=build))
+                stack.enter_context(patch.object(gpui, "wait_for_ffmpeg", side_effect=lambda: self.note("ffmpeg")))
+                stack.enter_context(patch.object(gpui, "run_harness_binary", side_effect=harness))
+                stack.enter_context(patch.object(gpui, "list_nextest", return_value=listed))
+                metadata = stack.enter_context(patch.object(gpui, "capture", return_value="metadata"))
+                stack.enter_context(patch.object(gpui, "run_nextest", side_effect=nextest))
+                stack.enter_context(patch.object(gpui, "start_clippy", side_effect=lambda pkgs: self.note("clippy") or "lint"))
+                finish = stack.enter_context(patch.object(gpui, "finish_clippy"))
+                output = self.scratch / f"warm-{fail}.json"
+                with self.assertRaisesRegex(ValueError, "nextest failed") if fail else contextlib.nullcontext():
+                    gpui.run_macos(["ardia-app"], output, run_attached=True, macos_clippy=True)
+                metadata.assert_called_once_with([
+                    "cargo", "nextest", "list", *gpui.cargo_profile_flags(), "--locked", *flags, "--lib", *target,
+                    "--list-type", "binaries-only", "--message-format", "json",
+                ])
+                self.assertEqual(self.events, ["prebuild", "ffmpeg", "attached", "clippy", "nextest"])
+                if fail:
+                    finish.assert_called_once_with("lint", cancel=True)
+                    self.assertFalse(output.exists())
+                else:
+                    finish.assert_called_once_with("lint")
+                    self.assertCountEqual(json.loads(output.read_text())["passed"], [*selected, "gpui_platform/attached_macos/@harness"])
 
     def test_macos_follow_up_scheduling_and_timeout(self):
         pair = ("ardia-ui", "scale")
@@ -1402,6 +1943,25 @@ class RunnerTest(unittest.TestCase):
                     gpui.run_macos(["ardia-app"], self.scratch / "success.json")
             self.assertEqual(events, ["lanes finished"] if fails else ["lanes finished", "serial"])
 
+    def test_macos_runs_every_test_of_a_crate_only_macos_builds(self):
+        name = "ardia-hotpatch/ardia-hotpatch/ast_guard::tests::body_only_edits_are_patchable"
+        listed = (
+            {"rust-suites": {"ardia-hotpatch": {"package-name": "ardia-hotpatch", "binary-name": "ardia-hotpatch",
+                                                "testcases": {name.split("/")[-1]: {"ignored": False}}}}},
+            {name}, set(), {}, ["ardia-hotpatch"],
+        )
+        with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+            stack.enter_context(patch.object(gpui, "expected_macos_harnesses", return_value=[]))
+            stack.enter_context(patch.object(gpui, "build_all_tests", return_value=({}, [])))
+            stack.enter_context(patch.object(gpui, "list_nextest", return_value=listed))
+            stack.enter_context(patch.object(gpui, "discover_selectors", return_value={}))
+            stack.enter_context(patch.object(gpui, "run_nextest", return_value={name}))
+            gpui.run_macos(["ardia-hotpatch"], self.scratch / "hotpatch.json")
+        result = json.loads((self.scratch / "hotpatch.json").read_text())
+        self.assertIn(name, result["passed"])
+        self.assertIn("ardia-hotpatch", gpui.MACOS_ONLY_TEST_CRATES)
+        self.assertIn("ardia-hotpatch", gpui.MACOS_CLIPPY_CRATES)
+
     def test_macos_scale_parts_match_the_parts_the_harness_knows(self):
         source = (gpui.REPO / "crates" / "ardia-ui" / "tests" / "scale.rs").read_text(encoding="utf-8")
         declared = re.search(r"const SCALE_PARTS: &\[&str\] = &\[([^\]]*)\];", source)
@@ -1416,12 +1976,12 @@ class RunnerTest(unittest.TestCase):
             stack.enter_context(patch.object(gpui, "finish_clippy", side_effect=lambda lint: self.note(("clippy end", lint))))
             stack.enter_context(patch.object(gpui, "build_all_tests", side_effect=lambda *a, **k: (self.note(("build",)), ({}, []))[1]))
             stack.enter_context(patch.object(gpui, "list_nextest", side_effect=lambda *a, **k: (self.note(("list",)), listed)[1]))
-            gpui.run_macos(["ardia-app-host"], self.scratch / "macos.json", clippy_target_dir=self.scratch / "clippy")
+            gpui.run_macos(["ardia-fs"], self.scratch / "macos.json", clippy_target_dir=self.scratch / "clippy")
         self.assertEqual(
             [e[0] for e in self.events],
             ["clippy start", "build", "clippy end", "list"],
         )
-        self.assertEqual(self.events[0][1:], (("ardia-app-host",), self.scratch / "clippy"))
+        self.assertEqual(self.events[0][1:], (("ardia-fs",), self.scratch / "clippy"))
 
     def test_macos_clippy_runs_after_the_test_build_on_a_runner_with_few_cores(self):
         listed = ({"rust-suites": {}}, set(), set(), {}, [])
@@ -1431,7 +1991,7 @@ class RunnerTest(unittest.TestCase):
             stack.enter_context(patch.object(gpui, "finish_clippy", side_effect=lambda lint: self.note(("clippy end", lint))))
             stack.enter_context(patch.object(gpui, "build_all_tests", side_effect=lambda *a, **k: (self.note(("build",)), ({}, []))[1]))
             stack.enter_context(patch.object(gpui, "list_nextest", side_effect=lambda *a, **k: (self.note(("list",)), listed)[1]))
-            gpui.run_macos(["ardia-app-host"], self.scratch / "macos.json", clippy_target_dir=self.scratch / "clippy")
+            gpui.run_macos(["ardia-fs"], self.scratch / "macos.json", clippy_target_dir=self.scratch / "clippy")
         self.assertEqual([e[0] for e in self.events], ["build", "clippy start", "clippy end", "list"])
 
     def test_macos_build_failure_stops_clippy_at_once_and_reports_the_build_error(self):
@@ -1446,7 +2006,7 @@ class RunnerTest(unittest.TestCase):
             stack.enter_context(patch.object(gpui, "finish_clippy", side_effect=finish))
             stack.enter_context(patch.object(gpui, "build_all_tests", side_effect=gpui.subprocess.TimeoutExpired("cargo test --no-run", 2400)))
             with self.assertRaises(gpui.subprocess.TimeoutExpired):
-                gpui.run_macos(["ardia-app-host"], self.scratch / "macos.json", clippy_target_dir=self.scratch / "clippy")
+                gpui.run_macos(["ardia-fs"], self.scratch / "macos.json", clippy_target_dir=self.scratch / "clippy")
         self.assertEqual(finished, [True])
 
     def test_macos_scoped_clippy_runs_beside_serial_and_attached_harnesses_and_when_empty(self):
@@ -1498,21 +2058,31 @@ class RunnerTest(unittest.TestCase):
                 gpui.run_macos(["ardia-webkit"], self.scratch / "macos-fail.json", macos_clippy=True)
         self.assertEqual(started, [(["ardia-webkit"], None)])
 
-        cancels = []
-        def cancel_clippy(lint, cancel=False):
-            cancels.append(cancel)
-            if cancel:
-                raise KeyboardInterrupt
-        with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
-            stack.enter_context(patch.object(gpui, "expected_macos_harnesses", return_value=[serial_pair]))
-            stack.enter_context(patch.object(gpui, "build_all_tests", return_value=(self.executables([serial_pair]), [])))
-            stack.enter_context(patch.object(gpui, "list_nextest", return_value=listed))
-            stack.enter_context(patch.object(gpui, "start_clippy", return_value="lint"))
-            stack.enter_context(patch.object(gpui, "finish_clippy", side_effect=cancel_clippy))
-            stack.enter_context(patch.object(gpui, "run_harness_binary", side_effect=ValueError("serial boom")))
-            with self.assertRaisesRegex(ValueError, "serial boom"):
-                gpui.run_macos(["ardia-app"], self.scratch / "macos-cancel.json", macos_clippy=True)
-        self.assertEqual(cancels, [True])
+    def test_macos_cancels_clippy_on_harness_failure(self):
+        pairs = [
+            ("ardia-ui", "shots"), ("ardia-app", "webkit_native"),
+            ("ardia-app", "native_windows"), ("gpui_platform", "attached_macos"),
+        ]
+        for _, failing in pairs:
+            with self.subTest(failing=failing), contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+                started = threading.Event()
+
+                def harness(exe, *args, **kwargs):
+                    if exe.name == failing:
+                        self.assertTrue(started.wait(5))
+                        raise ValueError(f"{failing} failed")
+                    return ""
+
+                stack.enter_context(patch.object(gpui, "expected_macos_harnesses", return_value=pairs))
+                stack.enter_context(patch.object(gpui, "build_all_tests", return_value=(self.executables(pairs), [])))
+                stack.enter_context(patch.object(gpui, "list_nextest", return_value=({"rust-suites": {}}, set(), set(), {}, [])))
+                stack.enter_context(patch.object(gpui, "start_clippy", side_effect=lambda crates: started.set() or "lint"))
+                finish = stack.enter_context(patch.object(gpui, "finish_clippy", side_effect=KeyboardInterrupt))
+                stack.enter_context(patch.object(gpui, "wait_for_ffmpeg"))
+                stack.enter_context(patch.object(gpui, "run_harness_binary", side_effect=harness))
+                with self.assertRaisesRegex(ValueError, f"{failing} failed"):
+                    gpui.run_macos(["ardia-app"], self.scratch / "macos-cancel.json", all_tests=True, macos_clippy=True)
+                finish.assert_called_once_with("lint", cancel=True)
 
     def test_wait_for_ffmpeg_checks_status_and_tools(self):
         status = self.scratch / "ffmpeg.status"
@@ -1542,7 +2112,7 @@ class RunnerTest(unittest.TestCase):
             self.assertFalse(gpui.package_has_doctests("ardia-demo", root=root))
             with patch.object(gpui, "package_has_doctests", return_value=False), \
                  patch.object(gpui, "capture") as captured:
-                self.assertEqual(gpui.run_doctests(["-p", "ardia-demo"]), (0, 0))
+                self.assertEqual(gpui.run_doctests(["-p", "ardia-demo"], ["ardia-demo"]), (0, 0))
             captured.assert_not_called()
 
     def test_finish_clippy_ignores_permission_error_on_cancel_without_masking_harness_failure(self):
@@ -1777,6 +2347,9 @@ class ScopeTest(unittest.TestCase):
                 if platform == "macos":
                     expected.add("gpui_apple")
                 self.assertEqual(set(scope["windows_test_crates_csv" if platform == "windows" else f"{platform}_crates_csv"].split(",")), expected)
+            macos = scope["macos_crates_csv"].split(",")
+            harnesses = gpui.expected_macos_harnesses(macos)
+            self.assertEqual(gpui.split_macos_harnesses(harnesses), ([("gpui_macos", "window_zoom")], [], [], []))
         self.assertEqual(gpui.manifest_custom_harnesses("gpui_platform"), {
             "attached_linux", "attached_windows", "attached_macos",
         })
@@ -1856,18 +2429,74 @@ class ScopeTest(unittest.TestCase):
         full = self.plan(full=True)
         self.assertTrue(all(full[f"run_{flag}"] for flag in flags))
         self.assertFalse(full["macos_all_tests"])
-        self.assertEqual(full["windows_tests"], "all")
-        self.assertEqual(full["linux_shards"], list(range(1, 6)))
-        self.assertEqual(full["windows_shards"], list(range(1, 6)))
-        self.assertEqual(self.planner.shard_list({"a"}, 5), [1])
-        self.assertEqual(self.planner.shard_list({"a", "b"}, 5), [1])
-        self.assertEqual(self.planner.shard_list({"a", "b", "c"}, 5), [1, 2, 3])
-        self.assertEqual(self.planner.shard_list({"a", "b", "c", "d", "e"}, 5), [1, 2, 3, 4, 5])
-        self.assertEqual(self.planner.shard_list({"a", "b", "c", "d", "e", "f"}, 5), [1, 2, 3, 4, 5])
-        self.assertEqual(self.planner.shard_list({"ardia-app"}, 5), list(range(1, 6)))
-        self.assertEqual(self.planner.shard_list({"ardia-ui"}, 5), list(range(1, 6)))
+        self.assertEqual(full["windows_tests"], "focused")
+        self.assertEqual(full["linux_shards"], list(range(1, 13)))
+        self.assertEqual(full["windows_shards"], [1, 2])
+        for size, count in ((1, 1), (2, 1), (3, 3), (6, 6), (8, 8), (9, 9), (12, 12), (13, 12)):
+            names = {f"crate-{i}" for i in range(size)}
+            self.assertEqual(self.planner.shard_list(names, self.planner.LINUX_SHARDS), list(range(1, count + 1)))
+        for name in ("ardia-app", "ardia-ui"):
+            self.assertEqual(self.planner.shard_list({name}, self.planner.LINUX_SHARDS), list(range(1, 13)))
+        self.assertEqual(self.planner.shard_list({"ardia-app"}, self.planner.WINDOWS_SHARDS), list(range(1, 6)))
         self.assertIn("ardia-state", full["windows_test_crates_csv"])
         self.assertNotIn("gpui_macos", full["windows_test_crates_csv"])
+
+    def test_focused_windows_reuses_main_features_and_splits_app_work_only(self):
+        packages = self.planner.cargo_packages()
+        full = self.planner.plan(packages, [], full=True)
+        app = "crates/ardia-app/src/app_commands/fallback.rs"
+        paths = [app, "third_party/gpui/gpui_macos/src/platform.rs", "crates/ardia-webkit/src/host/macos.rs"]
+        mixed = self.planner.plan(packages, paths, changes={app: {"windows", "linux"}})
+        self.assertEqual(mixed["windows_tests"], "focused")
+        self.assertEqual(mixed["windows_test_crates_csv"], "ardia-app,ardia-app-host,gpui_windows")
+        self.assertEqual(mixed["windows_unify_crates_csv"], full["windows_test_crates_csv"])
+        self.assertEqual(mixed["windows_shards"], [1, 2])
+        host = "crates/ardia-app-host/src/lib.rs"
+        small = self.planner.plan(packages, [host], changes={host: {"windows", "linux"}})
+        self.assertEqual(small["windows_tests"], "focused")
+        self.assertEqual(small["windows_shards"], [1])
+
+    def test_windows_mixed_engine_scope_runs_portable_tests_only_outside_linux(self):
+        packages = self.planner.cargo_packages()
+        paths = [
+            "engine/ardiacore-linux/tests/test_tab_loading.py",
+            "engine/patches/chromium-selector-token-collector-fast-path.patch",
+            "engine/patches/series",
+            "scripts/windows/engine/accepted-patches.txt",
+            "scripts/windows/engine/tests/launch_features.test.mjs",
+        ]
+        scope = self.planner.plan(packages, paths)
+        self.assertTrue(scope["run_linux_portable"])
+        self.assertEqual(scope["linux_crates_csv"], "ardia-app,ardia-app-host,ardia-engine,ardia-sync,ardia-ui,ardia-webkit")
+        self.assertEqual(scope["windows_test_crates_csv"],
+                         "ardia-app,ardia-app-host,ardia-dev-dylib,ardia-shell,ardia-ui,gpui,gpui_platform,gpui_windows")
+        self.assertEqual(scope["windows_tests"], "mixed")
+        self.assertEqual(scope["windows_portable_crates_csv"], "ardia-dev-dylib,ardia-shell,gpui,gpui_platform")
+        self.assertEqual(scope["windows_shards"], [1, 2])
+        windows = scope["windows_test_crates_csv"].split(",")
+        portable = scope["windows_portable_crates_csv"].split(",")
+        self.assertEqual(gpui.windows_harnesses(scope["windows_tests"], windows), list(gpui.WINDOWS_HARNESSES))
+        binaries = [(pkg, pkg.replace("-", "_"), ("lib",), Path(pkg), Path(".")) for pkg in windows]
+        selectors = {target: ({"native::"}, set()) for _, target, *_ in binaries}
+        def listing(exe, folder, *, ignored=False):
+            return ["native::ignored", "ignored"] if ignored else ["native::test", "portable", "native::ignored", "ignored"]
+        with patch.object(gpui, "discover_selectors", return_value=selectors), patch.object(gpui, "list_libtests", side_effect=listing):
+            jobs, expected, ignored = gpui.windows_libtest_jobs(binaries, windows, focused=True, portable_packages=portable)
+        self.assertCountEqual([job.identity(name) for job in jobs for name in job.names], expected)
+        for pkg, target, *_ in binaries:
+            prefix = f"{pkg}/{target}/"
+            self.assertIn(prefix + "native::test", expected)
+            self.assertIn(prefix + "native::ignored", ignored)
+            uncovered = pkg not in ("ardia-app", "ardia-app-host", "ardia-ui")
+            self.assertEqual(prefix + "portable" in expected, uncovered)
+            self.assertEqual(prefix + "ignored" in ignored, uncovered)
+        windows_only = self.planner.plan(packages, paths[-2:])
+        self.assertEqual(windows_only["windows_tests"], "all")
+        self.assertEqual(windows_only["windows_shards"], [1, 2, 3, 4, 5])
+        rust = self.planner.plan(packages, ["crates/ardia-app/src/lib.rs", "crates/ardia-ui/src/platform_windows.rs"])
+        self.assertEqual(rust["windows_tests"], "mixed")
+        self.assertEqual(rust["windows_portable_crates_csv"], "ardia-ui")
+        self.assertEqual(rust["windows_shards"], [1, 2, 3, 4, 5])
 
     def test_reverse_closure_does_not_make_a_leaf_edit_a_ui_or_workspace_edit(self):
         self.packages["crates/ardia-import-readers"] = {"name": "ardia-import-readers", "dependencies": []}
@@ -1907,7 +2536,12 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(scope["windows_tests"], "focused")
         scope = self.plan("crates/ardia-state/src/lib.rs", "crates/ardia-app/src/probe_windows.rs")
         self.assertEqual(scope["windows_test_crates_csv"], "ardia-app")
+        self.assertEqual(scope["windows_tests"], "focused")
         self.assertFalse(scope["run_macos_bundle"])
+        self.packages["crates/ardia-fs"] = {"name": "ardia-fs", "dependencies": []}
+        mixed_uncovered = self.plan("crates/ardia-app/src/lib.rs", "crates/ardia-fs/src/beneath_windows.rs")
+        self.assertTrue(mixed_uncovered["run_linux_portable"])
+        self.assertEqual(mixed_uncovered["windows_tests"], "all")
 
     def test_mobile_only_crates_are_excluded_from_desktop_gpui_plans(self):
         self.packages["crates/ardia-mobile"] = {"name": "ardia-mobile", "dependencies": []}
@@ -1969,10 +2603,127 @@ class ScopeTest(unittest.TestCase):
         for path, (_, _, platforms) in zip(paths, cases):
             self.assertEqual(changes.get(path, set()), platforms, path)
             scope = self.planner.plan(self.packages, [path], changes={path: platforms})
-            self.assertEqual(scope["windows_tests"], "all" if "windows" in platforms else "none")
-            self.assertEqual(scope["windows_shards"], list(range(1, 6)) if "windows" in platforms else [1])
+            expected_win = "focused" if "windows" in platforms else "none"
+            self.assertEqual(scope["windows_tests"], expected_win)
+            self.assertEqual(scope["windows_shards"], [1])
             self.assertEqual(scope["run_macos"], "macos" in platforms)
             self.assertEqual(scope["run_linux_os"], "linux" in platforms)
+
+    def test_completed_declarations_do_not_redirect_the_next_module(self):
+        for declaration in ("mod platform; // backend", "mod platform; /* backend */", "mod platform {}"):
+            with self.subTest(declaration=declaration):
+                text = f'#[cfg_attr(windows, path = "win.rs")] {declaration}\nmod shared;'
+                attrs = self.planner.attributes_before(text, text.index("mod shared"))
+                self.assertEqual(list(self.planner.module_paths(attrs)), [(None, self.planner.ALL_OS)])
+
+    def test_cfg_attr_paths_limit_body_only_edits_to_the_selected_backends(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.planner, "ROOT", Path(directory)):
+            root = Path(directory)
+            def git(*args):
+                subprocess.run(["git", "-c", "user.email=test@example.org", "-c", "user.name=test", "-c", "commit.gpgsign=false", *args], cwd=root, check=True)
+            git("init", "-q")
+            src = "crates/ardia-app/src"
+            (root / src).mkdir(parents=True)
+            (root / src / "lib.rs").write_text(
+                '#[cfg_attr(target_os = "macos", path = "macos.rs")]\n'
+                '#[cfg_attr(not(target_os = "macos"), path = "fallback.rs")]\n'
+                'mod desktop;\n'
+                '#[cfg_attr(\n'
+                '    all(unix, any(target_os = "macos", target_os = "linux")),\n'
+                '    allow(dead_code, unused_imports), path = "unix.rs",\n'
+                ')]\n'
+                '#[cfg_attr(not(unix), path = "non_unix.rs")]\n'
+                'pub mod native;\n'
+                '#[cfg(unix)]\n'
+                '#[cfg_attr(target_os = "linux", path = "penguin.rs")]\n'
+                'mod service;\n'
+                '#[cfg_attr(windows, path = "win.rs")] mod shell;\n'
+                '#[cfg_attr(not(windows), path = "other.rs")] mod console;\n'
+                '#[cfg(unix)]\n'
+                '#[cfg_attr(all(target_os = "macos", feature = "fast"), path = "fast.rs")]\n'
+                'mod renderer;\n'
+            )
+            expected = {
+                f"{src}/macos.rs": {"macos"},
+                f"{src}/fallback.rs": {"linux", "windows"},
+                f"{src}/unix.rs": {"macos", "linux"},
+                f"{src}/non_unix.rs": {"windows"},
+                f"{src}/penguin.rs": {"linux"},
+                f"{src}/service/mod.rs": {"macos"},
+                f"{src}/win.rs": {"windows"},
+                f"{src}/shell.rs": {"macos", "linux"},
+                f"{src}/other.rs": {"macos", "linux"},
+                f"{src}/console.rs": {"windows"},
+                f"{src}/fast.rs": {"macos"},
+                f"{src}/renderer.rs": {"macos", "linux"},
+            }
+            (root / src / "desktop.rs").touch()
+            for value in (1, 2):
+                for path in expected:
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text(f"pub fn value() -> u32 {{ {value} }}\n")
+                git("add", "-A")
+                git("commit", "-qm", str(value))
+            tree = set(expected) | {f"{src}/lib.rs", f"{src}/desktop.rs"}
+            reached = self.planner.module_allowed_os("HEAD", "crates/ardia-app", tree, self.planner.brace_end)
+            changes = self.planner.code_changes("HEAD^", expected)
+        with self.subTest("module paths"):
+            self.assertEqual(reached, {f"{src}/lib.rs": self.planner.ALL_OS, **expected})
+        self.assertEqual(changes, expected)
+        for path, platforms in expected.items():
+            scope = self.planner.plan(self.packages, [path], changes={path: changes[path]})
+            self.assertEqual(scope["run_macos"], "macos" in platforms, path)
+            self.assertEqual(scope["run_linux_os"], "linux" in platforms, path)
+            self.assertEqual(scope["run_windows_lint"], "windows" in platforms, path)
+            self.assertEqual(scope["windows_tests"], "focused" if "windows" in platforms else "none", path)
+
+    def test_portable_tests_keep_the_production_platform_of_child_modules(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.planner, "ROOT", Path(directory)):
+            root = Path(directory)
+            def git(*args):
+                subprocess.run(["git", "-c", "user.email=test@example.org", "-c", "user.name=test", "-c", "commit.gpgsign=false", *args], cwd=root, check=True)
+            git("init", "-q")
+            src = "crates/ardia-app/src"
+            (root / src).mkdir(parents=True)
+            (root / src / "lib.rs").write_text(
+                '#[cfg(any(test, target_os = "macos"))] mod platform;\n'
+                '#[cfg(any(test, windows))] mod toast;\n'
+                '#[cfg(any(test, target_os = "linux"))] mod login;\n'
+                '#[cfg_attr(any(test, windows), path = "native.rs")] mod backend;\n'
+                '#[cfg(all(test, windows))] mod checks;\n'
+                '#[cfg(any(test, windows))] #[path = "shared.rs"] mod alias;\n'
+                'mod shared;\n'
+            )
+            all_os = self.planner.ALL_OS
+            expected = {
+                f"{src}/platform.rs": (all_os, {"macos"}),
+                f"{src}/toast.rs": (all_os, {"windows"}),
+                f"{src}/login.rs": (all_os, {"linux"}),
+                f"{src}/native.rs": (all_os, {"windows"}),
+                f"{src}/backend.rs": ({"linux", "macos"}, {"linux", "macos"}),
+                f"{src}/checks.rs": ({"windows"}, {"windows"}),
+                f"{src}/shared.rs": (all_os, set()),
+            }
+            for value in (1, 2):
+                for path in expected:
+                    (root / path).write_text(f"pub fn value() -> u32 {{ {value} }}\n")
+                git("add", "-A")
+                git("commit", "-qm", str(value))
+            tree = set(expected) | {f"{src}/lib.rs"}
+            reached = self.planner.module_allowed_os("HEAD", "crates/ardia-app", tree, self.planner.brace_end)
+            changes = self.planner.code_changes("HEAD^", expected)
+        for path, (reachable, platforms) in expected.items():
+            with self.subTest(path=path, check="reachability"):
+                self.assertEqual(reached[path], reachable)
+            with self.subTest(path=path, check="changes"):
+                self.assertEqual(changes.get(path), platforms or None)
+            with self.subTest(path=path, check="plan"):
+                scope = self.planner.plan(self.packages, [path], changes={path: changes[path]} if path in changes else {})
+                self.assertTrue(scope["run_linux_portable"])
+                self.assertEqual(scope["run_macos"], "macos" in platforms)
+                self.assertEqual(scope["run_linux_os"], "linux" in platforms)
+                self.assertEqual(scope["run_windows_lint"], "windows" in platforms)
+                self.assertEqual(scope["run_windows_tests"], "windows" in platforms)
 
     def test_body_only_edit_in_cfg_gated_child_module_schedules_parent_platform(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(self.planner, "ROOT", Path(directory)):
@@ -2010,7 +2761,7 @@ class ScopeTest(unittest.TestCase):
             self.assertEqual(changes["crates/ardia-app/src/posix_child.rs"], {"linux", "macos"})
             toast_scope = self.planner.plan(self.packages, ["crates/ardia-app/src/notifications_toast.rs"], changes={"crates/ardia-app/src/notifications_toast.rs": changes["crates/ardia-app/src/notifications_toast.rs"]})
             self.assertTrue(toast_scope["run_windows_lint"] and toast_scope["run_windows_tests"])
-            self.assertEqual(toast_scope["windows_tests"], "all")
+            self.assertEqual(toast_scope["windows_tests"], "focused")
             self.assertFalse(toast_scope["run_macos"])
 
     def test_build_script_target_branches_and_not_unix_focused_windows_tests(self):
@@ -2022,8 +2773,8 @@ class ScopeTest(unittest.TestCase):
             files = {
                 "crates/ardia-app-host/build.rs": 'fn main() {\n    let target = std::env::var("CARGO_CFG_TARGET_OS");\n    if target.as_deref() == Ok("windows") {\n        println!("arg=1");\n    }\n}\n',
                 "crates/ardia-app/build.rs": 'fn main() {\n    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") { return; }\n    println!("swift=1");\n}\n',
-                "crates/ardia-app/src/adopt.rs": '#[test]\nfn portable_only() {}\n#[test]\nfn non_unix_branch() {\n    #[cfg(not(unix))]\n    let _ = 1;\n}\n#[test]\nfn cfg_macro_not_windows_fallback() {\n    if cfg!(not(windows)) {\n        assert_eq!(1, 1);\n    } else {\n        assert_eq!(2, 2);\n    }\n}\n#[cfg(not(windows))]\n#[test]\nfn unix_only_attr_test() {}\n#[cfg(not(target_os = "linux"))]\n#[test]\nfn not_linux_test() {}\n#[cfg(target_os = "macos")]\n#[crate::test]\nfn macos_crate_test() {}\n',
-                "crates/ardia-app/src/import_run.rs": 'fn msg() -> &\'static str {\n    if cfg!(target_os = "macos") {\n        "mac"\n    } else if cfg!(target_os = "linux") {\n        "linux"\n    } else {\n        "win1"\n    }\n}\n',
+                "crates/ardia-app/src/adopt/mod.rs": '#[test]\nfn portable_only() {}\n#[test]\nfn non_unix_branch() {\n    #[cfg(not(unix))]\n    let _ = 1;\n}\n#[test]\nfn cfg_macro_not_windows_fallback() {\n    if cfg!(not(windows)) {\n        assert_eq!(1, 1);\n    } else {\n        assert_eq!(2, 2);\n    }\n}\n#[cfg(not(windows))]\n#[test]\nfn unix_only_attr_test() {}\n#[cfg(not(target_os = "linux"))]\n#[test]\nfn not_linux_test() {}\n#[cfg(target_os = "macos")]\n#[crate::test]\nfn macos_crate_test() {}\n',
+                "crates/ardia-app/src/import_run/platform.rs": 'fn msg() -> &\'static str {\n    if cfg!(target_os = "macos") {\n        "mac"\n    } else if cfg!(target_os = "linux") {\n        "linux"\n    } else {\n        "win1"\n    }\n}\n',
             }
             for rel, content in files.items():
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -2032,13 +2783,13 @@ class ScopeTest(unittest.TestCase):
             git("commit", "-qm", "base")
             (root / "crates/ardia-app-host/build.rs").write_text(files["crates/ardia-app-host/build.rs"].replace("arg=1", "arg=2"))
             (root / "crates/ardia-app/build.rs").write_text(files["crates/ardia-app/build.rs"].replace("swift=1", "swift=2"))
-            (root / "crates/ardia-app/src/import_run.rs").write_text(files["crates/ardia-app/src/import_run.rs"].replace("win1", "win2"))
+            (root / "crates/ardia-app/src/import_run/platform.rs").write_text(files["crates/ardia-app/src/import_run/platform.rs"].replace("win1", "win2"))
             git("add", "-A")
             git("commit", "-qm", "edit")
-            changes = self.planner.code_changes("HEAD^", ["crates/ardia-app-host/build.rs", "crates/ardia-app/build.rs", "crates/ardia-app/src/import_run.rs"])
+            changes = self.planner.code_changes("HEAD^", ["crates/ardia-app-host/build.rs", "crates/ardia-app/build.rs", "crates/ardia-app/src/import_run/platform.rs"])
             self.assertEqual(changes["crates/ardia-app-host/build.rs"], {"windows"})
             self.assertEqual(changes["crates/ardia-app/build.rs"], {"macos"})
-            self.assertEqual(changes["crates/ardia-app/src/import_run.rs"], {"windows"})
+            self.assertEqual(changes["crates/ardia-app/src/import_run/platform.rs"], {"windows"})
             self.assertFalse(self.plan("scripts/lib/releases.sh")["run_macos_bundle"])
             self.assertTrue(self.planner.plan(self.packages, ["scripts/lib/releases.sh"], land=True)["run_macos_bundle"])
             self.assertFalse(self.plan("third_party/gpui/gpui/src/app.rs")["run_macos_bundle"])
@@ -2060,7 +2811,7 @@ class ScopeTest(unittest.TestCase):
             self.assertIn(("adopt", "not_linux_test"), direct)
             self.assertNotIn(("adopt", "unix_only_attr_test"), direct)
             self.assertNotIn(("adopt", "portable_only"), direct)
-            self.assertEqual(self.planner.plan(self.packages, ["crates/ardia-app/src/import_run.rs"], changes=changes)["windows_tests"], "all")
+            self.assertEqual(self.planner.plan(self.packages, ["crates/ardia-app/src/import_run/platform.rs"], changes=changes)["windows_tests"], "focused")
             gpui_pr = self.plan("third_party/gpui/gpui/src/lib.rs")
             self.assertTrue(gpui_pr["run_windows_lint"])
             self.assertFalse(gpui_pr["run_windows_tests"])
@@ -2078,6 +2829,44 @@ class ScopeTest(unittest.TestCase):
             _, mac_direct = gpui.scan_source_tree(root / "crates/ardia-app/src", "macos")
             self.assertIn(("adopt", "macos_crate_test"), mac_direct)
             self.assertIn(("adopt", "not_linux_test"), mac_direct)
+
+    def test_package_depth_fetches_both_crate_revisions_in_one_pack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote = root / "remote.git"
+            clone = root / "partial"
+
+            def git(*args):
+                subprocess.run(["git", "-c", "user.email=test@example.org", "-c", "user.name=test",
+                                "-c", "commit.gpgsign=false", *args], cwd=root, check=True)
+
+            git("init", "-q")
+            src = root / "crates/ardia-engine/src"
+            src.mkdir(parents=True)
+            (src.parent / "Cargo.toml").write_text('[package]\nname = "ardia-engine"\n')
+            (src / "lib.rs").write_text('#[cfg(target_os = "macos")]\nmod desktop;\n')
+            for i in range(30):
+                (src / f"file{i}.rs").write_text(f"fn value_{i}() {{}}\n")
+            for value in (1, 2):
+                (src / "desktop.rs").write_text(f"fn value() -> u32 {{ {value} }}\n")
+                git("add", "crates")
+                git("commit", "-qm", str(value))
+            git("clone", "-q", "--bare", ".", remote)
+            git("-C", remote, "config", "uploadpack.allowFilter", "true")
+            git("-C", remote, "config", "uploadpack.allowAnySHA1InWant", "true")
+            git("clone", "-q", "--filter=blob:none", "--no-checkout", remote.as_uri(), clone)
+            wrapper = root / "upload-pack"
+            wrapper.write_text('#!/bin/sh\necho fetch >> "$0.calls"\nexec git-upload-pack "$@"\n')
+            wrapper.chmod(0o755)
+            git("-C", clone, "config", "remote.origin.uploadpack", shlex.quote(wrapper.as_posix()))
+            script = clone / "scripts/ci/gpui-plan.py"
+            script.parent.mkdir(parents=True)
+            script.write_bytes(Path(self.planner.__file__).read_bytes())
+            result = subprocess.check_output(
+                [sys.executable, "-I", script, "--package", "windows", "--base", "HEAD^"], cwd=clone,
+            )
+            self.assertEqual(result, b'{"full": false, "build": false}\n')
+            self.assertEqual(len((root / "upload-pack.calls").read_text().splitlines()), 1)
 
     def test_package_depth_skips_foreign_cfg_edits_and_zero_sha_falls_back_to_full(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(self.planner, "ROOT", Path(directory)):
@@ -2122,7 +2911,7 @@ class ScopeTest(unittest.TestCase):
             "engine/chromium/src/chrome/browser/ardia/ac_external_apps.mm",
             "engine/ardiacore/src/ardia/core/services/ac_probe.mm",
             "crates/ardia-app/src/webkit/page.rs",
-            "crates/ardia-webkit/src/page.rs",
+            "crates/ardia-webkit/src/page/mod.rs",
         ):
             self.assertTrue(self.plan(path)["run_linux_portable"], path)
             self.assertTrue(self.plan(path, "crates/ardia-app/src/pane_macos.rs")["run_linux_portable"], path)
@@ -2163,6 +2952,25 @@ class ScopeTest(unittest.TestCase):
                 path.touch()
             self.assertEqual(crate_roots(crate, targets | {helper}), sorted(targets))
 
+    def test_macos_only_check_intersects_nested_conditional_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "crates/a/src"
+            src.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/a"]\n')
+            (src.parent / "Cargo.toml").write_text('[package]\nname = "a"\n')
+            (src / "lib.rs").write_text('#[cfg_attr(unix, path = "posix.rs")] mod platform;\n')
+            (src / "posix.rs").write_text(
+                '#[cfg_attr(not(target_os = "linux"), path = "backend_macos.rs")] mod backend;\n'
+                '#[cfg(windows)] mod impossible_macos;\n'
+            )
+            (src / "backend_macos.rs").touch()
+            (src / "impossible_macos.rs").touch()
+            self.assertEqual(rust_files_built_off_macos(self.planner, root), [
+                "crates/a/src/impossible_macos.rs is reached from no crate root this check reads",
+            ])
+
     def test_the_macos_only_check_follows_cfg_gates_paths_includes_and_platform_crates(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2175,6 +2983,8 @@ class ScopeTest(unittest.TestCase):
                     "#[cfg(all(test, target_os = \"macos\"))]",
                     "#[path = \"probe_macos.rs\"]",
                     "mod probe;",
+                    '#[cfg_attr(target_os = "macos", path = "conditional_macos.rs")]',
+                    "mod conditional;",
                     "#[cfg(not (target_os = \"macos\"))]",
                     "mod leaked_macos;",
                     "#[cfg(all(target_os = \"macos\", not(feature = \"x\")))]",
@@ -2213,6 +3023,8 @@ class ScopeTest(unittest.TestCase):
                 "crates/a/src/gated_macos.rs": "mod inner_macos;\n",
                 "crates/a/src/gated_macos/inner_macos.rs": "",
                 "crates/a/src/probe_macos.rs": "",
+                "crates/a/src/conditional_macos.rs": "",
+                "crates/a/src/conditional.rs": "",
                 "crates/a/src/leaked_macos.rs": "",
                 "crates/a/src/featured_macos.rs": "",
                 "crates/a/src/doubled_macos.rs": "",
@@ -2270,12 +3082,29 @@ class ScopeTest(unittest.TestCase):
             ('test', False),
             ('all(target_os = "macos"', False),
         ):
-            self.assertEqual(macos_cfg(condition), expected, condition)
+            self.assertEqual(self.planner.cfg_allowed_os(condition) == {"macos"}, expected, condition)
 
     def test_reverse_dependencies(self):
         self.assertEqual(self.plan("crates/ardia-ui/src/lib.rs")["crates"], ["ardia-app", "ardia-ui"])
         self.assertTrue(self.plan("crates/ardia-ui/src/lib.rs")["macos_visual"])
         self.assertEqual(len(self.plan("crates/ardia-state/src/lib.rs")["crates"]), 3)
+
+    def test_ardia_platform_os_modules_scope_to_their_own_platform(self):
+        self.packages["crates/ardia-platform"] = {"name": "ardia-platform", "dependencies": []}
+        flags = ("linux_portable", "linux_os", "macos", "macos_bundle", "windows_lint", "windows_tests")
+        cases = (
+            ("crates/ardia-platform/src/macos/mod.rs", {"macos"}, "none"),
+            ("crates/ardia-platform/src/windows/mod.rs", {"windows_lint", "windows_tests"}, "all"),
+            ("crates/ardia-platform/src/linux/mod.rs", {"linux_portable", "linux_os"}, "none"),
+            ("crates/ardia-platform/src/lib.rs", {"linux_portable"}, "none"),
+        )
+        for path, expected, win_tests in cases:
+            with self.subTest(path=path):
+                scope = self.plan(path)
+                self.assertEqual(scope["crates"], ["ardia-platform"])
+                self.assertFalse(scope["full"])
+                self.assertEqual({flag for flag in flags if scope[f"run_{flag}"]}, expected)
+                self.assertEqual(scope["windows_tests"], win_tests)
 
     def test_external_embeds_select_their_consumers_without_enabling_full_ci(self):
         self.packages["crates/ardia-omnibox"] = {"name": "ardia-omnibox", "dependencies": []}
@@ -2351,6 +3180,234 @@ class WindowsArchiveTest(unittest.TestCase):
 
     def message(self, reason, package_id, **fields):
         return json.dumps({"reason": reason, "package_id": package_id, **fields})
+
+    def scratch_cargo(self, commands):
+        offline = {"CARGO_TARGET_DIR": str(self.root / "target"), "CARGO_NET_OFFLINE": "true"}
+
+        def cargo(command, show=False, *, env=None):
+            if command[1] == "test":
+                commands.append(command)
+            if "--doc" in command:
+                command = [*command, "--message-format=json-render-diagnostics"]
+            output = subprocess.check_output(command, cwd=self.root, env={**(env or os.environ), **offline}, text=True)
+            if show:
+                print(output)
+            return output
+
+        cargo(["cargo", "generate-lockfile"])
+        return cargo
+
+    def test_doctests_reuse_library_flags_and_only_run_selected_packages(self):
+        self.put("Cargo.toml", b'[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n')
+        packages = ["gpui", "ardia-shell", "gpui_windows", "ardia-app"]
+        for pkg in [*packages, "ardia-theme", "gpui_platform"]:
+            manifest = f'[package]\nname = "{pkg}"\nversion = "0.1.0"\nedition = "2021"\n'
+            if pkg == "gpui":
+                manifest += '[dependencies]\nardia-theme = { path = "../ardia-theme" }\n'
+            if pkg == "ardia-app":
+                manifest += '[[test]]\nname = "refusal_dialog_attached"\nharness = false\n'
+                self.put("crates/ardia-app/tests/refusal_dialog_attached.rs", b"fn main() {}")
+                manifest += '[features]\nattached-harness = []\n'
+            if pkg == "ardia-theme":
+                manifest += '[features]\ntest-hooks = []\n'
+            if pkg == "gpui_platform":
+                manifest += '[features]\nx11 = []\n'
+            self.put(f"crates/{pkg}/Cargo.toml", manifest.encode())
+            self.put(f"crates/{pkg}/src/lib.rs", (
+                '#[doc = "```\\nassert!(true);\\n```"]\n'
+                f'pub fn {pkg.replace("-", "_")}() {{}}\n'
+                '#[cfg(windows)] #[test] fn native() {}\n'
+            ).encode())
+        profile = {"CARGO_PROFILE_TEST_OPT_LEVEL": "0", "GPUI_TEST_EXTRA_CONFIG": "profile.test.package.ardia-theme.opt-level=1"}
+        for mode, portable, expected in (
+            ("focused", [], {"gpui_windows"}),
+            ("mixed", ["gpui"], {"gpui", "gpui_windows"}),
+            ("all", [], set(packages)),
+            ("linux", [], {"gpui", "ardia-shell", "ardia-app"}),
+        ):
+            commands = []
+            output = io.StringIO()
+            out = self.root / mode
+            with self.subTest(mode=mode), patch.dict(os.environ, profile), contextlib.redirect_stdout(output), \
+                    patch.object(gpui, "capture", side_effect=self.scratch_cargo(commands)), \
+                    patch.object(gpui, "WINDOWS_HARNESSES", (("ardia-app", "refusal_dialog_attached"),)), \
+                    patch.object(gpui, "pack_windows_tests", return_value=""), patch.object(gpui, "pack_linux_tests", return_value=""):
+                if mode == "linux":
+                    gpui.build_linux_tests(sorted(expected), out, root=self.root, unify_packages=["ardia-theme", "gpui_platform"])
+                else:
+                    gpui.build_windows_tests(packages, out, root=self.root, run_harnesses=mode,
+                                             portable_packages=portable, unify_packages=["ardia-theme"])
+                self.assertEqual(json.loads((out / "manifest.json").read_text())["doctests"], len(expected))
+                self.assertCountEqual(re.findall(r" - (\w+) \(line ", output.getvalue()), [pkg.replace("-", "_") for pkg in expected])
+                build, docs = commands
+                self.assertIn("--no-run", build)
+                self.assertIn("--doc", docs)
+                self.assertIn("ardia-app/attached-harness", docs)
+                self.assertIn("ardia-theme/test-hooks", docs)
+                self.assertIn("profile.test.package.gpui.opt-level=1", docs)
+                self.assertIn(profile["GPUI_TEST_EXTRA_CONFIG"], docs)
+                if mode == "linux":
+                    self.assertIn("gpui_platform/x11", docs)
+                shared = build[:build.index("--lib")]
+                shared.remove("--no-run")
+                shared.remove("--message-format=json-render-diagnostics")
+                self.assertEqual(shared, [arg for arg in docs if arg not in ("--no-fail-fast", "--doc")])
+                messages = [json.loads(line) for line in output.getvalue().splitlines() if line.startswith("{")]
+                self.assertEqual([msg["fresh"] for msg in messages if msg.get("target", {}).get("name") == "ardia_theme"], [True])
+
+    def test_focused_windows_cargo_builds_only_selected_targets_and_packs_the_shard_scope(self):
+        self.put("Cargo.toml", b'[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n')
+        packages = ["ardia-app", "ardia-app-host", "gpui_windows", "win-bin", "portable"]
+        extra = ["cache-lib", "unused"]
+        harnesses = gpui.windows_harnesses("focused", packages)
+        selected = b'#[cfg(windows)]\n#[test]\nfn native() {}\n'
+        unwanted = b'compile_error!("unselected target");\n'
+        for pkg in packages + extra + ["gpui_platform"]:
+            manifest = f'[package]\nname = "{pkg}"\nversion = "0.1.0"\nedition = "2021"\n'
+            for owner, name in harnesses:
+                if owner == pkg:
+                    manifest += f'[[test]]\nname = "{name}"\nharness = false\n'
+                    self.put(f"crates/{pkg}/tests/{name}.rs", b"fn main() {}\n")
+            if pkg == "gpui_windows":
+                manifest += '[lib]\ndoctest = false\n'
+            if pkg == "ardia-app":
+                manifest += '[features]\nattached-harness = []\n[[test]]\nname = "foreign"\nharness = false\n'
+                self.put("crates/ardia-app/tests/foreign.rs", selected + unwanted)
+                self.put("crates/ardia-app/tests/integration.rs", selected)
+                self.put("crates/ardia-app/tests/portable.rs", unwanted)
+            if pkg == "win-bin":
+                manifest += '[[bin]]\nname = "win_bin"\npath = "src/main.rs"\n'
+                self.put("crates/win-bin/src/main.rs", selected + b"fn main() {}\n")
+            else:
+                self.put(f"crates/{pkg}/src/lib.rs", selected if pkg in ("ardia-app", "cache-lib") else b"")
+            self.put(f"crates/{pkg}/Cargo.toml", manifest.encode())
+        self.put("crates/gpui_windows/tests/backend.rs", b"#[test] fn backend() {}\n")
+        self.put("crates/cache-lib/tests/integration.rs", b"#[test] fn portable() {}")
+        self.put("crates/unused/tests/only_unified.rs", selected + unwanted)
+        commands = []
+        cargo = self.scratch_cargo(commands)
+        out = self.root / "artifact"
+        with patch.object(gpui, "capture", side_effect=cargo), \
+                patch.object(gpui, "prune_stale_artifacts") as prune, \
+                patch.object(gpui, "pack_windows_tests", return_value="") as pack, \
+                patch.object(gpui, "unpack_test_archive"), contextlib.redirect_stdout(io.StringIO()):
+            gpui.build_windows_tests(packages, out, run_harnesses="focused", root=self.root,
+                                     unify_packages=extra, prune_stale=True)
+            executables, standard, _ = gpui.load_windows_tests(
+                out, packages, harnesses, root=self.root, require_doctests=False,
+            )
+        self.assertEqual(len(commands), 1)
+        command = commands[0]
+        self.assertIn("--lib", command)
+        self.assertIn("ardia-app/attached-harness", command)
+        self.assertEqual({command[i + 1] for i, flag in enumerate(command) if flag == "-p"},
+                         {"cache-lib", "ardia-app", "ardia-app-host", "gpui_windows", "gpui_platform", "win-bin"})
+        self.assertEqual({entry[:3] for entry in standard}, {
+            ("gpui_windows", "gpui_windows", ("lib",)), ("gpui_windows", "backend", ("test",)),
+            ("ardia-app", "ardia_app", ("lib",)), ("ardia-app", "integration", ("test",)),
+            ("win-bin", "win_bin", ("bin",)),
+        })
+        self.assertTrue(gpui.gpui_windows_lib(standard)[0].is_file())
+        self.assertTrue(set(harnesses) <= executables.keys())
+        packed = {entry[3] for entry in standard} | {exe for exe, _ in executables.values()}
+        self.assertEqual(set(pack.call_args.args[0]), packed)
+        prune.assert_called_once()
+        self.assertTrue(any(path.suffix == ".rlib" for path in prune.call_args.args[0]))
+        self.assertTrue(packed <= prune.call_args.args[0])
+
+    def test_mixed_windows_build_keeps_uncovered_targets_and_doctests_and_checks_archive_scope(self):
+        self.put("Cargo.toml", b'[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n')
+        packages = ["covered", "uncovered"]
+        for pkg in packages:
+            manifest = f'[package]\nname = "{pkg}"\nversion = "0.1.0"\nedition = "2021"\n'
+            self.put(f"crates/{pkg}/src/lib.rs", b'#[cfg(windows)] #[test] fn native() {}')
+            if pkg == "uncovered":
+                manifest += '[features]\npreview = []\n[[bin]]\nname = "preview"\nrequired-features = ["preview"]\n'
+                self.put("crates/uncovered/src/bin/preview.rs", b'compile_error!("optional binary");')
+                self.put("crates/uncovered/tests/portable.rs", b'#[test] fn portable() {}')
+            else:
+                self.put("crates/covered/tests/skipped.rs", b'compile_error!("already covered");')
+            self.put(f"crates/{pkg}/Cargo.toml", manifest.encode())
+        commands = []
+        out = self.root / "artifact"
+        with patch.object(gpui, "capture", side_effect=self.scratch_cargo(commands)), \
+                patch.object(gpui, "windows_harnesses", return_value=[]), \
+                patch.object(gpui, "pack_windows_tests", return_value=""), patch.object(gpui, "unpack_test_archive"), \
+                patch.object(gpui, "run_doctests", return_value=(3, 1)) as docs, contextlib.redirect_stdout(io.StringIO()):
+            gpui.build_windows_tests(packages, out, run_harnesses="mixed", portable_packages=["uncovered"], root=self.root)
+            docs.assert_called_once_with(gpui.package_flags(packages), {"uncovered"}, root=self.root)
+            _, standard, counted = gpui.load_windows_tests(out, packages, [], self.root, portable_packages=["uncovered"])
+            with self.assertRaisesRegex(ValueError, "disagree on portable crates"):
+                gpui.load_windows_tests(out, packages, [], self.root, portable_packages=["covered"])
+            with self.assertRaisesRegex(ValueError, "nonempty subset"):
+                gpui.build_windows_tests(packages, out, run_harnesses="mixed", root=self.root)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(counted, (3, 1))
+        self.assertCountEqual([row[:2] for row in standard],
+                              [("covered", "covered"), ("uncovered", "uncovered"), ("uncovered", "portable")])
+
+    def test_focused_windows_coalesces_portable_collisions_without_packing_them(self):
+        packages = ["a", "b", "c"]
+        self.put("Cargo.toml", b'[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n')
+        selected = b'#[cfg(windows)]\n#[test]\nfn native() {}'
+        for pkg in packages:
+            self.put(f"crates/{pkg}/Cargo.toml", f'[package]\nname = "{pkg}"\nversion = "0.1.0"\nedition = "2021"'.encode())
+        self.put("crates/a/src/lib.rs", selected)
+        self.put("crates/a/tests/integration.rs", b"#[test] fn portable() {}")
+        self.put("crates/b/tests/integration.rs", selected)
+        self.put("crates/c/tests/win_only.rs", selected)
+        commands = []
+        cargo = self.scratch_cargo(commands)
+        out = self.root / "artifact"
+        with patch.object(gpui, "capture", side_effect=cargo), patch.object(gpui, "windows_harnesses", return_value=[]), \
+                patch.object(gpui, "pack_windows_tests", return_value="") as pack, contextlib.redirect_stdout(io.StringIO()):
+            gpui.build_windows_tests(packages, out, run_harnesses="focused", root=self.root)
+        self.assertEqual(len(commands), 1)
+        command = commands[0]
+        self.assertEqual(command[command.index("-p"):], [
+            "-p", "a", "-p", "b", "-p", "c", "--lib", "--test", "integration", "--test", "win_only",
+        ])
+        manifest = json.loads((out / gpui.WINDOWS_TESTS_MANIFEST).read_text())
+        self.assertEqual({tuple(row[:2]) for row in manifest["standard"]}, {("a", "a"), ("b", "integration"), ("c", "win_only")})
+        self.assertNotIn(["a", "integration"], [row[:2] for row in manifest["executables"]])
+        self.assertEqual(set(pack.call_args.args[0]), {self.root / row[3] for row in manifest["standard"]})
+
+    def test_focused_batches_split_only_unsafe_collisions(self):
+        self.put("crates/custom/Cargo.toml", b'[[test]]\nname = "integration"\nharness = false\n')
+        workspace = {}
+        selectors = {}
+        for pkg in ("custom", "foreign", "portable", "owner"):
+            src = "tests/other_macos.rs" if pkg == "foreign" else "tests/integration.rs"
+            crate = self.root / "crates" / pkg
+            workspace[pkg] = {
+                "manifest_path": str(crate / "Cargo.toml"),
+                "targets": [
+                    {"name": pkg, "kind": ["lib"]},
+                    {"name": "integration", "kind": ["test"], "src_path": str(crate / src)},
+                ],
+            }
+            selectors[pkg] = {pkg: ({""}, set())}
+        selectors["owner"]["integration"] = ({""}, set())
+        with patch.object(gpui, "workspace_packages", return_value=workspace), \
+                patch.object(gpui, "focused_selectors", return_value=selectors), \
+                patch.object(gpui, "build_all_tests", return_value=({}, [])) as build:
+            gpui.build_focused_windows_tests(list(workspace), [], root=self.root)
+        self.assertEqual([(call.args[0], call.kwargs["target_flags"]) for call in build.call_args_list], [
+            (gpui.package_flags(workspace), ["--lib"]),
+            (gpui.package_flags(["owner", "portable"]), ["--test", "integration"]),
+        ])
+
+    def test_nonfocused_windows_keeps_one_full_cargo_build_and_doctests(self):
+        for mode in ("all", "platform"):
+            with self.subTest(mode=mode), patch.object(gpui, "workspace_manifest_names", return_value={}), \
+                    patch.object(gpui, "capture", return_value="") as cargo, \
+                    patch.object(gpui, "pack_windows_tests", return_value=""), \
+                    patch.object(gpui, "run_doctests", return_value=(3, 0)) as docs, \
+                    patch.object(gpui, "windows_harnesses", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+                gpui.build_windows_tests(["ardia-theme"], self.root / mode, root=self.root, run_harnesses=mode)
+                cargo.assert_called_once()
+                self.assertEqual(cargo.call_args.args[0][-3:], ["--lib", "--bins", "--tests"])
+                docs.assert_called_once_with(gpui.package_flags(["ardia-theme"]), {"ardia-theme"}, root=self.root)
 
     def test_the_test_build_collects_what_the_shards_run_and_nothing_built_only_for_compiling(self):
         local = f"path+file:///{self.root.as_posix()}/crates/ardia-app-host#0.3.0"
@@ -2432,18 +3489,25 @@ class WindowsArchiveTest(unittest.TestCase):
         self.assertIn("-T0", piped.call_args.args[1])
         self.assertIn("--long=27", piped.call_args.args[1])
 
-    def test_pack_linux_tests_uses_zstd_level_five(self):
+    def test_linux_archive_uses_the_same_large_zstd_window_when_packing_and_unpacking(self):
         with patch.object(gpui, "pipe") as piped, patch.object(gpui, "zstd_program", return_value="zstd"):
             sample = self.put("target/debug/sample.bin", b"z")
             archive = self.root / "linux-tests.tar.zst"
             archive.write_bytes(b"z")
             gpui.pack_linux_tests([sample], archive, self.root)
-        self.assertIn("-5", piped.call_args.args[1])
+        self.assertIn("-6", piped.call_args.args[1])
         self.assertNotIn("-1", piped.call_args.args[1])
         self.assertIn("-T0", piped.call_args.args[1])
-        self.assertIn("--long=27", piped.call_args.args[1])
+        self.assertIn("--long=30", piped.call_args.args[1])
+        self.assertIn("--zstd=ldmMinMatch=32", piped.call_args.args[1])
+        (self.root / gpui.LINUX_TESTS_MANIFEST).write_text(json.dumps({
+            "packages": [], "harnesses": [], "executables": [], "standard": [], "doctests": 0, "ignored_doctests": 0,
+        }))
+        with patch.object(gpui, "pipe") as unpack, patch.object(gpui, "zstd_program", return_value="zstd"):
+            gpui.load_linux_tests(self.root, [], [])
+        self.assertIn("--long=30", unpack.call_args.args[0])
 
-    def test_pack_windows_tests_strips_linux_elf_debug_into_staging_without_mutating_originals(self):
+    def test_pack_linux_tests_strips_unneeded_elf_symbols_without_mutating_originals(self):
         elf_ok = self.put("target/debug/deps/app-1", b"\x7fELForiginal-debug-payload")
         elf_fail = self.put("target/debug/deps/broken-2", b"\x7fELFbroken-payload")
         plain = self.put("target/debug/deps/readme.txt", b"plain-text")
@@ -2473,10 +3537,10 @@ class WindowsArchiveTest(unittest.TestCase):
                 patch.object(gpui, "zstd_program", return_value="zstd"), \
                 patch.object(gpui.subprocess, "run", side_effect=fake_run), \
                 patch.object(gpui, "pipe", side_effect=fake_pipe):
-            gpui.pack_windows_tests([elf_ok, elf_fail, plain], archive, self.root)
+            gpui.pack_linux_tests([elf_ok, elf_fail, plain], archive, self.root)
 
         self.assertEqual(len(strip_calls), 2)
-        self.assertTrue(all(call[1] == "--strip-debug" for call in strip_calls))
+        self.assertTrue(all(call[1] == "--strip-unneeded" for call in strip_calls))
         self.assertEqual(staged_contents["target/debug/deps/app-1"], b"\x7fELFstripped")
         self.assertEqual(staged_contents["target/debug/deps/broken-2"], b"\x7fELFbroken-payload")
         self.assertEqual(staged_contents["target/debug/deps/readme.txt"], b"plain-text")
@@ -2529,7 +3593,7 @@ class WindowsArchiveTest(unittest.TestCase):
 
         with patch.dict(gpui.os.environ, {"CARGO_TARGET_DIR": str(self.root / "target")}, clear=False), \
                 patch.object(gpui, "build_all_tests", side_effect=fake_build), \
-                patch.object(gpui, "pack_windows_tests", side_effect=record_pack(linux_packed)), \
+                patch.object(gpui, "pack_linux_tests", side_effect=record_pack(linux_packed)), \
                 patch.object(gpui, "run_doctests", return_value=(0, 0)), \
                 contextlib.redirect_stdout(io.StringIO()):
             gpui.build_linux_tests(["ardia-app"], self.root / "linux-out", run_harnesses=True, root=self.root)
@@ -2538,12 +3602,13 @@ class WindowsArchiveTest(unittest.TestCase):
         linux_manifest = json.loads((self.root / "linux-out" / gpui.LINUX_TESTS_MANIFEST).read_text())
         self.assertEqual([entry[1] for entry in linux_manifest["standard"]], ["ardia_app"])
 
-        with patch.object(gpui, "build_all_tests", side_effect=fake_build), \
+        with patch.object(gpui, "build_focused_windows_tests", side_effect=lambda *a, **kw: (*fake_build(*a, **kw), [])), \
                 patch.object(gpui, "pack_windows_tests", side_effect=record_pack(win_packed)), \
                 patch.object(gpui, "run_doctests", return_value=(0, 0)), \
                 contextlib.redirect_stdout(io.StringIO()):
             gpui.build_windows_tests(["ardia-app"], self.root / "win-out", run_harnesses="focused", root=self.root)
-        self.assertEqual(set(win_packed), {lib_bin, active_bin, app_bin})
+        self.assertEqual(set(win_packed), {lib_bin, active_bin})
+        self.assertTrue(app_bin.is_file())
         self.assertNotIn(foreign_bin, win_packed)
         win_manifest = json.loads((self.root / "win-out" / gpui.WINDOWS_TESTS_MANIFEST).read_text())
         self.assertEqual([entry[1] for entry in win_manifest["standard"]], ["ardia_app"])
@@ -2554,7 +3619,7 @@ class WindowsArchiveTest(unittest.TestCase):
         harnesses = list(gpui.WINDOWS_HARNESSES)
         build, files = self.built(harnesses)
         packed = self.root / "artifact"
-        def doctests(flags):
+        def doctests(flags, packages, *, root):
             self.assertTrue((packed / gpui.WINDOWS_TESTS_ARCHIVE).is_file(), "the doctests run only once tar is done reading")
             return 89, 10
 
@@ -2590,7 +3655,7 @@ class WindowsArchiveTest(unittest.TestCase):
         focused_dir = self.root / "focused-artifact"
         focused_harnesses = list(gpui.WINDOWS_PLATFORM_HARNESSES)
         focused_build, _ = self.built(focused_harnesses)
-        with patch.object(gpui, "build_all_tests", side_effect=focused_build), \
+        with patch.object(gpui, "build_focused_windows_tests", side_effect=lambda *a, **kw: (*focused_build(*a, **kw), [])), \
                 patch.object(gpui, "run_doctests") as focused_doctests, \
                 contextlib.redirect_stdout(io.StringIO()):
             gpui.build_windows_tests(["gpui_windows"], focused_dir, run_harnesses="focused", root=self.root)
@@ -2619,7 +3684,7 @@ class WindowsArchiveTest(unittest.TestCase):
             built.assert_not_called()
             doctests.assert_not_called()
             self.assertEqual(loaded.call_args.args, (self.root / "artifact", ["gpui_windows"], []))
-            self.assertEqual(loaded.call_args.kwargs, {"require_doctests": True})
+            self.assertEqual(loaded.call_args.kwargs, {"require_doctests": True, "portable_packages": ()})
             self.assertEqual(ran.call_count, int(checks))
             reports.append(json.loads(output.read_text()))
         self.assertEqual([report["doctests"] for report in reports], [89, 0])
@@ -2704,6 +3769,236 @@ class WindowsArchiveTest(unittest.TestCase):
         self.assertIn("gpui_apple", mixed["macos_unify_crates_csv"].split(","))
         self.assertNotIn("ardia-engine", mixed["macos_unify_crates_csv"].split(","))
 
+    def test_partial_save_prunes_replaced_cargo_outputs_and_keeps_both_packages_fresh(self):
+        self.put("Cargo.toml", b'[workspace]\nresolver="2"\nmembers=["changed", "untouched", "common"]\n')
+        self.put("common/Cargo.toml", b'[package]\nname="common"\nversion="0.1.0"\nedition="2021"\n[features]\nnew=[]\n')
+        self.put("common/src/lib.rs", b"")
+        manifests = {}
+        for package in ("changed", "untouched"):
+            manifest = self.put(f"{package}/Cargo.toml", (
+                f'[package]\nname="{package}"\nversion="0.1.0"\nedition="2021"\n'
+                '[dependencies]\ncommon={path="../common"}\n[features]\nnew=["common/new"]\n'
+            ).encode())
+            manifests[manifest] = package
+            self.put(f"{package}/src/lib.rs", b"")
+            self.put(f"{package}/tests/shared.rs", b"")
+            self.put(f"{package}/build.rs", b'fn main() { println!("cargo:rerun-if-changed=build.rs"); }')
+
+        with patch.dict(os.environ, CARGO_INCREMENTAL="0"):
+            cargo = self.scratch_cargo([])
+        messages = []
+
+        def capture(command):
+            raw = cargo(command)
+            messages.extend(json.loads(line) for line in raw.splitlines())
+            return raw
+
+        def build(package, *flags):
+            messages.clear()
+            artifacts = set()
+            gpui.build_all_tests(["-p", package, *flags], manifest_names=manifests, active_artifacts=artifacts)
+            self.assertTrue(any(path.name == "out" for path in artifacts))
+            self.assertTrue(any(path.suffix == ".rlib" for path in artifacts))
+            return artifacts
+
+        with patch.object(gpui, "capture", side_effect=capture), patch.object(gpui, "target_root", return_value=self.target.parent), \
+                contextlib.redirect_stdout(io.StringIO()):
+            old = build("changed")
+            untouched = build("untouched")
+            current = build("changed", "--features", "new")
+            active = build("changed", "--features", "new")
+            self.assertEqual(active, current)
+            gpui.prune_stale_artifacts(active)
+            self.assertTrue((old & untouched) - current)
+            self.assertTrue(old - current - untouched)
+            for path in old - current - untouched:
+                self.assertFalse(path.exists(), path)
+            for path in current | untouched:
+                self.assertTrue(path.exists(), path)
+            for package, flags in (("changed", ["--features", "new"]), ("untouched", [])):
+                build(package, *flags)
+                for record in messages:
+                    if record["reason"] == "compiler-artifact":
+                        self.assertTrue(record["fresh"], record)
+
+    def cargo_unit(self, package, number, name="lib-core", dependencies=(), profile=1, legacy=False):
+        digest = f"{number:016x}"
+        unit = self.target / "build" / package / digest
+        folder = self.target / ".fingerprint" / f"{package}-{digest}" if legacy else unit / "fingerprint"
+        self.put(folder / name, number.to_bytes(8, "little").hex().encode())
+        self.put(folder / f"{name}.json", json.dumps({
+            "profile": profile, "compile_kind": 0, "deps": [[0, "core", False, dep] for dep in dependencies],
+        }).encode())
+        if legacy:
+            return self.put(self.target / "deps" / f"lib{package}-{digest}.rlib")
+        return self.put(unit / "out" / f"{package}-{digest}")
+
+    def test_save_preserves_transitive_dependencies_clippy_profiles_and_all_active_batches(self):
+        old_script = self.cargo_unit("core", 1, "build-script-build")
+        old_lib = self.cargo_unit("core", 2, dependencies=[1])
+        consumer = self.cargo_unit("untouched", 3, dependencies=[2])
+        clippy = self.cargo_unit("core", 4, profile=2)
+        script = self.cargo_unit("core", 5, "build-script-build")
+        first = self.cargo_unit("core", 6, dependencies=[5])
+        second = self.cargo_unit("core", 7, dependencies=[5])
+        stale = self.cargo_unit("core", 8)
+        other_test = self.cargo_unit("core", 9, "test-integration-test-other")
+        stale_test = self.cargo_unit("core", 10, "test-lib-core")
+        test = self.cargo_unit("core", 11, "test-lib-core")
+        active = {first, second, script, test}
+        with patch.object(gpui, "target_root", return_value=self.target.parent):
+            gpui.prune_stale_artifacts(active)
+        for path in active | {old_lib, old_script, consumer, clippy, other_test}:
+            self.assertTrue(path.is_file(), path)
+        for path in (stale, stale_test):
+            self.assertFalse(path.parent.parent.exists(), path)
+
+    def test_legacy_save_removes_only_superseded_dependency_hash_and_sidecars(self):
+        current = self.cargo_unit("core", 1, legacy=True)
+        old = self.cargo_unit("core", 2, legacy=True)
+        other = self.cargo_unit("untouched", 3, legacy=True)
+        self.cargo_unit("core", 4, "build-script-build", legacy=True)
+        current_script = self.put(self.target / "build/core-0000000000000004/build-script-build")
+        self.cargo_unit("core", 5, "build-script-build", legacy=True)
+        old_script = self.put(self.target / "build/core-0000000000000005/build-script-build")
+        sidecars = [self.put(old.parent / name) for name in (
+            "libcore-0000000000000002.rmeta", "core-0000000000000002.d", "core-0000000000000002.0.rcgu.o",
+        )]
+        with patch.object(gpui, "target_root", return_value=self.target.parent):
+            gpui.prune_stale_artifacts({current, current_script})
+        for path in [
+            old,
+            *sidecars,
+            old_script.parent,
+            self.target / ".fingerprint/core-0000000000000002",
+            self.target / ".fingerprint/core-0000000000000005",
+        ]:
+            self.assertFalse(path.exists(), path)
+        for path in [
+            current,
+            current_script,
+            other,
+            self.target / ".fingerprint/core-0000000000000001",
+            self.target / ".fingerprint/core-0000000000000004",
+        ]:
+            self.assertTrue(path.exists(), path)
+
+    def test_package_pruning_tracks_the_promoted_library_and_keeps_the_next_build_fresh(self):
+        self.put("Cargo.toml", (
+            '[package]\nname="app-host"\nversion="0.1.0"\nedition="2021"\n'
+            '[lib]\ncrate-type=["cdylib","rlib"]\n[profile.ci-package]\ninherits="release"\n'
+            '[dependencies]\ncommon={path="common"}\n[features]\nnew=["common/new"]\n'
+        ).encode())
+        self.put("common/Cargo.toml", b'[package]\nname="common"\nversion="0.1.0"\nedition="2021"\n[features]\nnew=[]\n')
+        self.put("common/src/lib.rs", b"pub fn test() {}")
+        self.put("src/lib.rs", b"pub fn test() { common::test() }")
+        self.put("build.rs", b'fn main() { println!("cargo:rerun-if-changed=build.rs"); }')
+        cargo = self.scratch_cargo([])
+        target = cargo(["rustc", "-vV"]).split("host: ")[1].splitlines()[0]
+        command = ["cargo", "build", "--locked", "--target", target, "--profile", "ci-package", "--message-format=json-render-diagnostics"]
+        old = cargo(command)
+        command.extend(["--features", "new"])
+        current = cargo(command)
+        with patch.object(gpui, "target_root", return_value=self.target.parent):
+            gpui.prune_package(self.put("app.jsonl", current.encode()), target, "ci-package")
+
+        def outputs(log):
+            return {Path(name) for line in log.splitlines() for name in json.loads(line).get("filenames", ())}
+
+        obsolete = outputs(old) - outputs(current)
+        self.assertTrue(obsolete)
+        for path in obsolete:
+            self.assertFalse(path.exists(), path)
+        for message in map(json.loads, cargo(command).splitlines()):
+            if message["reason"] == "compiler-artifact":
+                self.assertTrue(message["fresh"], message)
+
+    def test_package_pruning_preserves_host_dependencies_of_untouched_target_units(self):
+        root = self.target.parent
+        for target, profile in (("aarch64-pc-windows-msvc", "ci-package"), ("x86_64-pc-windows-msvc", "release")):
+            self.target = root / profile
+            shared = self.cargo_unit("macro", 1)
+            obsolete = self.cargo_unit("macro", 2)
+            host = self.cargo_unit("macro", 3)
+            self.target = root / target / profile
+            untouched = self.cargo_unit("untouched", 4, dependencies=[1])
+            stale = self.cargo_unit("core", 5, legacy=True)
+            current = self.cargo_unit("core", 6, legacy=True)
+            script = self.cargo_unit("core", 7, "run-build-script-build")
+            old_script = self.cargo_unit("core", 8, "run-build-script-build")
+            log = self.put("app.jsonl", ("\n".join([
+                self.message("compiler-artifact", "macro", filenames=[str(host)], fresh=True),
+                self.message("compiler-artifact", "core", filenames=[str(current)]),
+                self.message("build-script-executed", "core", out_dir=str(script.parent)),
+            ]) + "\n").encode())
+            with patch.object(gpui, "target_root", return_value=root):
+                with self.assertRaisesRegex(ValueError, "missing successful"):
+                    gpui.prune_package(log, target, profile)
+                self.assertTrue(stale.exists())
+                with log.open("a") as stream:
+                    print(json.dumps({"reason": "build-finished", "success": True}), file=stream)
+                gpui.prune_package(log, target, profile)
+            for path in (host, shared, untouched, current, script):
+                self.assertTrue(path.is_file(), path)
+            for path in (obsolete, stale, old_script):
+                self.assertFalse(path.exists(), path)
+
+    def test_windows_saves_prune_only_replaced_units_across_both_cargo_layouts(self):
+        for legacy in (False, True):
+            active, removed, retained = set(), [], []
+            for index, suffix in enumerate(("exe", "dll", "lib", "rlib", "rmeta"), 1):
+                package = f"win{index}_{legacy}"
+                for offset, paths in enumerate((removed, retained)):
+                    number = 10 * index + offset
+                    artifact = self.cargo_unit(package, number, legacy=legacy)
+                    binary = artifact.with_suffix(f".{suffix}")
+                    artifact.rename(binary)
+                    paths.append(binary)
+                    if suffix == "dll":
+                        paths.append(self.put(str(binary) + ".lib"))
+                    if offset:
+                        active.add(binary)
+            untouched = self.cargo_unit("other", 99, legacy=legacy)
+            with self.subTest(legacy=legacy), patch.object(gpui, "target_root", return_value=self.target.parent):
+                gpui.prune_stale_artifacts(active)
+                for path in removed:
+                    self.assertFalse(path.exists(), path)
+                for path in retained + [untouched]:
+                    self.assertTrue(path.exists(), path)
+
+    def test_cargo_recreates_standalone_app_without_relinking_on_warm_test_build(self):
+        manifest = self.put("Cargo.toml", (
+            '[package]\nname="ardia-app"\nversion="0.1.0"\nedition="2021"\n'
+            '[[bin]]\nname="ardia"\npath="src/main.rs"\ntest=false\n'
+        ).encode())
+        self.put("src/main.rs", b"fn main() {}")
+        self.put("src/lib.rs", b"")
+        self.put("tests/integration.rs", b"#[test] fn runs() {}")
+        cargo = self.scratch_cargo([])
+        active = set()
+        with patch.object(gpui, "capture", side_effect=cargo) as capture, \
+                patch.object(gpui, "target_root", return_value=self.target.parent):
+            gpui.build_all_tests([], manifest_names={manifest: "ardia-app"}, active_artifacts=active)
+            app = self.target / ("ardia.exe" if sys.platform == "win32" else "ardia")
+            self.assertIn(app, active)
+            self.assertTrue(app.is_file())
+            gpui.prune_stale_artifacts(active)
+            self.assertFalse(app.exists())
+            warm = [json.loads(line) for line in cargo(capture.call_args.args[0]).splitlines()]
+            self.assertTrue(app.is_file())
+            self.assertTrue(any(record.get("executable") == str(app) for record in warm))
+            for record in warm:
+                if record["reason"] == "compiler-artifact":
+                    self.assertTrue(record["fresh"], record)
+
+    def test_incomplete_fingerprint_skips_pruning_before_deleting_anything(self):
+        current = self.cargo_unit("core", 1)
+        old = self.cargo_unit("core", 2)
+        self.put("target/debug/build/consumer/0000000000000003/fingerprint/lib-consumer.json", b"{")
+        with patch.object(gpui, "target_root", return_value=self.target.parent):
+            gpui.prune_stale_artifacts({current})
+        self.assertTrue(old.exists())
+
     def test_prune_stale_executables_removes_only_superseded_same_stem_binaries(self):
         deps = self.root / "target" / "debug" / "deps"
         deps.mkdir(parents=True)
@@ -2734,7 +4029,7 @@ class WindowsArchiveTest(unittest.TestCase):
 
         def fake_build(flags, expected_harnesses=(), **kwargs):
             built_flags.append((flags, list(expected_harnesses)))
-            return {}, []
+            return {("gpui_linux", "shadow_knockout"): (self.target / "shadow", self.root)}, []
 
         def fake_list(flags, allowed_packages=None, custom_harnesses=(), filter_expr=None, partition=None):
             listed_calls.append((flags, allowed_packages, filter_expr))
@@ -2745,7 +4040,7 @@ class WindowsArchiveTest(unittest.TestCase):
             stack.enter_context(patch.object(gpui, "build_all_tests", side_effect=fake_build))
             stack.enter_context(patch.object(gpui, "list_nextest", side_effect=fake_list))
             stack.enter_context(patch.object(gpui, "run_nextest", return_value={"ardia-state/ardia_state/t1"}))
-            stack.enter_context(patch.object(gpui, "run_doctests", return_value=(1, 0)))
+            docs = stack.enter_context(patch.object(gpui, "run_doctests", return_value=(1, 0)))
             gpui.run_linux(
                 ["ardia-state"],
                 output,
@@ -2758,6 +4053,8 @@ class WindowsArchiveTest(unittest.TestCase):
         self.assertEqual(built_flags[0][1], [])
         self.assertEqual(listed_calls[0][1], {"ardia-state"})
         self.assertEqual(listed_calls[0][2], "package(=ardia-state)")
+        docs.assert_called_once_with(built_flags[0][0], ["ardia-state"])
+        self.assertNotIn("shadow_knockout_exe", json.loads(output.read_text()))
 
     def test_unify_crates_works_for_macos_windows_build_and_linux_shadow_knockout(self):
         macos_built = []
@@ -2770,7 +4067,7 @@ class WindowsArchiveTest(unittest.TestCase):
             ))
             stack.enter_context(patch.object(
                 gpui, "list_nextest",
-                side_effect=lambda flags, allowed_packages=None, custom_harnesses=(), filter_expr=None, partition=None: (
+                side_effect=lambda flags, allowed_packages=None, custom_harnesses=(), filter_expr=None, partition=None, selectors=None: (
                     macos_listed.append((allowed_packages, filter_expr)) or (
                         {"rust-suites": {"ardia-ui::ardia_ui": {"package-name": "ardia-ui", "binary-name": "ardia_ui", "testcases": {"t_mac": {"ignored": False}}}}},
                         {"ardia-ui/ardia_ui/t_mac"},
@@ -2823,16 +4120,16 @@ class WindowsArchiveTest(unittest.TestCase):
 
         with patch.object(gpui, "build_all_tests", side_effect=fake_win_build), \
                 patch.object(gpui, "pack_windows_tests", side_effect=fake_pack), \
-                patch.object(gpui, "run_doctests") as win_doctests, \
+                patch.object(gpui, "run_doctests", return_value=(2, 0)) as win_doctests, \
                 contextlib.redirect_stdout(io.StringIO()):
             gpui.build_windows_tests(
                 ["gpui_windows"],
                 win_dir,
-                run_harnesses="focused",
+                run_harnesses="platform",
                 root=self.root,
                 unify_packages=["gpui_windows", "ardia-state", "ardia-app", "ardia-app-host", "gpui_platform"],
             )
-        win_doctests.assert_not_called()
+        win_doctests.assert_called_once()
         self.assertIn(kept_exe, packed_files)
         self.assertIn(harness_exe, packed_files)
         self.assertNotIn(extra_exe, packed_files)
@@ -2840,8 +4137,8 @@ class WindowsArchiveTest(unittest.TestCase):
         self.assertEqual(manifest["packages"], ["gpui_windows"])
         self.assertEqual(manifest["harnesses"], ["gpui_platform/attached_windows"])
         self.assertEqual([entry[0] for entry in manifest["standard"]], ["gpui_windows"])
-        with patch.object(gpui, "unpack_windows_tests"):
-            gpui.load_windows_tests(win_dir, ["gpui_windows"], list(gpui.WINDOWS_PLATFORM_HARNESSES), root=self.root, require_doctests=False)
+        with patch.object(gpui, "unpack_test_archive"):
+            gpui.load_windows_tests(win_dir, ["gpui_windows"], list(gpui.WINDOWS_PLATFORM_HARNESSES), root=self.root)
 
         sk_exe = self.root / "target" / "debug" / "deps" / "shadow_knockout-4444444444444444"
         sk_out = self.root / "linux-sk.json"
@@ -2858,6 +4155,61 @@ class WindowsArchiveTest(unittest.TestCase):
             stack.enter_context(patch.object(gpui, "run_doctests", return_value=(0, 0)))
             gpui.run_linux(["gpui_linux"], sk_out)
         self.assertEqual(json.loads(sk_out.read_text())["shadow_knockout_exe"], str(sk_exe))
+
+    def test_linux_unification_keeps_main_features_even_when_no_packages_are_added(self):
+        packages = ["ardia-app", "gpui_platform"]
+        with patch.object(gpui, "build_all_tests", return_value=({}, [])) as build, \
+                patch.object(gpui, "pack_linux_tests", return_value=""), \
+                patch.object(gpui, "run_doctests", return_value=(0, 0)) as docs, contextlib.redirect_stdout(io.StringIO()):
+            gpui.build_linux_tests(packages, self.root / "artifact", root=self.root, unify_packages=packages)
+        flags, harnesses = build.call_args.args
+        self.assertIn("ardia-app/attached-harness", flags)
+        self.assertIn("gpui_platform/x11", flags)
+        self.assertEqual(harnesses, [])
+        docs.assert_called_once_with(flags, packages, root=self.root)
+
+    def test_linux_unification_only_expands_the_compile_scope(self):
+        packages = ["ardia-app-host"]
+        unified = [*packages, "gpui_platform", "gpui_linux"]
+        manifests, messages = {}, []
+
+        def artifact(pkg, name, kind, filename):
+            manifest = self.root / "crates" / pkg / "Cargo.toml"
+            manifests[manifest] = pkg
+            path = self.put(self.target / filename)
+            test = kind != "cdylib"
+            messages.append(self.message(
+                "compiler-artifact", f"path+{manifest.parent.as_uri()}#0.1.0", manifest_path=str(manifest),
+                target={"name": name, "kind": [kind]}, profile={"test": test},
+                executable=str(path) if test else None, filenames=[str(path)],
+            ))
+            return path
+
+        self.put("crates/ardia-app-host/Cargo.toml", b'[[test]]\nname = "fake_engine"\nharness = false\n')
+        lib = artifact("ardia-app-host", "ardia_app_host", "lib", "deps/host-test")
+        harness = artifact("ardia-app-host", "fake_engine", "test", "deps/fake-engine")
+        shared = artifact("ardia-app-host", "ardia_app_host", "cdylib", "libardia_app_host.so")
+        artifact("gpui_platform", "gpui_platform", "lib", "deps/platform-test")
+        artifact("gpui_platform", "attached_linux", "test", "deps/attached")
+        artifact("gpui_platform", "platform", "cdylib", "libextra.so")
+        artifact("gpui_linux", "shadow_knockout", "test", "deps/shadow")
+        out = self.root / "artifact"
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.target.parent)}), \
+                patch.object(gpui, "capture", return_value="\n".join(messages)) as cargo, \
+                patch.object(gpui, "workspace_manifest_names", return_value=manifests), \
+                patch.object(gpui, "pack_linux_tests", return_value="") as pack, \
+                patch.object(gpui, "run_doctests", return_value=(2, 1)) as docs, contextlib.redirect_stdout(io.StringIO()):
+            gpui.build_linux_tests(packages, out, run_harnesses=True, root=self.root, unify_packages=unified)
+        self.assertIn("gpui_platform/x11", cargo.call_args.args[0])
+        self.assertIn("gpui_linux", cargo.call_args.args[0])
+        self.assertEqual(pack.call_args.args[0], sorted([lib, harness, shared]))
+        docs.assert_called_once_with(gpui.package_flags(unified, [pair for pair in gpui.LINUX_HARNESSES if pair[0] in unified]), packages, root=self.root)
+        manifest = json.loads((out / gpui.LINUX_TESTS_MANIFEST).read_text())
+        self.assertEqual(manifest["packages"], packages)
+        self.assertEqual(manifest["harnesses"], ["ardia-app-host/fake_engine"])
+        self.assertEqual(manifest["executables"], [["ardia-app-host", "fake_engine", "debug/deps/fake-engine", "crates/ardia-app-host"]])
+        self.assertEqual(manifest["standard"], [["ardia-app-host", "ardia_app_host", ["lib"], "debug/deps/host-test", "crates/ardia-app-host"]])
+        self.assertEqual((manifest["doctests"], manifest["ignored_doctests"]), (2, 1))
 
     @unittest.skipUnless(gpui.shutil.which("zstd") and gpui.shutil.which("tar"), "needs tar and zstd")
     def test_linux_build_packs_libtest_and_harnesses_and_shards_run_from_archive(self):
@@ -2909,7 +4261,8 @@ class WindowsArchiveTest(unittest.TestCase):
                 return ["secret_service::roundtrip"]
             return ["t1"]
 
-        def fake_run_jobs(jobs, *, workers, race_limit):
+        def fake_run_jobs(jobs, *, workers, race_limit, race_first):
+            self.assertFalse(race_first)
             self.assertEqual(race_limit, 1)
             passed = set()
             for job in jobs:
@@ -2937,6 +4290,52 @@ class WindowsArchiveTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             gpui.verify_shards("linux", [self.root / "linux-arch-1.json", self.root / "linux-arch-2.json"])
         self.assertIn("all 2 listed tests passed exactly once across 2 shards", out.getvalue())
+
+
+    def test_interrupt_stops_active_libtest_processes_and_clears_queue(self):
+        started = threading.Event()
+        stopped = threading.Event()
+        ran = []
+
+        class FakeProcess:
+            pid = 99999
+
+        def fake_kill(process):
+            stopped.set()
+
+        def fake_run(job):
+            ran.append(job.names[0])
+            if job.names[0] == "first":
+                proc = FakeProcess()
+                with gpui.ACTIVE_PROCESSES_LOCK:
+                    gpui.ACTIVE_PROCESSES.add(proc)
+                started.set()
+                try:
+                    stopped.wait(timeout=5)
+                finally:
+                    with gpui.ACTIVE_PROCESSES_LOCK:
+                        gpui.ACTIVE_PROCESSES.discard(proc)
+                raise ValueError("stopped")
+            return set(job.names)
+
+        jobs = [
+            gpui.LibtestJob("a", "b", Path("b"), Path("."), ("first",), 2.0, False),
+            gpui.LibtestJob("a", "b", Path("b"), Path("."), ("second",), 1.0, False),
+        ]
+        original_join = threading.Thread.join
+        interrupted = [False]
+
+        def interrupting_join(thread, timeout=None):
+            if not interrupted[0]:
+                interrupted[0] = True
+                self.assertTrue(started.wait(timeout=5))
+                raise KeyboardInterrupt
+            return original_join(thread, timeout)
+
+        with patch.object(gpui, "kill_test_tree", side_effect=fake_kill),                 patch.object(threading.Thread, "join", interrupting_join),                 self.assertRaises(KeyboardInterrupt):
+            gpui.run_libtest_jobs(jobs, workers=1, race_limit=1, run_job=fake_run)
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(ran, ["first"])
 
 
 if __name__ == "__main__":

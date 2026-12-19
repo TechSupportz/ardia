@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -64,9 +66,14 @@ impl SocketMethod {
     }
 
     pub fn checked(&self, params: &Value) -> Result<(), ControlError> {
-        let empty = json!({});
-        let params = if params.is_null() { &empty } else { params };
-        match super::schema::schema_problem(&(self.params)(), params, "params") {
+        static EMPTY_OBJECT: LazyLock<Value> = LazyLock::new(|| json!({}));
+        let params = if params.is_null() {
+            &*EMPTY_OBJECT
+        } else {
+            params
+        };
+        let schema = cached_schema(self);
+        match super::schema::schema_problem(schema, params, "params") {
             Some(problem) => Err(bad(format!("{}: {problem}", self.name))),
             None => Ok(()),
         }
@@ -108,6 +115,7 @@ const AREAS: &[&[SocketMethod]] = &[
     super::challenge::METHODS,
     super::page_window_drag::METHODS,
     super::features::METHODS,
+    super::dev::METHODS,
 ];
 
 pub fn methods() -> impl Iterator<Item = &'static SocketMethod> {
@@ -122,8 +130,20 @@ pub fn listed() -> impl Iterator<Item = &'static SocketMethod> {
     methods().filter(|m| !super::menus::UNLISTED.contains(&m.name))
 }
 
+static BY_NAME: LazyLock<HashMap<&'static str, &'static SocketMethod>> =
+    LazyLock::new(|| methods().map(|m| (m.name, m)).collect());
+
+static SCHEMAS: LazyLock<HashMap<&'static str, Value>> =
+    LazyLock::new(|| methods().map(|m| (m.name, (m.params)())).collect());
+
+fn cached_schema(method: &SocketMethod) -> &'static Value {
+    SCHEMAS
+        .get(method.name)
+        .expect("every SocketMethod in table has a cached schema")
+}
+
 pub fn find(name: &str) -> Option<&'static SocketMethod> {
-    methods().find(|m| m.name == name)
+    BY_NAME.get(name).copied()
 }
 
 pub fn answer_now(
@@ -159,7 +179,7 @@ mod tests {
         catalog.sort_all_objects();
         assert_eq!(
             format!("{:x}", Sha256::digest(catalog.to_string())),
-            "ed4fadb9c32784eb8d78bf813cebd9b0472b5cab844e23530c7dfee2b5121207",
+            "054279558b141d7172908d47eac6fb9a834bb26f51be8f649d0d6a790125c5d7",
             "review changes to the ordered socket catalog and its schemas before updating the digest"
         );
     }

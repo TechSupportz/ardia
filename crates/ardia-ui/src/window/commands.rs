@@ -113,16 +113,8 @@ impl BrowserWindowView {
             return;
         }
         let home = self.host.new_tab_home(&self.window_id);
-        if let Some(url) = home.url.clone() {
-            let before = self.active_tab().map(|t| t.id.clone());
-            self.host.dispatch(Action::NewTab {
-                window: self.window_id.clone(),
-                tab: NewTab {
-                    url: Some(url),
-                    ..NewTab::default()
-                },
-            });
-            self.note_opened_new_tab_home(before.as_ref(), &home);
+        if home.url.is_some() {
+            let _ = self.open_new_tab_home(&home);
             self.on_store(ardia_state::Topics::ALL, window, cx);
             return;
         }
@@ -1067,7 +1059,7 @@ impl BrowserWindowView {
                     }
                     crate::sidebar::tab_switcher::Step::Opened => {
                         use ardia_state::ctrl_tab_keys::{SWITCHER_BACKWARD, SWITCHER_FORWARD};
-                        use ardia_state::shortcuts::{Modifiers, Platform};
+                        use ardia_state::shortcuts::Modifiers;
 
                         let binding = if arg == Some("backward") {
                             SWITCHER_BACKWARD
@@ -1076,7 +1068,7 @@ impl BrowserWindowView {
                         };
                         self.switcher_modifiers = shortcut_modifiers.unwrap_or_else(|| {
                             self.state
-                                .shortcut_map(Platform::current())
+                                .shortcut_map(crate::platform::current(cx))
                                 .primary(binding)
                                 .map_or(Modifiers::NONE, |shortcut| shortcut.modifiers)
                         });
@@ -1463,7 +1455,11 @@ impl BrowserWindowView {
             Command::MoveTabDown => self.move_tab_by(1, window, cx),
             Command::MoveTabUp => self.move_tab_by(-1, window, cx),
             Command::OpenProfileMenu => {
-                let at = gpui::point(gpui::px(80.), gpui::px(40.));
+                let anchor = crate::sidebar::header::PROFILE_BUTTON_ANCHOR;
+                let button = crate::popovers::drawn_anchor::bounds(&self.window_id, anchor);
+                let at = button.map_or(gpui::point(gpui::px(80.), gpui::px(40.)), |b| {
+                    b.bottom_left()
+                });
                 self.handle(
                     Msg::Menu(Some((crate::msg::MenuTarget::Profile, at))),
                     window,
@@ -1638,7 +1634,7 @@ impl BrowserWindowView {
             | Command::SearchWithLittleArdia
             | Command::ArrangeInFront => self.host.run_app_command(window_id, id),
             Command::Undo | Command::Redo
-                if crate::window::command_home::home(command)
+                if crate::window::command_home::home_on(crate::platform::current(cx), command)
                     == crate::window::command_home::CommandHome::App =>
             {
                 self.host.run_app_command(window_id, id)

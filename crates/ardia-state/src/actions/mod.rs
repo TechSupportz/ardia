@@ -56,14 +56,18 @@ mod tidy_ops;
 mod tile_folders;
 mod top_app_mirror;
 mod window_ops;
+mod window_placement;
 
 use crate::omnibox::url::same_page;
 pub use action::{Action, GroupPatch, GroupPlace, NewTab, PageUpdate, ProfileLane, ProfilePatch};
 use changes::push_unique;
 pub(crate) use changes::settle_cast_popovers;
-pub use changes::{ChangeSet, Topics};
+pub use changes::{ChangeSet, DownloadChange, Topics};
 pub use group_moves::can_move_group;
-pub use pin_homes::{away_from_home, keeps_last_page, reopens_at_pinned_url, same_address};
+pub use pin_homes::{
+    away_from_home, keeps_last_page, left_home, left_pinned_page, reopens_at_pinned_url,
+    same_address,
+};
 use top_app_mirror::WindowRestore;
 pub(crate) use window_ops::{HistoryPageLookup, parked_tab_snapshot_with};
 
@@ -98,6 +102,7 @@ pub struct Outcome {
     pub split: Option<SplitId>,
     pub profile: Option<ProfileId>,
     pub closed_windows: Vec<WindowId>,
+    pub replacement_tabs: Vec<TabId>,
     pub bookmark: Option<BookmarkId>,
     pub ended_downloads: Vec<Download>,
     pub counts: Vec<(&'static str, u64)>,
@@ -877,7 +882,12 @@ impl<'a> Tx<'a> {
                 .edit_tab(&tab, Topics::LIVE, true, |t| t.live.find = find)
                 .map(|_| ()),
             Action::SetPopover { window, popover } => self
-                .edit_window(&window, Topics::CHROME, |w| w.chrome.popover = popover)
+                .edit_window(&window, Topics::CHROME, |w| {
+                    if popover.is_some() && w.chrome.popover != popover {
+                        w.chrome.popover_generation = w.chrome.popover_generation.wrapping_add(1);
+                    }
+                    w.chrome.popover = popover;
+                })
                 .map(|_| ()),
             Action::SetCommandBar { window, state } => self
                 .edit_window(&window, Topics::CHROME, |w| w.chrome.command_bar = state)

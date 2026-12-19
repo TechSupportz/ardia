@@ -5,7 +5,7 @@ import vm from "node:vm";
 import { inflateSync } from "node:zlib";
 import { FIELD_BOX, FULL_SCREEN_KEYS, GRAIN_MIN_TEXTURE, NEW_TAB_KEYS, PAGE_COLOR, FIELD_COLOR, SMOKE_PAGE, TYPED_TEXT, VIRTUAL_POINTER_MANAGER, captureBacktrace, checkWaylandMappings, displayLaunch, encodePng, findPage, grainLook, pageBackAt, holdVirtualPointer, menuBoxOverPage, pageShare, ESCAPE_KEYS, latestViewport, fillsOutput, libwaylandPaths, parseArgs, sameViewport, parsePpm, runSmoke, sidebarGrainBox, startSway, swayConfig, swayEnv, texture } from "./smoke-gpui.mjs";
 import { describe, test } from "node:test";
-import { makeTempDir, alive, OUTPUT, PAGE_RECT, FIELD_RECT, script, fakeSway, fakeSwaymsg, fakeWtype, fakeGrim, waylandApp, waylandOptions, withEnv, failingWaylandSmoke } from "./smoke-gpui-fixtures.mjs";
+import { makeTempDir, alive, OUTPUT, PAGE_RECT, FIELD_RECT, script, fakeSway, fakeSwaymsg, fakeWtype, fakeGrim, waylandApp, waylandOptions, withEnv, failingWaylandSmoke, deafChromeOptions } from "./smoke-gpui-fixtures.mjs";
 
 test("parseArgs takes --wayland", () => {
   assert.equal(parseArgs(["--app", "/tmp/app", "--out", "/tmp/out"]).wayland, false);
@@ -222,6 +222,7 @@ function runSmokePageFullScreen(answer) {
   const asked = [];
   const document = {
     fullscreenElement: null,
+    hasFocus: () => true,
     documentElement: { requestFullscreen: () => (asked.push("html"), answer(document)) },
     getElementById: () => ({ addEventListener: (type, listener) => (fieldListeners[type] ??= []).push(listener) }),
     addEventListener: (type, listener) => (documentListeners[type] ??= []).push(listener),
@@ -232,6 +233,7 @@ function runSmokePageFullScreen(answer) {
     devicePixelRatio: 1,
     URLSearchParams,
     document,
+    navigator: { userActivation: { isActive: false } },
     addEventListener() {},
     requestAnimationFrame() {},
     fetch: (url) => {
@@ -255,14 +257,14 @@ test("Enter in the smoke page's field asks for full screen and the page reports 
   page.document.fullscreenElement = null;
   page.change();
   assert.deepEqual(page.fullScreens().map(({ on }) => on), ["true", "false"]);
-  assert.deepEqual(FULL_SCREEN_KEYS, ["-s", "1000", "-k", "Return"]);
+  assert.deepEqual(FULL_SCREEN_KEYS, ["-k", "Return", "-"]);
 });
 
 test("a refused full screen reaches the smoke as a refusal with its reason", async () => {
   const page = runSmokePageFullScreen(() => Promise.reject(Object.assign(new Error("not granted"), { name: "TypeError" })));
   page.key("Enter");
   await new Promise((done) => setImmediate(done));
-  assert.deepEqual(page.fullScreens().map(({ on, reason }) => [on, reason]), [["refused", "TypeError"]]);
+  assert.deepEqual(page.fullScreens().map(({ on, reason, active, focused }) => [on, reason, active, focused]), [["refused", "TypeError", "false", "true"]]);
 });
 
 test("a full-screen page fills the output only at the output's size", () => {
@@ -424,7 +426,7 @@ test("the Wayland smoke runs Ardia on sway with no X display, sees its page draw
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")), { newTabOpens: "commandBar" });
   assert.deepEqual(chromeKeys.args, NEW_TAB_KEYS);
   assert.equal(chromeKeys.wayland, "wayland-1");
-  assert.deepEqual(wtype.args, ["-s", "1000", "-k", "Shift_L", "-s", "200", "-d", "30", TYPED_TEXT, "-"]);
+  assert.deepEqual(wtype.args, ["-k", "Shift_L", "-s", "200", "-d", "30", TYPED_TEXT, "-"]);
   assert.equal(wtype.wayland, "wayland-1");
   assert.deepEqual(readFileSync(join(dir, "wayland.log"), "utf8").trim().split("\n"), ["bind wl_seat v1", `bind ${VIRTUAL_POINTER_MANAGER} v1`, "create_virtual_pointer seat=wl_seat", "destroy virtual pointer"]);
   const summary = readFileSync(join(out, "smoke-gpui.md"), "utf8");
@@ -487,7 +489,7 @@ test("a page whose requestFullscreen() never settles fails the Wayland smoke", a
 });
 
 test("a refused full screen fails the Wayland smoke with the page's reason", async (t) => {
-  await failingWaylandSmoke(t, (dir) => ({ wtype: fakeWtype(dir, { fullScreen: "refused" }) }), /full screen: Enter in the page's field called requestFullscreen\(\), which was refused \(TypeError\)/);
+  await failingWaylandSmoke(t, (dir) => ({ wtype: fakeWtype(dir, { fullScreen: "refused" }) }), /full screen: Enter in the page's field called requestFullscreen\(\), which was refused \(TypeError, user activation=false, focus=true\)/);
 });
 
 test("a page that leaves full screen as soon as it enters fails the Wayland smoke", async (t) => {
@@ -575,7 +577,9 @@ test("the grain stage measures a box inside the sidebar and tells grain from a f
 });
 
 test("an app that hears no input while no web page is open fails the Wayland smoke before any page opens", async (t) => {
-  const { dir } = await failingWaylandSmoke(t, (dir) => ({ wtype: fakeWtype(dir, { deafChrome: true }), stageTimeoutMs: 250 }), /chrome input: wtype typed Ctrl\+T into Ardia while no web page was open, but it still has 0 tab\(s\)/);
+  const { dir } = await failingWaylandSmoke(t, deafChromeOptions, /chrome input: wtype typed Ctrl\+T into Ardia while no web page was open, but it still has 0 tab\(s\)/);
   assert.equal(existsSync(join(dir, "page-origin")), false);
+  assert.equal(existsSync(join(dir, "chrome-polled")), true);
+  assert.equal(existsSync(join(dir, "idle-keyboard")), false);
 });
 });

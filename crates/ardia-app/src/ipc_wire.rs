@@ -78,6 +78,28 @@ pub(crate) fn answer_wire_line_with(
     crate::control_protocol::fitted_reply(&answer, mutating)
 }
 
+#[cfg(unix)]
+pub(crate) fn answer_wire_parsed_with(
+    connection: u64,
+    request: u64,
+    parsed: Result<crate::control_protocol::Request, (Value, ControlError)>,
+    coordinator: &Weak<AppCoordinator>,
+    peer: Option<&dyn Fn() -> Peer>,
+) -> String {
+    let _counting = crate::counted::carried().enter();
+    let (answer, mutating) = match parsed {
+        Ok(crate::control_protocol::Request { id, method, params }) => {
+            let mutating = crate::control_protocol::mutates(&method);
+            (
+                answer_parsed(connection, request, id, method, params, coordinator, peer),
+                mutating,
+            )
+        }
+        Err((id, problem)) => (reply(id, Err(problem)), false),
+    };
+    crate::control_protocol::fitted_reply(&answer, mutating)
+}
+
 fn answer_request(
     connection: u64,
     request: u64,
@@ -141,6 +163,19 @@ fn answer_parsed(
         note_socket_call(socket_family, &answer);
         return reply(id, answer);
     }
+    if (method == "methods" || (method == "status" && !crate::synthetic_input::enabled()))
+        && (params.is_null() || params.is_object())
+    {
+        let answer = coordinator.control_admits(connection, &method).map(|()| {
+            if method == "methods" {
+                crate::control_protocol::catalog()
+            } else {
+                coordinator.control_status()
+            }
+        });
+        note_socket_call(socket_family, &answer);
+        return reply(id, answer);
+    }
     let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (sender, receiver) = sync_channel(1);
     let usage = method == "workspace" && params.get("usage") == Some(&Value::Bool(true));
@@ -175,6 +210,17 @@ fn answer_parsed(
                 }
             }
         });
+    } else if method == crate::control_protocol::OPEN_WINDOW && params.get("more").is_some() {
+        post_under(&coordinator, ticket, move |coordinator| {
+            crate::launch_open::handoff::receive(
+                coordinator,
+                connection,
+                params,
+                Box::new(move |answer| {
+                    let _ = sender.send(answer);
+                }),
+            );
+        });
     } else if method == "windows" {
         post_under(&coordinator, ticket, move |coordinator| {
             if let Err(problem) = coordinator.control_admits(connection, &method) {
@@ -185,7 +231,10 @@ fn answer_parsed(
                 let _ = sender.send(answer);
             });
         });
-    } else if usage || method == "tabs.consoleDelta" {
+    } else if usage
+        || method == "tabs.consoleDelta"
+        || method == crate::control_protocol::OPEN_WINDOW
+    {
         post_under(&coordinator, ticket, move |coordinator| {
             if let Err(problem) = coordinator.control_admits(connection, &method) {
                 let _ = sender.send(Err(problem));
@@ -194,7 +243,9 @@ fn answer_parsed(
             let done = move |answer| {
                 let _ = sender.send(answer);
             };
-            if usage {
+            if method == crate::control_protocol::OPEN_WINDOW {
+                coordinator.open_launch_window_then(&params, done);
+            } else if usage {
                 coordinator.read_workspace_usage(params, done);
             } else {
                 coordinator.read_console_delta(params, done);
@@ -313,12 +364,14 @@ fn note_socket_call(field: &'static str, answer: &Result<Value, ControlError>) {
 pub(crate) static REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) fn connection_ended(connection: u64, coordinator: &Weak<AppCoordinator>, owner: String) {
+    crate::launch_open::handoff::forget(connection);
     crate::control_tabs::release_holds_of(connection);
     crate::control_ops::table::connection_closed(connection);
     if let Some(coordinator) = coordinator.upgrade() {
         coordinator.control_closed(connection);
         coordinator.post(move |coordinator| {
             crate::control_ops::devtools::close_for(coordinator, connection, &owner);
+            crate::control_ops::windows::close_private_windows_of(coordinator, connection);
             coordinator.with_program_control(|book| book.closed(connection));
             coordinator.end_handoffs_for(connection);
             coordinator.forget_agent_inputs(connection);

@@ -360,7 +360,7 @@ fn a_loading_peek_backs_its_page_with_an_opaque_color_until_it_is_a_tab(cx: &mut
     let wanted: gpui::Hsla =
         h.b.handle
             .read_with(&*h.cx, |v, _| {
-                crate::primitives::theme_bridge::rgba(v.look.treatment.page_backdrop()).into()
+                crate::primitives::theme_bridge::rgba(v.look.treatment.page_background()).into()
             })
             .expect("open");
     assert_eq!(wanted.a, 1.0);
@@ -454,6 +454,13 @@ fn find_and_replace_controls_fit_and_work_in_narrow_splits(cx: &mut TestAppConte
         h.visual().simulate_resize(small);
         h.send(Msg::Find(FindMsg::OpenReplace));
         check_find_controls(&mut h);
+        h.click("find-replace-all");
+        assert!(
+            !h.host
+                .calls()
+                .iter()
+                .any(|call| matches!(call, HostCall::Replace { .. }))
+        );
         h.click("find-input");
         h.typed("docs");
         check_find_controls(&mut h);
@@ -614,14 +621,21 @@ fn replace_feedback_wraps_then_leaves_the_controls_in_place(cx: &mut TestAppCont
         (1140., 620., false),
     ] {
         cx.update(|cx| cx.set_reduce_motion(still));
+        let _clock = super::support::SteppedClock::start();
         let (mut h, _, _) = split_two(cx);
+        h.b.settle_split_motion(h.cx);
         let tab = h.active();
         h.visual()
             .simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+        let _clock = super::support::SteppedClock::start();
         h.keys("alt-cmd-f");
         h.typed("section 6");
         h.click("find-replace-input");
         h.typed("part");
+        let entrance = crate::primitives::tokens::duration::base() * 2;
+        motion_clock::advance(entrance);
+        h.cx.executor().advance_clock(entrance);
+        h.b.redraw(h.cx);
         let bar = h.bounds("find-bar").expect("bar");
         let button = h.bounds("find-replace-one").expect("replace");
         h.click("find-replace-one");
@@ -632,7 +646,6 @@ fn replace_feedback_wraps_then_leaves_the_controls_in_place(cx: &mut TestAppCont
             all,
         };
         assert!(h.host.calls().contains(&request(false)));
-        let _clock = super::support::SteppedClock::start();
         let note =
             ReplaceNote::of(false, 0, false, motion_clock::now_ms()).expect("non-editable page");
         h.host.set_replace_note(tab.clone(), note);
@@ -754,11 +767,19 @@ fn a_short_find_panel_keeps_its_glass_and_reveals_the_refocused_query(cx: &mut T
         let panel = bar.scale(window.scale_factor());
         let scene = window.rendered_scene().flatten_groups();
         let pixel = gpui::ScaledPixels(1.);
-        assert!(scene.liquid_glass_regions.iter().any(|glass| {
-            let visible = glass.visible_bounds();
-            panel.is_contained_within(&visible.dilate(pixel))
-                && visible.is_contained_within(&panel.dilate(pixel))
-        }));
+        let mut layers = scene
+            .liquid_glass_regions
+            .iter()
+            .map(|glass| glass.visible_bounds())
+            .filter(|visible| visible.is_contained_within(&panel.dilate(pixel)));
+        let shell = layers
+            .next()
+            .expect("Find and Replace shares a native glass shell");
+        assert!(panel.is_contained_within(&shell.dilate(pixel)));
+        assert!(
+            layers.next().is_none(),
+            "Find controls must not stack glass"
+        );
     });
     h.click("find-replace-input");
     h.typed("pages");
@@ -1418,8 +1439,8 @@ fn split_row_close_limits_and_toolbar_flip_work_end_to_end(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-#[cfg(target_os = "macos")]
 fn the_mac_split_shortcuts_open_splits_through_the_keymap(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::platform::set(ardia_state::platform::Platform::Mac, cx));
     let mut h = Harness::open(cx);
     let first = h.active();
     h.keys("cmd-\\");

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::duplicate_tabs::{PageKey, same_page_key};
 use crate::groups::pinned_group_members;
 use crate::model::Millis;
 use crate::state::BrowserState;
@@ -322,14 +323,6 @@ fn swept_view(s: &BrowserState, window: &WindowId, profile: Option<&ProfileId>) 
         .collect()
 }
 
-pub(crate) fn without_fragment(url: &str) -> &str {
-    match url.split_once('#') {
-        Some((_, fragment)) if fragment.starts_with('/') || fragment.starts_with("!/") => url,
-        Some((page, _)) => page,
-        None => url,
-    }
-}
-
 pub fn candidates(
     s: &BrowserState,
     window: &WindowId,
@@ -356,12 +349,12 @@ fn candidates_with(
         .collect();
     let mut out: HashSet<TabId> = HashSet::new();
     if include_duplicates {
-        let mut by_page: Vec<(&str, Vec<&Tab>)> = Vec::new();
+        let mut by_page: Vec<(PageKey<'_>, Vec<&Tab>)> = Vec::new();
         for t in &tabs {
             if t.url.is_empty() {
                 continue;
             }
-            let key = without_fragment(&t.url);
+            let key = same_page_key(&t.url);
             match by_page.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, same)) => same.push(t),
                 None => by_page.push((key, vec![t])),
@@ -759,6 +752,25 @@ mod tests {
     }
 
     #[test]
+    fn manual_clean_up_keeps_distinct_query_slashes() {
+        let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("queries"));
+        let (window, tabs) = window_with(
+            &store,
+            WindowKind::Main,
+            &[
+                "https://app.test/x?q=/",
+                "https://app.test/x?q=",
+                "https://app.test/#/search?q=/",
+                "https://app.test/#/search?q=",
+                "https://app.test/x/?q=1",
+                "https://app.test/x?q=1",
+            ],
+        );
+        let manual = store.read(|s| clean_up_candidates(s, window.as_str(), 24 * HOUR, T0 + HOUR));
+        assert_eq!(manual, vec![tabs[4].clone()]);
+    }
+
+    #[test]
     fn auto_clean_up_does_not_close_recent_duplicate_or_hash_route_tabs() {
         let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("recent"));
         let (window, tabs) = window_with(
@@ -768,7 +780,7 @@ mod tests {
                 "https://app.test/#/inbox",
                 "https://app.test/#/settings",
                 "https://app.test/doc",
-                "https://app.test/doc#section",
+                "https://app.test/doc/#",
             ],
         );
         let thirty_days = 30 * 24 * HOUR;

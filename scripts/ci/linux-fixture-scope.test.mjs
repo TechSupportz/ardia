@@ -41,6 +41,9 @@ test("any other fixture input runs every Linux engine fixture", () => {
 test("real pull requests: macOS and UI crate changes run a few modules, engine, table, script and workflow changes run all", () => {
   const files = suiteFiles();
   const globs = triggerGlobs();
+  for (const path of ["crates/ardia-engine/src/launch.rs", "crates/ardia-engine/src/launch/renderer.rs", "crates/ardia-engine/src/launch/js_flags.rs"]) {
+    assert.deepEqual(scope([path], files, globs), ["engine/ardiacore-linux/tests/test_launch_switches.py"], path);
+  }
   assert.deepEqual(scope(["crates/ardia-engine/src/macos/bridge.mm", "crates/ardia-app/src/download.rs", ".agents/guides/gpui.md", "spec/control-socket.md"], files, globs), ["engine/ardiacore-linux/tests/test_cast.py"]);
   assert.deepEqual(
     scope(["crates/ardia-ui/src/sidebar/tab_switcher.rs", "crates/ardia-ui/src/window/browser_window.rs", "crates/ardia-ui/src/sidebar/mod.rs"], files, globs),
@@ -257,4 +260,82 @@ test("linux-fixtures.sh splits patches-build-tests per file, ardiacore-desktop-t
   assert.match(run2.stdout, /^ok    \d+s  patches-build-tests$/m);
   assert.match(run2.stdout, /^ok    \d+s  ardiacore-desktop-tests$/m);
   assert.doesNotMatch(run2.stdout, /ardiacore-linux-bootstrap/);
+});
+
+test("batched Linux fixtures run every listed method once and reuse class setup", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "linux-fixture-methods-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "engine/ardiacore-linux/tests");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(root, "scripts/engine"), { recursive: true });
+  const script = join(root, "scripts/engine/linux-fixtures.sh");
+  copyFileSync(join(REPO, "scripts/engine/linux-fixtures.sh"), script);
+  for (const name of ["test_import", "test_page_state"]) {
+    writeFileSync(join(dir, `${name}.py`), `import unittest
+class Cases(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open("calls", "a") as log:
+            print(__name__, file=log)
+    def setUp(self):
+        with open("calls", "a") as log:
+            print(self.id(), file=log)
+    def test_a(self): pass
+    def test_b(self): pass
+    def test_c(self): pass
+    def test_d(self): pass
+`);
+  }
+  const run = spawnSync("bash", [script, "--jobs", "2", "--logs", join(root, "logs")], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
+  const expected = ["test_import", "test_import", "test_page_state"];
+  for (const name of ["test_import", "test_page_state"]) {
+    for (const method of "abcd") expected.push(`${name}.Cases.test_${method}`);
+  }
+  assert.deepEqual(calls.sort(), expected.sort());
+});
+
+test("all eight Linux fixture shards partition the full task list and preserve unittest discovery", () => {
+  const list = (...args) => {
+    const run = spawnSync("bash", ["scripts/engine/linux-fixtures.sh", "--list", ...args], { cwd: REPO, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.trim().split("\n").filter(Boolean);
+  };
+  const full = list();
+  const shards = Array.from({ length: 8 }, (_, i) => list("--shard", `${i + 1}/8`));
+  assert.deepEqual(shards.flat().sort(), [...full].sort());
+  assert.equal(new Set(full.map((row) => row.split(" ")[1])).size, full.length);
+  assert.ok(shards.every((rows) => rows.length));
+  assert.ok(shards[7].some((row) => row.includes(" test_sync.")));
+  assert.ok(shards[7].some((row) => row.endsWith(" test_live")));
+  assert.ok(!shards.slice(0, 7).flat().some((row) => / test_(sync|live)(\.|$)/.test(row)));
+  assert.ok(shards[0].some((row) => row.startsWith("node ardiacore-linux-bootstrap ")));
+  for (const prefix of ["test_import.ReaderTests.", "test_utility_close.", "test_cli_track_c.", "test_documents."]) {
+    assert.ok(shards.filter((rows) => rows.some((row) => row.includes(` ${prefix}`))).length > 1, prefix);
+  }
+  for (const [dir, modules, depth] of [
+    ["engine/ardiacore-linux/tests", ["test_import", "test_import_followups", "test_import_zen", "test_documents", "test_utility_close", "test_sync", "test_page_state", "test_page_host_join", "test_document_close", "test_hand_off"], 3],
+    ["engine/patches/build/tests", ["test_linux_engine"], 2],
+    ["engine/ardiacore-desktop/tests", ["test_shared_ops"], 3],
+    ["engine/chromium/src/chrome/browser/ardia/tests", ["test_cli_media_lean", "test_cli_fastpaths", "test_cli_agentic_track_b", "test_cli_track_c"], 3],
+  ]) {
+    const targets = full.map((row) => row.split(" ")[2]).filter((target) => modules.includes(target.split(".")[0]));
+    assert.ok(targets.every((target) => target.split(".").length === depth && !target.endsWith(".py")));
+    const check = spawnSync("python3", ["-B", "-c", `
+import sys, unittest
+def cases(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from cases(item)
+        else:
+            yield item.id()
+loader = unittest.TestLoader()
+expected = sorted(cases(loader.loadTestsFromNames(sys.argv[1].split())))
+actual = sorted(cases(loader.loadTestsFromNames(sys.argv[2:])))
+assert not loader.errors, loader.errors
+assert expected and expected == actual, (expected, actual)
+`, modules.join(" "), ...targets], { cwd: join(REPO, dir), encoding: "utf8" });
+    assert.equal(check.status, 0, check.stderr);
+  }
 });

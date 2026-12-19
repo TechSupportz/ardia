@@ -10,6 +10,7 @@ mod input;
 mod link_drop;
 mod little_ardia;
 mod media_pill;
+mod overlay_stage;
 mod plugin_tabs;
 mod plugins;
 mod settings;
@@ -347,6 +348,11 @@ pub fn main() {
             "settings-auto-hide",
             settings::shoot_the_auto_hide_tabs_row_in_settings,
         ),
+        #[cfg(target_os = "macos")]
+        (
+            "settings-open-links-in-apps",
+            settings::shoot_the_open_links_in_apps_row_in_settings,
+        ),
         (
             "settings-save-passwords",
             settings::shoot_the_save_passwords_note_in_settings,
@@ -514,6 +520,16 @@ pub fn main() {
         (
             "classic-strip-peek",
             edge_reveal::film_the_classic_strip_peeking_from_the_top_edge,
+        ),
+        ("overlay-top", overlay_stage::shoot_the_top_corner_overlays),
+        ("overlay-centre", overlay_stage::shoot_the_centred_overlays),
+        (
+            "overlay-film",
+            overlay_stage::film_overlays_arriving_and_leaving,
+        ),
+        (
+            "overlay-split-film",
+            overlay_stage::film_handoffs_in_both_split_panes,
         ),
         (
             "middle-click-autoscroll-settings",

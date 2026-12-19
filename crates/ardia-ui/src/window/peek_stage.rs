@@ -35,7 +35,7 @@ pub(crate) fn back_peek_page(
     look: &crate::look::Look,
     window: &Window,
 ) {
-    let color = crate::primitives::theme_bridge::rgba(look.treatment.page_backdrop()).into();
+    let color = crate::primitives::theme_bridge::rgba(look.treatment.page_background()).into();
     view.set_scales_by_layer(peek);
     window.set_native_view_backing(view, peek.then_some(color));
 }

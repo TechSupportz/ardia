@@ -79,7 +79,7 @@ jobs:
         run: .agent-check-tools/scripts/ci/xcode-cache-build.sh
       - id: cargo-cache
         env:
-          PREFIX: ${{ inputs.runner == 'ubuntu' && 'gpui-linux-v3' || 'gpui-macos-v2' }}
+          PREFIX: ${{ inputs.runner == 'ubuntu' && 'gpui-linux-v3' || 'gpui-macos-v3' }}
           XCODE: ${{ steps.xcode.outputs.build }}
         run: |
           channel=""
@@ -112,7 +112,7 @@ jobs:
         if: inputs.runner == 'windows'
         run: |
           channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
-          echo "prefix=gpui-windows-v3-rust-${channel:-default}-main" >> "$GITHUB_OUTPUT"
+          echo "prefix=gpui-windows-v4-rust-${channel:-default}-main" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: inputs.runner == 'windows'
         with:

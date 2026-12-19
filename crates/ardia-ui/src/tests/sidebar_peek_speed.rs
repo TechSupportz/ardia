@@ -1,13 +1,12 @@
 use std::time::Duration;
 
-use ardia_state::Action;
 use ardia_state::model::EffectiveLayout;
 use ardia_state::settings::SettingsPatch;
 use gpui::TestAppContext;
 
 use super::support::{Browser, SteppedClock};
 use crate::msg::Msg;
-use crate::sidebar::edge_peek::PEEK_CLOSE_DELAY;
+use crate::sidebar::edge_peek::PEEK_CLOSE_DEBOUNCE;
 use crate::sidebar::motion_clock;
 use crate::window::motion::PEEK_IN;
 
@@ -20,24 +19,18 @@ fn tick(cx: &mut TestAppContext) {
 }
 
 fn peek(browser: &Browser, cx: &mut TestAppContext) -> (f32, f32) {
-    browser
-        .handle
-        .update(cx, |view, _, _| {
-            (view.peek.value(motion_clock::now()), view.peek.target())
-        })
-        .expect("open")
+    browser.update(cx, |view, _, _| {
+        (view.peek.value(motion_clock::now()), view.peek.target())
+    })
 }
 
 fn hover_edge(browser: &Browser, cx: &mut TestAppContext, over: bool) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            if over {
-                view.handle(Msg::EdgeHover(false), window, cx);
-            }
-            view.handle(Msg::EdgeHover(over), window, cx);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        if over {
+            view.handle(Msg::EdgeHover(false), window, cx);
+        }
+        view.handle(Msg::EdgeHover(over), window, cx);
+    });
     cx.run_until_parked();
 }
 
@@ -54,7 +47,7 @@ fn wait_for_hide(browser: &Browser, cx: &mut TestAppContext) -> Duration {
     let mut waited = Duration::ZERO;
     while peek(browser, cx).1 > 0.5 {
         assert!(
-            waited < PEEK_CLOSE_DELAY * 2,
+            waited < PEEK_CLOSE_DEBOUNCE * 2,
             "the peek never starts hiding"
         );
         tick(cx);
@@ -65,18 +58,9 @@ fn wait_for_hide(browser: &Browser, cx: &mut TestAppContext) -> Duration {
 
 fn hidden_arc_sidebar(cx: &mut TestAppContext) -> Browser {
     let browser = Browser::open(cx);
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("addressBar", "sidebar"),
-            from_sync: false,
-        },
-    );
+    browser.patch(cx, SettingsPatch::new().set("addressBar", "sidebar"));
     browser.keys(cx, "cmd-s");
-    browser
-        .handle
-        .update(cx, |view, _, _| view.dock.snap(0.0))
-        .expect("open");
+    browser.update(cx, |view, _, _| view.snap_dock(0.0));
     browser.redraw(cx);
     assert_eq!(
         browser.state().effective_layout(browser.window.as_str()),

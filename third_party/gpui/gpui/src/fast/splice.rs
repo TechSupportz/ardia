@@ -20,7 +20,8 @@
 //! the view around it: [`RebuildHandle`] holds it as an [`AnyView`] when it
 //! was placed as an entity or an `AnyView`, and [`Rebuild`] what it inherited.
 
-use crate::fast::dependencies::RenderDependencies;
+use crate::fast::dependencies::{RenderDependencies, StateVersion};
+use crate::fast::layers::invalidate::read_an_offset;
 use crate::fast::retained::{EnclosingRetained, OpenPaint};
 use crate::fast::retained::{
     PaintStatus, RetainedLayout, RetainedSubtree, ViewLayoutState, ViewPrepaint, ViewPrepaintState,
@@ -203,6 +204,7 @@ enum GapLayout {
 /// A view drawn from last frame around the nested views built again in it.
 pub(crate) struct Splice {
     previous: usize,
+    kept_states: Rc<[(StateVersion, u64)]>,
     entity_updates: u64,
     writes_at_layout: u64,
     gaps: Vec<Gap>,
@@ -360,7 +362,6 @@ impl Window {
 
     pub(crate) fn splice_layout(&mut self, id: &GlobalElementId, cx: &mut App) -> Option<Splice> {
         if self.refreshing
-            || cx.has_active_drag()
             || crate::fast::a11y::stale(&self.a11y)
             || self.fonts_stale()
             || self.is_inspector_picking(cx)
@@ -378,10 +379,10 @@ impl Window {
         let records = &self.rendered_frame.retained.records;
         let record = &records[previous];
         let layout = record.layout.as_ref()?;
-        if layout.rem_size != self.current_rem_size()
+        if read_an_offset(&record.dependencies)
+            || layout.rem_size != self.current_rem_size()
             || layout.text_style != self.text_style()
             || cx.dependencies_changed(&record.own_dependencies, self.inside_notified_view())
-            || crate::fast::layers::invalidate::offset_read_changed(self, &record.own_dependencies)
             || !self.hovers_unchanged(&record.own_hovers)
         {
             return None;
@@ -391,7 +392,7 @@ impl Window {
         let mut index = previous + 1;
         while index <= previous + record.nested {
             let nested = &records[index];
-            if view_entity(&nested.id).is_some_and(|entity| self.dirty_views.contains(&entity)) {
+            if self.nested_record_needs_rebuild(nested, false, cx) {
                 if nested.rebuild.is_none()
                     || nested.layout.is_none()
                     || !matches!(nested.paint, PaintStatus::Painted { .. })
@@ -469,6 +470,7 @@ impl Window {
             None
         };
 
+        let kept_states = record.dependencies.unchanged_states();
         let entity_updates = cx.entities.access_log.update_generation();
         let writes_at_layout = cx.entities.write_generation();
         let previous_layout = layout.clone();
@@ -532,7 +534,10 @@ impl Window {
         self.next_frame
             .accessed_element_states
             .extend(kept_states_slice.iter().cloned());
-        cx.replay_dependencies(&self.rendered_frame.retained.records[previous].dependencies);
+        cx.replay_with_states(
+            &self.rendered_frame.retained.records[previous].dependencies,
+            &kept_states,
+        );
         let mut held = Vec::new();
         if !unchanged {
             held = mem::take(&mut self.splice_scratch.held);
@@ -603,6 +608,7 @@ impl Window {
         }
         Some(Splice {
             previous,
+            kept_states,
             entity_updates,
             writes_at_layout,
             gaps: built,
@@ -626,7 +632,6 @@ impl Window {
         cx: &mut App,
     ) -> Option<Splice> {
         if self.refreshing
-            || cx.has_active_drag()
             || crate::fast::a11y::stale(&self.a11y)
             || self.fonts_stale()
             || self.is_inspector_picking(cx)
@@ -646,10 +651,11 @@ impl Window {
         }
         let records = &self.rendered_frame.retained.records;
         let record = &records[previous];
-        if cx.notified_dependencies_changed(
-            &record.own_dependencies,
-            self.retained_state.updates_at_frame_start,
-        ) || crate::fast::layers::invalidate::offset_read_changed(self, &record.own_dependencies)
+        if read_an_offset(&record.dependencies)
+            || cx.notified_dependencies_changed(
+                &record.own_dependencies,
+                self.retained_state.updates_at_frame_start,
+            )
             || !self.hovers_unchanged(&record.own_hovers)
         {
             return None;
@@ -659,7 +665,7 @@ impl Window {
         let mut index = previous + 1;
         while index <= previous + record.nested {
             let nested = &records[index];
-            if view_entity(&nested.id).is_some_and(|entity| self.dirty_views.contains(&entity)) {
+            if self.nested_record_needs_rebuild(nested, true, cx) {
                 if !nested
                     .rebuild
                     .as_ref()
@@ -689,20 +695,49 @@ impl Window {
             return None;
         }
 
+        let kept_states = record.dependencies.unchanged_states();
         let entity_updates = cx.entities.access_log.update_generation();
         let writes_at_layout = cx.entities.write_generation();
         let gaps = gaps
             .into_iter()
             .map(|gap| self.cached_gap(gap, cx))
             .collect::<Option<Vec<_>>>()?;
+        cx.replay_with_states(
+            &self.rendered_frame.retained.records[previous].dependencies,
+            &kept_states,
+        );
         Some(Splice {
             previous,
+            kept_states,
             entity_updates,
             writes_at_layout,
             gaps,
             layout,
             held: Vec::new(),
         })
+    }
+
+    fn nested_record_needs_rebuild(
+        &self,
+        nested: &RetainedSubtree,
+        cached: bool,
+        cx: &App,
+    ) -> bool {
+        if view_entity(&nested.id).is_some_and(|entity| self.dirty_views.contains(&entity))
+            || self.retained_state.dirty_subtrees.contains(&nested.id)
+            || crate::fast::layers::invalidate::offset_read_changed(self, &nested.dependencies)
+            || !self.hovers_unchanged(&nested.hover_dependencies)
+        {
+            return true;
+        }
+        if cached {
+            cx.notified_dependencies_changed(
+                &nested.dependencies,
+                self.retained_state.updates_at_frame_start,
+            )
+        } else {
+            cx.dependencies_changed(&nested.dependencies, self.inside_notified_view())
+        }
     }
 
     /// The cached view last frame's record `record` stands for, to be built
@@ -896,6 +931,7 @@ impl Window {
     ) -> ViewPrepaint {
         let Splice {
             previous,
+            kept_states,
             mut gaps,
             layout,
             entity_updates,
@@ -1057,7 +1093,9 @@ impl Window {
             }
             deps
         };
+        dependencies.states = kept_states;
         dependencies.updates = entity_updates;
+        dependencies.generation = self.retained_state.globals_at_frame_start;
         for gap in &gaps {
             let gap_id = &self.rendered_frame.retained.records[gap.record].id;
             if let Some(&gap_index) = target.by_id.get(gap_id) {
@@ -1320,7 +1358,12 @@ impl Window {
             }
             deps
         };
+        dependencies.states = self.next_frame.retained.records[*index]
+            .dependencies
+            .states
+            .clone();
         dependencies.updates = *entity_updates;
+        dependencies.generation = self.retained_state.globals_at_frame_start;
         for gap in gaps.iter() {
             let gap_id = &self.rendered_frame.retained.records[gap.record].id;
             if let Some(&gap_index) = self.next_frame.retained.by_id.get(gap_id) {

@@ -23,6 +23,17 @@ test("a head whose checks passed, that Greptile reviewed and nothing holds is re
   assert.deepEqual(evalGate({ contexts: green() }), { state: "success", reasons: [] });
 });
 
+test("Land evaluates every repository shard in the same Checks suite", () => {
+  const shards = [1, 2, 3, 4].map((n) => run("Checks", `repository, vouch and stale tests (${n}/4)`, { suiteId: 1 }));
+  const contexts = [conventions(), greptile(), ...shards];
+  assert.equal(evalGate({ contexts }).state, "success");
+  for (const shard of shards) {
+    shard.conclusion = "FAILURE";
+    assert.equal(evalGate({ contexts }).state, "failure", shard.name);
+    shard.conclusion = "SUCCESS";
+  }
+});
+
 test("a head Greptile hasn't reviewed waits, which is what let a PR merge unreviewed", () => {
   const verdict = evalGate({ contexts: [conventions(), run("Checks", "repository, vouch and stale tests")] });
   assert.equal(verdict.state, "pending");
@@ -246,9 +257,9 @@ test("the Land workflow never checks out or runs pull request code", () => {
   assert.equal(workflowName(land), gate.GATE_WORKFLOW);
 });
 
-test("the gate re-runs when a check starts or restarts, not only when it finishes", () => {
+test("the gate runs on workflow requests, external check starts and restarts, and completions", () => {
   const land = fs.readFileSync(path.join(WORKFLOWS, "land.yml"), "utf8");
-  assert.match(land, /workflow_run:\n {4}types: \[requested, in_progress, completed\]/);
+  assert.match(land, /workflow_run:\n {4}types: \[in_progress, completed\]/);
   assert.match(land, /check_run:\n {4}types: \[created, rerequested, completed\]/);
 });
 

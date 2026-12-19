@@ -109,6 +109,121 @@ class TripwireTest(Scratch):
                      "--state", self.tmp / "s", env={"TRIPWIRE_KEY": "short"}, check=False)
         self.assertNotEqual(result.returncode, 0)
 
+    def test_verify_copies_manifest_to_state_and_handles_edge_filenames_and_large_files(self):
+        from unittest import mock
+        import tripwire
+
+        root = self.tmp / "root"
+        write(root / "lost+found/ignored.txt", "skip")
+        write(root / "sub/lost+found/kept.txt", "keep")
+        write(root / "dir_target/inside.txt", "inside")
+        os.symlink("dir_target", root / "a_dir_link")
+        os.symlink("/nonexistent/target", root / "b_broken_link")
+        for name, text in (
+            ("-dash.txt", "dash"),
+            ("with space.txt", "space"),
+            ("back\\slash.txt", "slash"),
+            ("new\nline.txt", "newline"),
+            ("empty.txt", ""),
+        ):
+            write(root / "edge" / name, text)
+        large = root / "big.bin"
+        large.write_bytes(b"Z" * (tripwire.LARGE_FILE_BYTES + 17))
+        for i in range(6):
+            write(root / "many" / f"f{i}.txt", f"payload-{i}")
+
+        with mock.patch.object(tripwire, "BATCH_MAX_FILES", 2):
+            rows_default = tripwire.table(root)
+            with mock.patch.object(tripwire, "sha256sum_bin", return_value=None):
+                rows_py = tripwire.table(root)
+        self.assertEqual(rows_default, rows_py)
+        self.assertNotIn("lost+found/ignored.txt", rows_default)
+        self.assertIn("sub/lost+found/kept.txt", rows_default)
+        self.assertEqual(rows_default["a_dir_link"][4], "->dir_target")
+        self.assertEqual(rows_default["b_broken_link"][4], "->/nonexistent/target")
+        self.assertEqual(rows_default["big.bin"][4], hashlib.sha256(large.read_bytes()).hexdigest())
+
+        self.seal()
+        self.tripwire("verify", check=True)
+        self.assertEqual((self.tmp / "state").read_bytes(), (root / tripwire.SEAL_DIR / "manifest.gz").read_bytes())
+
+    def test_walk_entries_refuses_mount_points_in_sorted_order(self):
+        from unittest import mock
+        import tripwire
+
+        root = self.tmp / "mount-root"
+        (root / "z_mount").mkdir(parents=True)
+        (root / "a_mount").mkdir(parents=True)
+        real_scandir = os.scandir
+
+        class FakeDirEntry:
+            def __init__(self, entry, fake_dev=None):
+                self._entry = entry
+                self.name = entry.name
+                self.path = entry.path
+                self._fake_dev = fake_dev
+
+            def is_dir(self, follow_symlinks=True):
+                return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def stat(self, follow_symlinks=True):
+                st = self._entry.stat(follow_symlinks=follow_symlinks)
+                if self._fake_dev is None:
+                    return st
+                return mock.Mock(st_dev=self._fake_dev, st_ino=st.st_ino, st_mode=st.st_mode,
+                                 st_size=st.st_size, st_mtime_ns=st.st_mtime_ns)
+
+        class FakeScandir:
+            def __init__(self, path):
+                self._ctx = real_scandir(path)
+
+            def __enter__(self):
+                entries = list(self._ctx.__enter__())
+                out = []
+                for e in entries:
+                    if e.name in ("a_mount", "z_mount"):
+                        st = e.stat(follow_symlinks=False)
+                        out.append(FakeDirEntry(e, fake_dev=st.st_dev + 999))
+                    else:
+                        out.append(FakeDirEntry(e))
+                return out
+
+            def __exit__(self, *exc):
+                return self._ctx.__exit__(*exc)
+
+        with mock.patch.object(os, "scandir", side_effect=FakeScandir):
+            with self.assertRaises(SystemExit) as ctx:
+                list(tripwire.walk_entries(root))
+        self.assertIn("a_mount", str(ctx.exception))
+        self.assertIn("mount point", str(ctx.exception))
+
+    def test_symlink_root_uses_target_device_and_helper_env_drops_tripwire_key(self):
+        from unittest import mock
+        import tripwire
+
+        target = self.tmp / "target-root"
+        write(target / "sub/file.txt", "ok")
+        link_root = self.tmp / "link-root"
+        os.symlink(target, link_root)
+        real_stat = os.stat
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if os.fspath(path) == os.fspath(link_root):
+                return mock.Mock(st_dev=st.st_dev + 777, st_ino=st.st_ino, st_mode=st.st_mode,
+                                 st_size=st.st_size, st_mtime_ns=st.st_mtime_ns)
+            return st
+
+        with mock.patch.object(os, "lstat", side_effect=fake_lstat), mock.patch.object(os, "stat", side_effect=real_stat):
+            entries = list(tripwire.walk_entries(link_root))
+        self.assertEqual([rel for rel, _, _ in entries], ["sub/file.txt"])
+
+        with mock.patch.dict(os.environ, {"TRIPWIRE_KEY": KEY, "OTHER_VAR": "1"}):
+            env = tripwire.helper_env()
+        self.assertNotIn("TRIPWIRE_KEY", env)
+        self.assertEqual(env.get("OTHER_VAR"), "1")
+
 
 @unittest.skipUnless(any(shutil.which(t) and b"GNU tar" in subprocess.run([shutil.which(t), "--version"], capture_output=True).stdout
                          for t in ("gtar", "tar")) and shutil.which("zstd"), "needs GNU tar and zstd")
@@ -1262,6 +1377,38 @@ class TreePlatformTest(Scratch):
                 self.assertEqual("04-series.sh" in calls, not resumed, (platform, resumed, calls))
                 self.assertTrue((root / ".ardia-ci-tree.json").is_file())
 
+    def run_base(self, repo, platform, root, dest):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+        return subprocess.run([str(repo / "scripts/engine/ci/tree.sh"), "base", "--platform", platform, "--root", str(root),
+                               "--dest", str(dest)], capture_output=True, text=True, env=env)
+
+    def test_base_packs_a_fresh_tree_after_step_4_and_never_builds_or_touches_a_seeded_one(self):
+        repo, log = self.fake_repo()
+        write(repo / "scripts/engine/series-base-pack.py", f"import sys\nwith open({str(log)!r}, 'a') as f:\n"
+                                                           "    f.write('series-base-pack.py ' + ' '.join(sys.argv[1:]) + '\\n')\n")
+        for platform, os_name, cpu, base in (("linux-x64", "linux", "x64", "series-base-linux-x64"),
+                                             ("mac-arm64", "mac", "arm64", "series-base")):
+            root = self.fake_root(f"base-{platform}")
+            dest = self.tmp / f"dest-{platform}"
+            log.write_text("")
+            result = self.run_base(repo, platform, root, dest)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = [line.split() for line in log.read_text().splitlines()]
+            names = [call[0] for call in calls if call[0] != "metal-toolchain.sh"]
+            self.assertEqual(names, ["01-sync.sh", "run-step3.py", "run-capture.py", "04-series.sh", "series-base-pack.py"])
+            self.assertEqual(calls[-1][1:], ["pack", "--platform", os_name, "--cpu", cpu, "--base", str(root / base),
+                                             "--src", str(root / "chromium_git/chromium/src"), "--dest", str(dest)])
+            self.assertFalse((root / ".ardia-ci-tree.json").exists())
+        seeded = self.fake_root("seeded")
+        write(seeded / ".ardia-ci-tree.json", "{}")
+        partial = self.fake_root("partial")
+        write(partial / ".ardia-ci-seed/sync", "")
+        for platform, root in (("linux-x64", seeded), ("linux-x64", partial), ("win-x64", self.fake_root("win"))):
+            log.write_text("")
+            result = self.run_base(repo, platform, root, self.tmp / "dest-refused")
+            self.assertEqual(result.returncode, 64, (platform, root, result.stderr))
+            self.assertEqual(log.read_text(), "")
+
     def test_the_mac_runner_trees_know_their_out_dirs(self):
         import plan
         source = (CI / "mac_tree.sh").read_text()
@@ -1402,6 +1549,41 @@ class EngineTagTest(Scratch):
                     self.assertNotIn(f"row-{platform}=", r.stdout)
                     self.assertNotIn("fell-through", r.stdout)
                     self.assertIn(f"whose {expected_plat} engine key isn't {k}: refusing to upload into it", r.stderr)
+
+
+class SeriesOverlayTest(Scratch):
+    def checkout(self, name, files):
+        root = self.tmp / name
+        for rel, text in files.items():
+            write(root / "engine/patches" / rel, text)
+        return root
+
+    def test_only_the_series_and_patch_files_come_from_the_pull_request(self):
+        import series_overlay
+        main = self.checkout("main", {"series": "chromium a.patch\n", "a.patch": "a\n", "series.py": "main\n",
+                                      "build/03-helium.py": "step3\n"})
+        pr = self.checkout("pr", {"series": "chromium a.patch\nchromium b.patch\n", "a.patch": "a\n", "b.patch": "b\n",
+                                  "series.py": "evil\n", "build/03-helium.py": "step3\n", "build/04-series.sh": "evil\n",
+                                  "notes.txt": "x\n"})
+        self.assertEqual(series_overlay.overlay(pr, main), ["series", "b.patch"])
+        self.assertEqual((main / "engine/patches/b.patch").read_text(), "b\n")
+        self.assertEqual((main / "engine/patches/series.py").read_text(), "main\n")
+        self.assertFalse((main / "engine/patches/build/04-series.sh").exists())
+        self.assertFalse((main / "engine/patches/notes.txt").exists())
+
+    def test_a_symlinked_patch_or_a_changed_step3_input_is_refused(self):
+        import series_base
+        import series_overlay
+        main = self.checkout("main", {"series": "", "build/03-helium.py": "step3\n"})
+        linked = self.checkout("linked", {"series": "", "build/03-helium.py": "step3\n"})
+        os.symlink("/etc/hosts", linked / "engine/patches/x.patch")
+        with self.assertRaises(series_base.Problem):
+            series_overlay.overlay(linked, main)
+        moved = self.checkout("moved", {"series": "", "build/03-helium.py": "changed\n"})
+        with self.assertRaises(series_base.Problem) as caught:
+            series_overlay.overlay(moved, main)
+        self.assertIn("03-helium.py", str(caught.exception))
+        self.assertFalse((main / "engine/patches/x.patch").exists())
 
 
 if __name__ == "__main__":

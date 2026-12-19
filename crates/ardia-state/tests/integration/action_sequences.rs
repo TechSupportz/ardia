@@ -611,13 +611,24 @@ proptest! {
     fn any_sequence_of_actions_keeps_the_state_consistent(ops in proptest::collection::vec(op(), 1..90)) {
         let mut w = World::new();
         w.open();
-        for op in &ops {
+        for (step, op) in ops.iter().enumerate() {
             let Some(action) = action(&w.state, op) else { continue };
             let before = w.state.session_json();
             let shown = format!("{action:?}");
+            let held = step.is_multiple_of(2).then(|| {
+                let tabs: Vec<_> = w.state.tabs.iter().map(|(id, tab)| (id.clone(), (**tab).clone())).collect();
+                (w.state.clone(), tabs)
+            });
             match w.try_act(action) {
                 Ok(_) => check_invariants(&w.state),
                 Err(_) => prop_assert_eq!(&w.state.session_json(), &before, "{} failed but changed the state", shown),
+            }
+            if let Some((held, tabs)) = held {
+                prop_assert_eq!(&held.session_json(), &before, "{} changed a snapshot taken before it", shown);
+                prop_assert!(
+                    held.tabs.iter().map(|(id, tab)| (id, &**tab)).eq(tabs.iter().map(|(id, tab)| (id, tab))),
+                    "{} changed a tab in a snapshot taken before it", shown
+                );
             }
         }
         let once = reloaded(&w.state, w.now + 1);
@@ -775,6 +786,38 @@ fn a_pinned_group_tab_keeps_its_pinned_url_when_its_window_s_layout_is_restored(
         Pin(241, 0),
     ])
     .unwrap();
+}
+
+#[test]
+fn moving_a_split_group_to_another_profile_keeps_its_panes_unpinned() {
+    use Op::*;
+    let mut w = World::new();
+    w.open();
+    for op in [
+        CloseWindow(0),
+        OpenWindow(2, false),
+        OpenWindow(2, false),
+        CreateProfile,
+        Close(vec![0], false),
+        OpenWindow(2, false),
+        Move(158, 89, 0),
+        Pin(90, 2),
+        Group(vec![55]),
+        Split(vec![187, 48], false),
+    ] {
+        w.act(action(&w.state, &op).expect("setup action"));
+        check_invariants(&w.state);
+    }
+    let move_group = action(&w.state, &MoveGroupToProfile(0, 31, false)).expect("profile move");
+    let moved = w.act(move_group).group.expect("the moved group");
+    check_invariants(&w.state);
+    let panes = &w.state.groups[&moved].tab_ids;
+    assert_eq!(panes.len(), 2);
+    let split = w
+        .state
+        .split_of(panes[0].as_str())
+        .expect("the moved split");
+    assert_eq!(&split.tab_ids(), panes);
 }
 
 #[test]

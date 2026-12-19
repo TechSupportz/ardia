@@ -124,7 +124,9 @@ function detectedEntries(read = readFromDisk) {
   addKinds("chromium-page-message", pageMessages.filter((m) => !m.computed).map((m) => m.name), "a Chromium page message kind");
   add("page-script-message-count", "page_script.js", { count: pageMessages.length });
   addKinds("page-script-listener", pageListeners.filter((l) => !l.computed).map((l) => l.name), "a page script event name");
-  add("page-script-listener-count", "page_script.js", { count: pageListeners.length });
+  const viaArguments = pageListeners.filter((l) => l.viaArgument).length;
+  add("page-script-listener-count", "page_script.js", { count: pageListeners.length - viaArguments });
+  add("page-script-listener-count", "page_script.js#object-arguments", { count: viaArguments });
 
   const rustFiles = rustSources(read);
   for (const f of rustFiles) {
@@ -200,6 +202,7 @@ const PROMISED_FORMS = {
     { form: "an alias passed through an object and destructured", code: 'const kitFixture = { onFixture: EventTarget.prototype.addEventListener };\nconst { onFixture } = kitFixture;\napply(onFixture, document, ["fixture-h", f]);', missing: "page-script-listener:fixture-h" },
     { form: "the global addEventListener", code: 'addEventListener("fixture-i", f);', missing: "page-script-listener:fixture-i" },
     { form: "a key of an object passed to a function and destructured there", code: 'kitFixture({ hearKey: EventTarget.prototype.addEventListener });\nfunction kitFixture(env) {\n  const { hearKey } = env;\n  apply(hearKey, document, ["fixture-j", f]);\n}', missing: "page-script-listener:fixture-j" },
+    { form: "a named object passed to a function and destructured there", code: 'const options = { onEvent: EventTarget.prototype.addEventListener };\nkitFixture(options);\nfunction kitFixture(env) {\n  const { onEvent } = env;\n  apply(onEvent, document, ["fixture-k", f]);\n}', missing: "page-script-listener:fixture-k", changed: "page-script-listener-count:page_script.js#object-arguments" },
     { form: "a computed event name", code: "window.addEventListener(fixtureType, f);", changed: "page-script-listener-count:page_script.js" },
     { form: "a local function that shares an alias's name doesn't count", code: "function shadowFixture() {\n  const listen = () => 1;\n  listen();\n}", unchanged: "page-script-listener-count:page_script.js" },
     { form: "an event name outside the grammar fails", code: 'window.addEventListener("has space", f);', outside: '"has space"' },
@@ -222,7 +225,7 @@ const PROMISED_FORMS = {
     { form: "whitespace inside the selector", file: "crates/ardia-app/src/ipc.rs", code: "#[unsafe(method( userContentController: didReceiveScriptMessage:))]", missing: "rust-webkit-handler:ardia-app/src/ipc.rs" },
     { form: "a space before the selector's parenthesis in sel!", file: "crates/ardia-app/src/ipc.rs", code: "let handler = sel! (userContentController:didReceiveScriptMessage:);", missing: "rust-webkit-handler:ardia-app/src/ipc.rs" },
     { form: "a handler declared with method_id", file: "crates/ardia-app/src/ipc.rs", code: "#[unsafe(method_id(userContentController:didReceiveScriptMessage:))]", missing: "rust-webkit-handler:ardia-app/src/ipc.rs" },
-    { form: "one more handler in a file with a row", file: "crates/ardia-webkit/src/page.rs", code: "#[unsafe(method(userContentController:didReceiveScriptMessage:))]", changed: "rust-webkit-handler:ardia-webkit/src/page.rs" },
+    { form: "one more handler in a file with a row", file: "crates/ardia-webkit/src/page/macos/mod.rs", code: "#[unsafe(method(userContentController:didReceiveScriptMessage:))]", changed: "rust-webkit-handler:ardia-webkit/src/page/macos/mod.rs" },
     { form: "a URL scheme handler", file: "crates/ardia-app/src/ipc.rs", code: "#[unsafe(method(webView:startURLSchemeTask:))]", missing: "rust-scheme-handler:ardia-app/src/ipc.rs" },
     { form: "a URL scheme handler with whitespace in its selector", file: "crates/ardia-app/src/ipc.rs", code: "#[unsafe(method( webView : startURLSchemeTask: ))]", missing: "rust-scheme-handler:ardia-app/src/ipc.rs" },
     { form: "a file drop from another app", file: "crates/ardia-ui/src/sidebar/footer.rs", code: "fn fixture() { div().on_drop(move |paths: &gpui::ExternalPaths, w, cx| {}); }", missing: "rust-external-drop:ardia-ui/src/sidebar/footer.rs" },

@@ -200,6 +200,60 @@ class AcceptTest(unittest.TestCase):
         self.assertIn('runs or sources engine/patches/build/game-resource.sh', result.stdout)
         self.assertIn('runs or sources scripts/windows/engine/gn_defines.sh', result.stdout)
 
+    def test_a_build_step_cannot_hide_a_script_outside_the_sparse_checkout(self):
+        self.edit('scripts/windows/engine/04-series.sh', 'set -euo pipefail', 'set -euo pipefail\nsource "$AC_REPO/extra.sh"')
+        path = os.path.join(self.root, 'extra.sh')
+        with open(path, 'w') as f:
+            f.write('true\n')
+        for args in (('init', '-q'), ('add', 'extra.sh'), ('update-index', '--skip-worktree', 'extra.sh')):
+            subprocess.run(['git', *args], cwd=self.root, check=True)
+        os.unlink(path)
+        result = self.accept()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('runs or sources extra.sh', result.stdout)
+
+    def test_a_skipped_script_in_a_keyed_tree_still_exposes_transitive_unkeyed_scripts(self):
+        self.edit(
+            'scripts/windows/engine/04-series.sh',
+            'set -euo pipefail',
+            'set -euo pipefail\nsource "$AC_REPO/engine/patches/build/outer.sh"',
+        )
+        outer = os.path.join(self.root, 'engine/patches/build/outer.sh')
+        hidden = os.path.join(self.root, 'hidden.sh')
+        with open(outer, 'w') as f:
+            f.write('source "$AC_REPO/hidden.sh"\n')
+        with open(hidden, 'w') as f:
+            f.write('true\n')
+        for args in (
+            ('init', '-q'),
+            ('add', 'engine/patches/build/outer.sh', 'hidden.sh'),
+            ('update-index', '--skip-worktree', 'engine/patches/build/outer.sh', 'hidden.sh'),
+        ):
+            subprocess.run(['git', *args], cwd=self.root, check=True)
+        os.unlink(outer)
+        os.unlink(hidden)
+        result = self.accept()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('runs or sources hidden.sh', result.stdout)
+
+    def test_a_build_step_cannot_hide_an_unkeyed_directory_outside_the_sparse_checkout(self):
+        self.edit('scripts/windows/engine/04-series.sh', 'set -euo pipefail', 'set -euo pipefail\nls "$AC_REPO/unkeyed_dir"')
+        folder = os.path.join(self.root, 'unkeyed_dir', 'nested')
+        os.makedirs(folder, exist_ok=True)
+        leaf = os.path.join(folder, 'item.txt')
+        with open(leaf, 'w') as f:
+            f.write('data\n')
+        for args in (
+            ('init', '-q'),
+            ('add', 'unkeyed_dir/nested/item.txt'),
+            ('update-index', '--skip-worktree', 'unkeyed_dir/nested/item.txt'),
+        ):
+            subprocess.run(['git', *args], cwd=self.root, check=True)
+        shutil.rmtree(os.path.join(self.root, 'unkeyed_dir'))
+        result = self.accept()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('runs or sources unkeyed_dir', result.stdout)
+
     def test_a_new_file_series_win_reads_must_be_in_the_key(self):
         self.edit('scripts/windows/engine/series_win.py', 'def launch_switches_source():\n',
                   'def launch_switches_source():\n    open(os.path.join(REPO, "README.md")).close()\n')
@@ -458,7 +512,7 @@ class SelectorTest(unittest.TestCase):
 
 
 class GnDefinesTest(unittest.TestCase):
-    def eval_gn_defines(self, script, extra_env=None, extra_args=()):
+    def eval_gn_defines(self, script, extra_env=None, extra_args=(), config_dir=HERE):
         with tempfile.TemporaryDirectory(prefix='win-gn-defines-') as cb:
             env = {k: v for k, v in os.environ.items()
                    if k not in (
@@ -469,18 +523,24 @@ class GnDefinesTest(unittest.TestCase):
             env['AC_CHROMIUM_BUILD'] = cb
             if extra_env:
                 env.update(extra_env)
-            return subprocess.run(['bash', '-c', script, 'bash', HERE, *extra_args], env=env, text=True, capture_output=True)
+            return subprocess.run(['bash', '-c', script, 'bash', config_dir, *extra_args], env=env, text=True, capture_output=True)
 
-    def test_windows_gn_defines_enables_official_pgo_and_thin_lto_for_each_cpu(self):
-        for win_cpu, expected_cpu in ((None, 'x64'), ('x64', 'x64'), ('arm64', 'arm64')):
-            with self.subTest(win_cpu=win_cpu):
-                extra = {} if win_cpu is None else {'WIN_CPU': win_cpu}
+    def test_desktop_gn_defines_enable_official_pgo_and_thin_lto(self):
+        targets = [(platform, cpu) for platform in ('mac', 'linux', 'win') for cpu in ('x64', 'arm64')]
+        for platform, cpu in [*targets, ('win', None)]:
+            with self.subTest(platform=platform, cpu=cpu):
+                if platform == 'win':
+                    config_dir = HERE
+                    extra = {'WIN_CPU': cpu} if cpu else {}
+                else:
+                    config_dir = os.path.join(REPO, 'engine', 'patches', 'build')
+                    extra = {'AC_TARGET_OS': platform, 'AC_TARGET_CPU': cpu}
                 result = self.eval_gn_defines(
                     'set -euo pipefail; source "$1/env.sh"; source "$1/gn_defines.sh"; '
                     'printf "%s\\n" "${_gn_args[@]}"; '
                     '"$2" -c \'import os; print("EXPORTED_GN_DEFINES=" + os.environ["GN_DEFINES"])\'',
                     extra,
-                    extra_args=(sys.executable,),
+                    extra_args=(sys.executable,), config_dir=config_dir,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = result.stdout.splitlines()
@@ -492,13 +552,9 @@ class GnDefinesTest(unittest.TestCase):
                 for expected in (
                     'is_official_build=true',
                     'chrome_pgo_phase=2',
-                    'target_os="win"',
-                    f'target_cpu="{expected_cpu}"',
-                    'enable_cdm_host_verification=false',
-                    'enable_cdm_storage_id=true',
-                    'enable_rlz=true',
+                    f'target_os="{platform}"',
+                    f'target_cpu="{cpu or "x64"}"',
                     'enable_widevine=true',
-                    'enable_swiftshader=false',
                     'proprietary_codecs=true',
                     'ffmpeg_branding="Chrome"',
                     'is_debug=false',
@@ -510,9 +566,13 @@ class GnDefinesTest(unittest.TestCase):
                     'enable_resource_allowlist_generation=false',
                 ):
                     self.assertIn(expected, args)
-                self.assertNotIn('use_thin_lto=false', args)
-                self.assertNotIn('is_official_build=false', args)
-                self.assertNotIn('chrome_pgo_phase=0', args)
+                if platform == 'win':
+                    for expected in ('enable_cdm_host_verification=false', 'enable_cdm_storage_id=true',
+                                     'enable_rlz=true', 'enable_swiftshader=false'):
+                        self.assertIn(expected, args)
+                flags = dict(arg.split('=', 1) for arg in args)
+                for key in ('is_clang', 'use_lld', 'use_thin_lto', 'thin_lto_enable_optimizations'):
+                    self.assertEqual(flags.get(key, 'true'), 'true', f'{platform} overrides {key}')
 
     def test_windows_gn_defines_preserves_pgo_phase_overrides_and_propagates_errors(self):
         phase1 = self.eval_gn_defines(

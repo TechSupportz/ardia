@@ -98,7 +98,9 @@ chromium chromium-desktop-capture-native-picker.patch mac
 chromium chromium-video-super-resolution.patch mac,win
 chromium chromium-keep-old-frame-on-swap.patch mac
 chromium chromium-keep-compositor-on-occlusion.patch mac
+chromium chromium-hold-compositor-for-recent-tabs.patch mac
 chromium chromium-mac-async-root-frame-sink-teardown.patch mac
+chromium chromium-share-picker-finishes-once.patch mac
 chromium chromium-windowless-page-screen-rects.patch mac,win
 chromium chromium-mac-soft-navigation-time-origin.patch mac
 chromium chromium-freeze-spares-live-connections.patch
@@ -172,6 +174,11 @@ chromium chromium-hidden-document-pip-focus.patch
 chromium chromium-extension-tab-opener.patch
 chromium chromium-hidden-window-navigate.patch
 chromium chromium-hosted-link-preview.patch linux
+chromium chromium-idle-timers-off.patch mac,linux
+chromium chromium-isolated-world-trusted-events.patch linux,win
+chromium chromium-lazy-subframe-input-hook.patch linux,win
+chromium chromium-blink-memory-monitor-off.patch
+chromium chromium-selector-token-collector-fast-path.patch
 
 layer engine/chromium
 layer engine/ardiacore mac

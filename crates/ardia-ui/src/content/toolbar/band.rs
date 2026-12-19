@@ -4,7 +4,7 @@ use super::ToolbarInk;
 use crate::scale::px;
 use crate::sidebar::motion_clock;
 
-pub const BAND_MOTION: std::time::Duration = std::time::Duration::from_millis(150);
+pub const BAND_MOTION: std::time::Duration = crate::primitives::tokens::duration::BASE;
 
 fn blend_fill(from: Option<Hsla>, to: Option<Hsla>, t: f32) -> Option<Hsla> {
     match (from, to) {
@@ -84,7 +84,7 @@ fn eased_band_color(
         }
         if want != eased.to {
             let t = eased.start.map_or(1.0, |start| {
-                crate::content::load_fill::ease_enter(
+                crate::primitives::tokens::ease::out_cubic(
                     now.saturating_duration_since(start).as_secs_f32() / BAND_MOTION.as_secs_f32(),
                 )
             });
@@ -105,7 +105,7 @@ fn eased_band_color(
                     mix(
                         eased.from,
                         eased.to,
-                        crate::content::load_fill::ease_enter(t),
+                        crate::primitives::tokens::ease::out_cubic(t),
                     ),
                     true,
                 )

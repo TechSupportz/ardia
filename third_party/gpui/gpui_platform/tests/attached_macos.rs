@@ -110,6 +110,7 @@ mod macos {
             windows_keep_key_appearance_while_the_app_is_inactive();
             appearance_change_defers_callback_and_coalesces_repeated_notices();
             resize_places_traffic_lights_before_the_pass_commits();
+            appkit_retiling_the_titlebar_leaves_the_traffic_lights_placed();
             traffic_lights_hold_still_while_a_sheet_is_attached();
             a_hosted_window_dropped_during_a_sheet_gives_the_host_its_buttons_back_after_it();
             own_window_presents_material_changes_with_the_transaction();
@@ -160,6 +161,7 @@ mod macos {
         appearance_change_defers_traffic_light_layout();
         appearance_change_defers_callback_and_coalesces_repeated_notices();
         resize_places_traffic_lights_before_the_pass_commits();
+        appkit_retiling_the_titlebar_leaves_the_traffic_lights_placed();
         traffic_lights_hold_still_while_a_sheet_is_attached();
         a_hosted_window_dropped_during_a_sheet_gives_the_host_its_buttons_back_after_it();
         attached_application_runs_embedded();
@@ -664,7 +666,12 @@ mod macos {
             ContentMask {
                 bounds: scaled(0., 0., 1600., 1200.),
             },
-            Hsla::default(),
+            Hsla {
+                h: 0.,
+                s: 0.,
+                l: 0.1,
+                a: 1.,
+            },
         )
     }
 
@@ -754,6 +761,53 @@ mod macos {
                 "GPUINativeViewContainer"
             ]
         );
+        let container = subviews(content_view)
+            .into_iter()
+            .find(|view| class_name(*view) == "GPUINativeViewContainer")
+            .expect("the native view container");
+        unsafe {
+            let layer: *mut AnyObject = msg_send![container, layer];
+            assert!(!layer.is_null(), "backed container has a layer");
+            let bg: *const objc2_core_graphics::CGColor = msg_send![layer, backgroundColor];
+            assert!(
+                !bg.is_null(),
+                "opaque page container paints its backing color so transparent loading frames cannot bleed through"
+            );
+            let opaque: Bool = msg_send![layer, isOpaque];
+            assert!(opaque.as_bool(), "square opaque-backed container is opaque");
+        }
+        let mut transparent_scene = Scene::default();
+        transparent_scene.insert_primitive(PaintNativeView::new(
+            NativeViewId::for_test(0),
+            HitboxId::placeholder(),
+            points(0., 0., 800., 600.),
+            ContentMask {
+                bounds: scaled(0., 0., 1600., 1200.),
+            },
+            Hsla::default(),
+        ));
+        transparent_scene.finish();
+        window.draw(&transparent_scene);
+        assert!(
+            shown_classes(content_view)
+                .iter()
+                .any(|name| *name == "GPUIBackdropBlurView"),
+            "an unbacked transparent native view never subtracts the window backdrop"
+        );
+        unsafe {
+            let layer: *mut AnyObject = msg_send![container, layer];
+            let bg: *const objc2_core_graphics::CGColor = msg_send![layer, backgroundColor];
+            assert!(
+                bg.is_null(),
+                "an unbacked transparent native view clears container backgroundColor"
+            );
+            let opaque: Bool = msg_send![layer, isOpaque];
+            assert!(
+                !opaque.as_bool(),
+                "transparent native container is not opaque"
+            );
+        }
+        window.draw(&bare);
         unsafe {
             let hit: *const AnyObject =
                 msg_send![content_view, hitTest: Point { x: 400., y: 300. }];
@@ -880,6 +934,7 @@ mod macos {
             order: 0,
             bounds,
             content_mask: scaled(0., 0., 1600., 1200.),
+            continuous: false,
             corner_radii: gpui::Corners::all(ScaledPixels(24.)),
             material: VisualEffectMaterial::Raw(29),
             blending: VisualEffectBlending::BehindWindow,
@@ -2642,11 +2697,39 @@ mod macos {
         }
     }
 
+    fn start_link_burst(window: &dyn PlatformWindow) {
+        if window.debug_state()["frame_source"]["attached"] == true {
+            return;
+        }
+        let wake = window.frame_waker().unwrap();
+        window.on_request_frame(Box::new(move |options| {
+            if options.target_presented_at.is_none() {
+                wake();
+            }
+        }));
+        window.schedule_frame();
+        assert!(run_main_queue_until(
+            || window.debug_state()["frame_source"]["attached"] == true
+        ));
+    }
+
     fn hosted_window_will_close_stops_display_link_immediately() {
         let platform = MacPlatform::new_attached();
         let host = display_link_host();
         let (window, _) = open_hosted(&platform, 110, &host, None);
         set_host_visible(&host, true);
+        let state = window.debug_state();
+        if state["frame_source"]["kind"] == "CAMetalDisplayLink"
+            && state["present_mode"]["direct_present"] == true
+        {
+            let mut scene = Scene::default();
+            scene.finish();
+            assert!(window.draw_first_frame(&scene));
+            let first = window.debug_state();
+            assert_eq!(first["frame_source"]["attached"], false, "{first}");
+            assert_eq!(first["renderer"]["display_link_attached"], false, "{first}");
+        }
+        start_link_burst(&*window);
         assert_eq!(window.debug_state()["frame_source"]["attached"], true);
         let _: () = unsafe { msg_send![&*host, close] };
         let state = window.debug_state();
@@ -4183,9 +4266,9 @@ mod macos {
             "the host's exit restores the blur without a backdrop update"
         );
         assert_eq!(
-            effect_backing(),
-            None,
-            "the host's exit clears the visual-effect backing without a redraw"
+            effect_backing().as_deref(),
+            Some([41, 41, 41, 255].as_slice()),
+            "the host's exit keeps BehindWindow visual effects backed over window content"
         );
         TEST_FULLSCREEN.set(true);
         notify(c"NSWindowDidEnterFullScreenNotification");
@@ -4193,12 +4276,15 @@ mod macos {
         assert_eq!(
             effect_backing().as_deref(),
             Some([41, 41, 41, 255].as_slice()),
-            "the host's next entry restores the visual-effect backing"
+            "the host's next entry keeps the visual-effect backing"
         );
         TEST_FULLSCREEN.set(false);
         notify(c"NSWindowDidExitFullScreenNotification");
         assert!(blur_shown(), "the host's next exit restores the blur");
-        assert_eq!(effect_backing(), None);
+        assert_eq!(
+            effect_backing().as_deref(),
+            Some([41, 41, 41, 255].as_slice())
+        );
 
         drop(window);
         run_main_queue(0.05);
@@ -4323,13 +4409,24 @@ mod macos {
                 235u8,
             ),
         ] {
+            let expected = Some(vec![grey, grey, grey, 255]);
             draw_effects(appearance, material);
-            assert_eq!(sample(), (None, None), "windowed key keeps live vibrancy");
+            assert_eq!(
+                sample(),
+                (expected.clone(), None),
+                "a windowed key window backs BehindWindow over window content and keeps WithinWindow vibrancy live"
+            );
+            window.set_keeps_key_appearance(false);
+            assert_eq!(
+                sample().0,
+                expected,
+                "resigning key while windowed keeps identical backing"
+            );
+            window.set_keeps_key_appearance(true);
 
             notify(sel!(windowWillEnterFullScreen:));
             TEST_FULLSCREEN.set(true);
             notify(sel!(windowDidEnterFullScreen:));
-            let expected = Some(vec![grey, grey, grey, 255]);
             assert_eq!(
                 sample(),
                 (expected.clone(), None),
@@ -4348,7 +4445,7 @@ mod macos {
             draw_effects(appearance, material);
             assert_eq!(
                 sample(),
-                (expected, None),
+                (expected.clone(), None),
                 "redrawing in fullscreen preserves the opaque backing on frame 1"
             );
 
@@ -4357,8 +4454,8 @@ mod macos {
             notify(sel!(windowDidExitFullScreen:));
             assert_eq!(
                 sample(),
-                (None, None),
-                "exiting fullscreen restores live blur"
+                (expected, None),
+                "exiting fullscreen keeps BehindWindow backed and WithinWindow vibrancy live"
             );
         }
         drop(window);
@@ -4579,20 +4676,16 @@ mod macos {
                     sidebar >= 0.999,
                     "{look}: the sidebar covers what is behind it without a blur: alpha {sidebar}"
                 );
-                assert!(
-                    center >= 0.999,
-                    "{look}: the floating sidebar on its own covers what is behind it: alpha {center}"
-                );
             } else {
                 assert!(
                     sidebar < 0.99,
                     "{look}: the sidebar is left to the live blur: alpha {sidebar}"
                 );
-                assert!(
-                    center < 0.99,
-                    "{look}: the floating sidebar is left to the live blur: alpha {center}"
-                );
             }
+            assert!(
+                center >= 0.999,
+                "{look}: the floating sidebar covers the window content under it: alpha {center}"
+            );
             assert!(
                 corner <= 0.01,
                 "{look}: the floating sidebar's rounded corner stays clear: alpha {corner}"
@@ -5009,6 +5102,99 @@ mod macos {
         check_material_onset(false);
         check_material_onset(true);
         occlusion_during_material_onset_clears_transactional_presentation();
+        a_display_link_frame_leaves_group_layers_to_the_transaction();
+    }
+
+    fn a_display_link_frame_leaves_group_layers_to_the_transaction() {
+        let platform = MacPlatform::new_attached();
+        let host = display_link_host();
+        let (window, _) = open_hosted(&platform, 104, &host, None);
+        let window: Rc<dyn PlatformWindow> = window.into();
+        if window.debug_state()["frame_source"]["gesture_present"] != true {
+            return;
+        }
+        window.set_background_appearance(WindowBackgroundAppearance::LiquidGlass);
+        set_host_visible(&host, true);
+        let scale = window.scale_factor();
+        let placed = |window: &dyn PlatformWindow| {
+            window.debug_state()["composited_groups"]["placed"]
+                .as_u64()
+                .expect("the window counts its placed group layers")
+        };
+        let settled = move || {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(
+                scaled(0., 0., 800. * scale, 600. * scale),
+                gpui::white(),
+            ));
+            scene.finish();
+            scene
+        };
+        assert!(window.draw(&sliding_fade(SLIDE_STEPS - 2, scale)));
+        assert_eq!(
+            placed(&*window),
+            1,
+            "a fade drawn outside the display link sits in its own layer: {}",
+            window.debug_state()
+        );
+        start_link_burst(&*window);
+        let fading = Rc::new(Cell::new(false));
+        let link_frames = Rc::new(Cell::new(0usize));
+        let moved_on_link = Rc::new(Cell::new(0usize));
+        window.on_request_frame(Box::new({
+            let window = Rc::downgrade(&window);
+            let (fading, link_frames, moved_on_link) =
+                (fading.clone(), link_frames.clone(), moved_on_link.clone());
+            move |options| {
+                let window = window.upgrade().unwrap();
+                let before = placed(&*window);
+                let scene = if fading.get() {
+                    sliding_fade(SLIDE_STEPS / 2, scale)
+                } else {
+                    settled()
+                };
+                window.draw(&scene);
+                if options.target_presented_at.is_some() {
+                    link_frames.set(link_frames.get() + 1);
+                    if placed(&*window) != before {
+                        moved_on_link.set(moved_on_link.get() + 1);
+                    }
+                }
+            }
+        }));
+        let waker = window.frame_waker().unwrap();
+        waker();
+        assert!(
+            run_main_queue_until(|| placed(&*window) == 0),
+            "the settled frame takes the fade out of its layer: {}",
+            window.debug_state()
+        );
+        assert!(
+            link_frames.get() > 0,
+            "a display link update drew the settled frame"
+        );
+        assert_eq!(
+            moved_on_link.get(),
+            0,
+            "a display link drawable reaches the screen refreshes after the transaction that withdraws the layer, which leaves the material without its content: {}",
+            window.debug_state()
+        );
+        assert!(run_main_queue_until(|| !in_gesture_mode(&*window)));
+        fading.set(true);
+        waker();
+        assert!(
+            run_main_queue_until(|| placed(&*window) == 1),
+            "the next fade gets its layer back: {}",
+            window.debug_state()
+        );
+        assert_eq!(
+            moved_on_link.get(),
+            0,
+            "a display link drawable reaches the screen refreshes after the transaction that places the layer, which shows the content twice: {}",
+            window.debug_state()
+        );
+        assert!(run_main_queue_until(|| !in_gesture_mode(&*window)));
+        set_host_visible(&host, false);
     }
 
     fn check_material_onset(composited: bool) {
@@ -5021,6 +5207,7 @@ mod macos {
         }
         window.set_background_appearance(WindowBackgroundAppearance::LiquidGlass);
         set_host_visible(&host, true);
+        start_link_burst(&*window);
         let onset = Rc::new(Cell::new(None));
         window.on_request_frame(Box::new({
             let window = Rc::downgrade(&window);
@@ -5062,7 +5249,11 @@ mod macos {
             false
         );
         assert!(run_main_queue_until(|| !in_gesture_mode(&*window)));
-        assert_eq!(window.debug_state()["frame_source"]["attached"], true);
+        let state = window.debug_state();
+        assert_eq!(
+            state["frame_source"]["attached"],
+            state["present_mode"]["direct_present"] != true
+        );
         set_host_visible(&host, false);
     }
 
@@ -5076,6 +5267,7 @@ mod macos {
         }
         window.set_background_appearance(WindowBackgroundAppearance::LiquidGlass);
         set_host_visible(&host, true);
+        start_link_burst(&*window);
         let occluded_after_onset = Rc::new(Cell::new(None));
         window.on_request_frame(Box::new({
             let window = Rc::downgrade(&window);
@@ -5114,6 +5306,7 @@ mod macos {
             window.debug_state()
         );
         set_host_visible(&host, true);
+        start_link_burst(&*window);
         assert!(run_main_queue_until(|| {
             let state = window.debug_state();
             state["frame_source"]["attached"] == true
@@ -6731,5 +6924,132 @@ mod macos {
         }
         drop(window);
         run_main_queue(0.1);
+    }
+
+    fn appkit_retiling_the_titlebar_leaves_the_traffic_lights_placed() {
+        let platform = MacPlatform::new_attached();
+        let mut params = window_params(None);
+        params.titlebar = Some(gpui::TitlebarOptions {
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(22.), px(18.))),
+            ..Default::default()
+        });
+        let window = platform
+            .open_window(
+                WindowHandle::<Blank>::new(WindowId::from(99)).into(),
+                params,
+            )
+            .expect("titled window");
+        let ns_window = gpui_ns_window(&*window);
+        run_main_queue(0.1);
+        let settled = window_button_origins(ns_window);
+        assert_eq!(
+            settled[0],
+            (22., 18.),
+            "the close button starts where GPUI put it"
+        );
+
+        let committed = buttons_seen_after_each_commit(ns_window, || unsafe {
+            let _: () = msg_send![ns_window, setTitle: &*ns_string(c"AppKit retitles the window")];
+        });
+        assert!(
+            committed.iter().all(|origins| *origins == settled),
+            "AppKit re-tiles the buttons when the title changes behind GPUI's back, and no frame may show them there: {committed:?}"
+        );
+
+        let shares = sel!(_setIsSelectivelyShared:);
+        let can_share: bool = unsafe { msg_send![ns_window, respondsToSelector: shares] };
+        if can_share {
+            for shared in [Bool::YES, Bool::NO] {
+                let committed = buttons_seen_after_each_commit(ns_window, || unsafe {
+                    let _: () = msg_send![ns_window, _setIsSelectivelyShared: shared];
+                });
+                assert!(
+                    committed.iter().all(|origins| *origins == settled),
+                    "a window share re-tiles the buttons, and the sharing badge drawn around them must not jump (shared: {}): {committed:?}",
+                    shared.as_bool()
+                );
+            }
+        } else {
+            eprintln!("attached_macos: this AppKit has no window sharing badge to check");
+        }
+        drop(window);
+        run_main_queue(0.1);
+    }
+
+    fn window_button_origins(ns_window: *mut AnyObject) -> [(f64, f64); 3] {
+        [0usize, 1, 2].map(|kind| unsafe {
+            let button: *mut AnyObject = msg_send![ns_window, standardWindowButton: kind];
+            assert!(!button.is_null(), "window button {kind} exists");
+            let frame: Rect = msg_send![button, frame];
+            (frame.x, frame.y)
+        })
+    }
+
+    type ObserverCallout = extern "C" fn(*mut c_void, usize, *mut c_void);
+
+    unsafe extern "C" {
+        fn CFRunLoopGetMain() -> *mut c_void;
+        fn CFRunLoopObserverCreate(
+            allocator: *const c_void,
+            activities: usize,
+            repeats: u8,
+            order: isize,
+            callout: ObserverCallout,
+            context: *mut c_void,
+        ) -> *mut c_void;
+        fn CFRunLoopAddObserver(run_loop: *mut c_void, observer: *mut c_void, mode: *const c_void);
+        fn CFRunLoopObserverInvalidate(observer: *mut c_void);
+        static kCFRunLoopCommonModes: *const c_void;
+    }
+
+    const BEFORE_WAITING: usize = 1 << 5;
+    const AFTER_CORE_ANIMATION_COMMIT: isize = 2_000_001;
+
+    thread_local! {
+        static WATCHED_WINDOW: Cell<usize> = const { Cell::new(0) };
+        static COMMITTED_BUTTONS: RefCell<Vec<[(f64, f64); 3]>> = const { RefCell::new(Vec::new()) };
+    }
+
+    extern "C" fn note_committed_buttons(_: *mut c_void, _: usize, _: *mut c_void) {
+        let window = WATCHED_WINDOW.get() as *mut AnyObject;
+        if !window.is_null() {
+            let origins = window_button_origins(window);
+            COMMITTED_BUTTONS.with_borrow_mut(|seen| seen.push(origins));
+        }
+    }
+
+    fn buttons_seen_after_each_commit(
+        ns_window: *mut AnyObject,
+        retile: impl FnOnce(),
+    ) -> Vec<[(f64, f64); 3]> {
+        COMMITTED_BUTTONS.with_borrow_mut(Vec::clear);
+        WATCHED_WINDOW.set(ns_window as usize);
+        let observer = unsafe {
+            let observer = CFRunLoopObserverCreate(
+                ptr::null(),
+                BEFORE_WAITING,
+                1,
+                AFTER_CORE_ANIMATION_COMMIT,
+                note_committed_buttons,
+                ptr::null_mut(),
+            );
+            assert!(!observer.is_null(), "run loop observer");
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+            observer
+        };
+        retile();
+        run_main_queue(0.1);
+        unsafe {
+            CFRunLoopObserverInvalidate(observer);
+            CFRelease(observer.cast());
+        }
+        WATCHED_WINDOW.set(0);
+        let seen = COMMITTED_BUTTONS.with_borrow_mut(std::mem::take);
+        assert!(
+            !seen.is_empty(),
+            "the run loop committed at least once after the re-tile"
+        );
+        seen
     }
 }

@@ -8,16 +8,16 @@ use crate::host::UiHost;
 use crate::look::Palette;
 use crate::primitives::controls::shadow;
 use crate::primitives::favicon::{Favicon, render_favicon};
+use crate::primitives::tokens::{ease, opacity};
 use crate::scale::px;
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
 
 pub const CARD_WIDTH: f32 = 209.0;
 pub const CARD_HEIGHT: f32 = 110.0;
-pub const CARD_RADIUS: f32 = 4.0;
+pub const CARD_RADIUS: f32 = ardia_theme::tokens::radius::BADGE;
 pub const CARD_RIM: f32 = 0.5;
-pub const CARD_RIM_ALPHA: f32 = 0.3;
-pub const PILL_HOLD: Duration = Duration::from_millis(30);
+pub const PILL_SETTLE: Duration = Duration::from_millis(30);
 pub const CARD_MORPH: Duration = Duration::from_millis(60);
 const CARD_SHADOW: (f32, f32, f32) = (0.35, 16.0, 6.0);
 const PLACEHOLDER_ICON: f32 = 64.0;
@@ -30,7 +30,6 @@ pub struct DragCard {
     pub window: [f32; 2],
     pub page: Rect,
     pub backdrop: Hsla,
-    pub dark: bool,
     pub favicon: Option<Favicon>,
     pub p: Palette,
     pub window_picture: Option<Arc<gpui::RenderImage>>,
@@ -93,7 +92,6 @@ impl DragCard {
             window: [c.layout.width, c.layout.height],
             page: c.layout.page(),
             backdrop: crate::primitives::theme_bridge::hsla(c.look.theme.window_tint[0]),
-            dark: c.p.dark,
             favicon,
             p: *c.p,
             window_picture: None,
@@ -136,20 +134,20 @@ impl CardMotion {
     pub fn progress(&self, now: Instant) -> Option<f32> {
         let at = self.shown_at?;
         let since = now.saturating_duration_since(at);
-        if since < PILL_HOLD {
+        if since < PILL_SETTLE {
             return Some(0.0);
         }
-        let t = ((since - PILL_HOLD).as_secs_f32() / CARD_MORPH.as_secs_f32()).clamp(0.0, 1.0);
+        let t = ((since - PILL_SETTLE).as_secs_f32() / CARD_MORPH.as_secs_f32()).clamp(0.0, 1.0);
         Some(if t <= 0.0 {
             f32::EPSILON
         } else {
-            1.0 - (1.0 - t).powi(3)
+            ease::out_cubic(t)
         })
     }
 
     pub fn moving(&self, now: Instant) -> bool {
         self.shown_at
-            .is_some_and(|at| now.saturating_duration_since(at) < PILL_HOLD + CARD_MORPH)
+            .is_some_and(|at| now.saturating_duration_since(at) < PILL_SETTLE + CARD_MORPH)
     }
 }
 
@@ -179,11 +177,7 @@ pub fn card_frame(pill: CardFrame, grab: [f32; 2], progress: f32) -> CardFrame {
 
 pub fn drag_card(card: &DragCard, frame: CardFrame) -> gpui::Div {
     let fit = card_fit(card.window);
-    let ink = if card.dark {
-        gpui::white().opacity(0.7)
-    } else {
-        gpui::black().opacity(0.6)
-    };
+    let ink = card.p.text_secondary;
     let picture = card.picture();
     let whole = card.window_picture.clone().map(|window| {
         div()
@@ -223,11 +217,7 @@ pub fn drag_card(card: &DragCard, frame: CardFrame) -> gpui::Div {
                 .object_fit(ObjectFit::Fill),
         ),
         None => placed
-            .bg(if card.dark {
-                gpui::hsla(0.0, 0.0, 0.12, 1.0)
-            } else {
-                gpui::hsla(0.0, 0.0, 0.97, 1.0)
-            })
+            .bg(card.p.panel)
             .flex()
             .items_center()
             .justify_center()
@@ -250,7 +240,11 @@ pub fn drag_card(card: &DragCard, frame: CardFrame) -> gpui::Div {
         .w(px(frame.w))
         .h(px(frame.h))
         .rounded(px(CARD_RADIUS))
-        .shadow(vec![shadow(gpui::black().opacity(alpha), y, blur)])
+        .shadow(vec![shadow(
+            crate::primitives::theme_bridge::hsla(ardia_theme::tokens::SHADE).opacity(alpha),
+            y,
+            blur,
+        )])
         .child(
             div()
                 .size_full()
@@ -258,7 +252,10 @@ pub fn drag_card(card: &DragCard, frame: CardFrame) -> gpui::Div {
                 .overflow_hidden()
                 .bg(card.backdrop)
                 .border(px(CARD_RIM))
-                .border_color(gpui::white().opacity(CARD_RIM_ALPHA))
+                .border_color(
+                    crate::primitives::theme_bridge::hsla(ardia_theme::tokens::SPECULAR)
+                        .opacity(opacity::TINT_HOVER),
+                )
                 .child(
                     div()
                         .absolute()

@@ -60,7 +60,7 @@ type StackSafe<T> = stacksafe::StackSafe<T>;
 #[cfg(not(feature = "stacker"))]
 type StackSafe<T> = T;
 
-const DRAG_THRESHOLD: f64 = 2.;
+pub(crate) const DRAG_THRESHOLD: f64 = 2.;
 const DEFAULT_TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
 const HOVERABLE_TOOLTIP_HIDE_DELAY: Duration = Duration::from_millis(500);
 
@@ -1410,6 +1410,12 @@ pub trait InteractiveElement: Sized {
 /// A trait for elements that want to use the standard GPUI interactivity features
 /// that require state.
 pub trait StatefulInteractiveElement: InteractiveElement {
+    #[allow(missing_docs)]
+    fn observe_control_click(mut self, tag: u16) -> Self {
+        self.interactivity().aria.control_click = Some(tag);
+        self
+    }
+
     /// Set the accessible role for this element.
     ///
     /// See the [accessibility guide](crate::_accessibility) for an overview.
@@ -1446,6 +1452,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// false on macOS).
     fn aria_disabled(mut self, disabled: bool) -> Self {
         self.interactivity().aria.disabled = disabled;
+        self
+    }
+
+    #[doc(hidden)]
+    fn aria_busy(mut self, busy: bool) -> Self {
+        self.interactivity().aria.busy = busy;
         self
     }
 
@@ -5059,8 +5071,10 @@ pub(crate) struct AriaProperties {
     pub(crate) column_index: Option<usize>,
     pub(crate) row_count: Option<usize>,
     pub(crate) column_count: Option<usize>,
+    pub(crate) control_click: Option<u16>,
     pub(crate) pressable: bool,
     pub(crate) disabled: bool,
+    pub(crate) busy: bool,
 }
 
 /// The interactivity struct. Powers all of the general-purpose
@@ -5521,8 +5535,10 @@ impl Interactivity {
                             let (scroll_offset, scroll_max) =
                                 self.clamp_scroll_position(bounds, style, window, cx);
                             self.scroll_max = scroll_max;
-                            let children_opacity =
-                                window.children_opacity(style.opacity, style.opacity_group);
+                            let children_opacity = window.children_opacity(
+                                style.opacity,
+                                style.opacity_group || style.glass_surface.is_some(),
+                            );
                             let result = window.with_element_opacity(children_opacity, |window| {
                                 f(style, scroll_offset, hitbox, window, cx)
                             });
@@ -5725,7 +5741,8 @@ impl Interactivity {
                 let (scale, rotation) = self.prepainted_transform;
                 let transform =
                     window.push_transform(bounds.center(), scale.unwrap_or((1., 1.)), rotation);
-                window.with_opacity(style.opacity, style.opacity_group, |window| {
+                let glass_id = global_id.map(GlobalElementId::path_hash);
+                window.with_opacity_or_glass_surface(glass_id, &style, bounds, |window| {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                         if window.fast_layers.painting.is_some()
                             && let Some(hitbox) = hitbox
@@ -6062,7 +6079,7 @@ impl Interactivity {
 
         if self.hover_style.is_some()
             || self.base_style.mouse_cursor.is_some()
-            || cx.active_drag.is_some() && !self.drag_over_styles.is_empty()
+            || !self.drag_over_styles.is_empty() && cx.has_active_drag()
         {
             let hitbox = hitbox.clone();
             let hover_state = self.hover_style.as_ref().and_then(|_| {
@@ -6124,7 +6141,7 @@ impl Interactivity {
         if let Some(drag_over_state) = element_state
             .as_ref()
             .and_then(|state| state.drag_over_state.clone())
-            .filter(|_| cx.active_drag.is_some())
+            .filter(|_| cx.has_active_drag())
         {
             let hitbox = hitbox.clone();
             let element_types = self
@@ -6211,6 +6228,9 @@ impl Interactivity {
                 || !aux_click_listeners.is_empty()
                 || drag_listener.is_some()
             {
+                let control = (!click_listeners.is_empty())
+                    .then(|| self.control_click_tag())
+                    .flatten();
                 let pending_mouse_down = element_state
                     .pending_mouse_down
                     .get_or_insert_with(Default::default)
@@ -6236,6 +6256,7 @@ impl Interactivity {
                             && hitbox.is_hovered(window)
                         {
                             *pending_mouse_down.borrow_mut() = Some(event.clone());
+                            window.control_pressed(control, &pending_mouse_down, event.position);
                             window.refresh();
                         }
                     }
@@ -6283,7 +6304,8 @@ impl Interactivity {
                                 source_window: Some(window.window_handle().window_id()),
                             });
                             pending_mouse_down.take();
-                            window.refresh();
+                            cx.ambient_changed::<crate::fast::dependencies::ambient::ActiveDrag>();
+                            window.request_redraw();
                             cx.stop_propagation();
                         }
                     }
@@ -6364,17 +6386,18 @@ impl Interactivity {
                         // so that it happens even if another event handler stops
                         // propagation.
                         DispatchPhase::Capture => {
-                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
-                                captured_mouse_down = pending_mouse_down.take();
+                            let mut pending = pending_mouse_down.borrow_mut();
+                            if pending.is_some() && hitbox.is_hovered(window) {
+                                captured_mouse_down = pending.take();
+                                window.control_released(control, &pending_mouse_down, false);
                                 window.refresh();
-                            } else if pending_mouse_down.is_some() {
+                            } else if pending.is_some() {
                                 // Clear the pending mouse down event (without firing click handlers)
                                 // if the hitbox is not being hovered.
                                 // This avoids dragging elements that changed their position
                                 // immediately after being clicked.
                                 // See https://github.com/zed-industries/zed/issues/24600 for more details
-                                pending_mouse_down.take();
+                                pending.take();
                                 window.refresh();
                             }
                         }
@@ -6393,6 +6416,7 @@ impl Interactivity {
                                         for listener in &click_listeners {
                                             listener(&mouse_click, window, cx);
                                         }
+                                        window.control_released(control, &pending_mouse_down, true);
                                     }
                                     _ => {
                                         for listener in &aux_click_listeners {
@@ -6860,6 +6884,9 @@ impl Interactivity {
         if let Some(label) = &self.aria.label {
             node.set_label(label.to_string());
         }
+        if self.aria.busy {
+            node.set_busy();
+        }
         if self.aria.disabled {
             node.set_disabled();
         }
@@ -6920,7 +6947,9 @@ impl Interactivity {
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
         }
-        if !self.click_listeners.is_empty() || self.aria.pressable {
+        if !(self.aria.busy && self.aria.disabled)
+            && (!self.click_listeners.is_empty() || self.aria.pressable)
+        {
             node.add_action(accesskit::Action::Click);
         }
         if self.tracked_focus_handle.is_some() || self.focusable {
@@ -8171,6 +8200,7 @@ struct ScrollActiveItem {
 enum ScrollStrategy {
     #[default]
     FirstVisible,
+    Inset(Pixels, Pixels),
     Top,
 }
 
@@ -8290,11 +8320,16 @@ impl ScrollHandle {
 
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
     pub fn scroll_to_item(&self, ix: usize) {
+        self.scroll_to_item_with_insets(ix, Pixels::ZERO, Pixels::ZERO);
+    }
+
+    #[allow(missing_docs)]
+    pub fn scroll_to_item_with_insets(&self, ix: usize, top: Pixels, bottom: Pixels) {
         let mut state = self.0.borrow_mut();
         crate::fast::dependencies::StateVersion::bump(&state.version);
         state.active_item = Some(ScrollActiveItem {
             index: ix,
-            strategy: ScrollStrategy::default(),
+            strategy: ScrollStrategy::Inset(top, bottom),
         });
     }
 
@@ -8324,16 +8359,20 @@ impl ScrollHandle {
                 let mut scroll_offset = state.offset.borrow_mut();
 
                 match active_item.strategy {
-                    ScrollStrategy::FirstVisible => {
+                    ScrollStrategy::FirstVisible | ScrollStrategy::Inset(..) => {
                         if state.overflow.y == Overflow::Scroll {
-                            let child_height = bounds.size.height;
-                            let viewport_height = state.bounds.size.height;
-                            if child_height > viewport_height {
-                                scroll_offset.y = state.bounds.top() - bounds.top();
-                            } else if bounds.top() + scroll_offset.y < state.bounds.top() {
-                                scroll_offset.y = state.bounds.top() - bounds.top();
-                            } else if bounds.bottom() + scroll_offset.y > state.bounds.bottom() {
-                                scroll_offset.y = state.bounds.bottom() - bounds.bottom();
+                            let (top, bottom) = match active_item.strategy {
+                                ScrollStrategy::Inset(top, bottom) => (top, bottom),
+                                _ => (Pixels::ZERO, Pixels::ZERO),
+                            };
+                            let start = state.bounds.top() + top;
+                            let end = state.bounds.bottom() - bottom;
+                            if bounds.size.height > end - start
+                                || bounds.top() + scroll_offset.y < start
+                            {
+                                scroll_offset.y = start - bounds.top();
+                            } else if bounds.bottom() + scroll_offset.y > end {
+                                scroll_offset.y = end - bounds.bottom();
                             }
                         }
                     }

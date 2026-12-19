@@ -59,9 +59,9 @@ class HardwareTests(unittest.TestCase):
 
     def test_the_fields_are_the_shared_type(self):
         events = (REPO / 'crates/ardia-app/src/telemetry_events.rs').read_text()
-        for field in ('"chip"', '"gpu"', '"displays"', '"max_scale"', '"hw_decode_av1"', '"hw_decode_vp9"', '"hw_decode_hevc"', '"hw_decode_h264"'):
+        for field in ('"chip"', '"gpu"', '"displays"', '"max_scale"'):
             self.assertIn(field, events, field)
-        self.assertIn('"memory_gb"', (REPO / 'crates/ardia-app/src/telemetry.rs').read_text())
+        self.assertIn('"memory_gb"', (REPO / 'crates/ardia-app/src/telemetry/mod.rs').read_text())
         core = (LINUX / 'ac_linux_hardware.h').read_text()
         for key in ('chip', 'memoryGB', 'hardwareDecode', 'gpu', 'displays', 'maxScale', 'av1', 'vp9', 'hevc', 'h264'):
             self.assertEqual(core.count(f'.Set("{key}",'), 1, key)

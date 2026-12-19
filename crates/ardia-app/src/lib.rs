@@ -1,3 +1,5 @@
+#[cfg(feature = "dev-dylib")]
+extern crate ardia_dev_dylib as _;
 pub mod acted_full_screen;
 pub mod adaptive_dark;
 pub mod adopt;
@@ -22,6 +24,7 @@ pub mod calendar;
 pub mod capture;
 pub mod cast;
 pub mod child_cpu;
+mod chromium_groups;
 pub mod cli;
 pub mod cli_active_tab;
 mod cli_args;
@@ -42,6 +45,7 @@ pub mod control_holds;
 pub mod control_methods;
 pub mod control_ops;
 pub mod control_peer;
+pub mod control_profiles;
 pub mod control_protocol;
 pub mod control_scope;
 pub mod control_signals;
@@ -50,6 +54,7 @@ pub mod control_targets;
 pub mod control_workspace;
 pub mod coordinator;
 mod counted;
+pub mod dev_hot_tokens;
 pub mod dock_default;
 pub mod download_hooks;
 pub mod download_mover;
@@ -73,6 +78,7 @@ pub mod hidden_frames;
 pub mod hidden_pages;
 pub mod hidden_windows;
 pub mod history_sync;
+pub mod host_window;
 pub mod hosted_desktop;
 #[cfg(target_os = "macos")]
 pub mod hosted_input;
@@ -88,6 +94,8 @@ pub mod instance;
 pub mod internal_pages;
 pub mod intro_music;
 pub mod ipc;
+#[cfg(test)]
+mod keep_on_top_tests;
 mod last_tab_policy;
 pub mod last_window;
 pub mod launch_journey;
@@ -137,8 +145,10 @@ pub mod notifications;
 pub mod ntp_extras;
 pub mod onboarding_doc;
 pub use ardia_import_readers::opened_file;
+mod mac_switcher_keys;
 pub mod os_secrets;
 pub mod page_actions;
+mod page_first;
 pub mod page_icons;
 #[cfg(windows)]
 pub mod page_inert;
@@ -162,6 +172,7 @@ pub mod pip_telemetry;
 pub mod plugins;
 pub mod pointer_hold;
 pub mod policy;
+pub mod popup_host;
 #[cfg(unix)]
 pub(crate) use ardia_fs::posix;
 pub mod power_up;

@@ -12,6 +12,7 @@
 
 #include "ardia/core/ac_hooks.h"
 #include "ardia/core/ac_launch_switches.h"
+#include "ardia/desktop/ac_desktop_memory_policy.h"
 #include "chrome/browser/ardia/ac_cli_lean_mode.h"
 #include "chrome/browser/ardia/ac_cli_tab_interceptors.h"
 #include "ardia/win/api.h"
@@ -22,6 +23,7 @@
 #include "ardia/win/kept_pages.h"
 #include "ardia/win/launch_features.h"
 #include "ardia/win/launch_guard.h"
+#include "ardia/win/page_links.h"
 #include "ardia/win/renderer_efficiency.h"
 #include "ardia/win/test_gate.h"
 #include "ardia/win/webui/webui_mode.h"
@@ -62,6 +64,9 @@
 #include "content/public/common/content_switches.h"
 #include "media/base/media_switches.h"
 #include "url/gurl.h"
+
+extern void (*g_ardia_linux_page_host_binder)(
+    content::RenderFrameHost&, blink::AssociatedInterfaceRegistry&);
 
 namespace base {
 extern bool (*g_ardia_pre_translate_message)(const MSG& msg);
@@ -158,6 +163,34 @@ void AddDefaultDisabledFeatures(base::CommandLine* command_line,
   command_line->RemoveSwitch(switches::kDisableFeatures);
   if (!merged.empty()) {
     command_line->AppendSwitchASCII(switches::kDisableFeatures, merged);
+  }
+}
+
+void AddDefaultEnabledFeatures(base::CommandLine* command_line,
+                               std::string_view features) {
+  size_t disable_count = 0;
+  const std::string existing_disable =
+      ardia_win::launch_features::AllSwitchValues(
+          command_line->argv(), switches::kDisableFeatures,
+          command_line->GetSwitchValueASCII(switches::kDisableFeatures),
+          &disable_count);
+  if (disable_count > 1) {
+    command_line->RemoveSwitch(switches::kDisableFeatures);
+    if (!existing_disable.empty()) {
+      command_line->AppendSwitchASCII(switches::kDisableFeatures,
+                                      existing_disable);
+    }
+  }
+  const std::string existing_enable =
+      ardia_win::launch_features::AllSwitchValues(
+          command_line->argv(), switches::kEnableFeatures,
+          command_line->GetSwitchValueASCII(switches::kEnableFeatures));
+  const std::string merged = ardia_win::launch_features::Merged(
+      switches::kEnableFeatures, existing_enable, features,
+      switches::kDisableFeatures, existing_disable);
+  command_line->RemoveSwitch(switches::kEnableFeatures);
+  if (!merged.empty()) {
+    command_line->AppendSwitchASCII(switches::kEnableFeatures, merged);
   }
 }
 
@@ -306,6 +339,9 @@ void AddLaunchSwitches(base::CommandLine* command_line) {
   AddDiskCacheSizeSwitch(command_line);
   AddFeatures(command_line, switches::kEnableFeatures,
               ardia_win::launch_features::kV8HighPriorityThreads);
+  AddDefaultEnabledFeatures(command_line,
+                            ardia_win::launch_features::kCanvas2dDeferredFlush);
+  ardia::desktop_memory::Apply(command_line, AddDefaultDisabledFeatures);
   std::wstring data_dir = Environment(L"ARDIA_DATA_DIR");
   while (!data_dir.empty() &&
          (data_dir.back() == L'\\' || data_dir.back() == L'/')) {
@@ -835,6 +871,9 @@ void BeforeWebUIChromeMain(base::CommandLine* command_line) {
   AddDiskCacheSizeSwitch(command_line);
   AddFeatures(command_line, switches::kEnableFeatures,
               ardia_win::launch_features::kV8HighPriorityThreads);
+  AddDefaultEnabledFeatures(command_line,
+                            ardia_win::launch_features::kCanvas2dDeferredFlush);
+  ardia::desktop_memory::Apply(command_line, AddDefaultDisabledFeatures);
   if (IsBackgroundLaunch()) {
     command_line->AppendSwitch(ardiacore::kBackgroundSwitch);
     command_line->AppendSwitch(switches::kMuteAudio);
@@ -919,6 +958,7 @@ void BeforeChromeMain() {
   g_ardia_win_frame_view = &CreateHostedFrameView;
   g_ardia_win_add_main_parts = &AddMainParts;
   g_ardia_win_relaunched = &Relaunched;
+  g_ardia_linux_page_host_binder = &PageLinks::RegisterHostBinder;
   InstallExternalAppAsks();
   g_ardia_keeps_window_without_tabs = &KeepsWindowWithoutTabs;
   InstallWinAgentHooks();
