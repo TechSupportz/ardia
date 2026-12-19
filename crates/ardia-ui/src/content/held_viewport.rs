@@ -141,6 +141,14 @@ pub struct HeldSplit {
     pub viewports: Vec<(TabId, Rect)>,
 }
 
+impl HeldSplit {
+    pub fn pane_rect(&self, tab: &TabId) -> Option<Rect> {
+        self.panes
+            .iter()
+            .find_map(|(id, rect)| (id == tab).then_some(*rect))
+    }
+}
+
 pub fn held_split_geometry(s: &Split, pg: Rect, h: Option<Rect>, g: f32, r: Raster) -> HeldSplit {
     let rest = held_split_at(s, pg, h, g, r);
     crate::content::split_view::settle(s, pg, h.map_or(pg.x, |n| n.x), rest)

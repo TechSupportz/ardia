@@ -181,8 +181,7 @@ mod tests {
         let g = stage_geometry(stage_input(
             area,
             Rect::new(area.x, area.y + 40.0, area.w, area.h - 40.0),
-            9.0,
-            10.0,
+            &ardia_theme::layout::PageFrame::concentric(9.0, 19.0),
             PeekButtons::Top,
             None,
         ));
@@ -273,6 +272,7 @@ mod tests {
                 page_top: 40.0,
                 inset: 9.0,
                 radius: 10.0,
+                tab_radius: 10.0,
                 buttons: PeekButtons::Top,
                 from: Some([150.0, 120.0]),
                 at_tab_size: false,
@@ -339,8 +339,7 @@ mod tests {
             stage_geometry(stage_input(
                 Rect::new(0.0, 0.0, 1200.0, 800.0),
                 Rect::new(0.0, 40.0, 1200.0, 760.0),
-                9.0,
-                10.0,
+                &ardia_theme::layout::PageFrame::concentric(9.0, 19.0),
                 PeekButtons::Top,
                 Some([150.0, 120.0]),
             )),
@@ -369,6 +368,7 @@ mod tests {
                     page_top: 40.0,
                     inset: 9.0,
                     radius: 10.0,
+                    tab_radius: 10.0,
                     buttons,
                     from: Some([150.0, 120.0]),
                     at_tab_size: false,

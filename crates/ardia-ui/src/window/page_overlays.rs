@@ -1218,13 +1218,8 @@ fn status_bubble(
 }
 
 fn pane_corners(div: gpui::Div, c: &Chrome, pane: Rect) -> gpui::Div {
-    let page = c.layout.page();
-    let radius = c.layout.frame.radius;
-    let top = if c.layout.toolbar > 0.0 { 0.0 } else { radius };
-    let within_page = Rect::new(pane.x - page.x, pane.y - page.y, pane.w, pane.h);
-    let corners = crate::content::web_slot::SlotCorners::new(top, radius)
-        .within(c.layout.pane_corners(within_page, [page.w, page.h]));
-    c.layout.page_corner_curve(corners.round(div))
+    c.layout
+        .page_corner_curve(c.layout.window_pane_shape(pane).round(div))
 }
 
 fn crashed_page(c: &Chrome, page: Rect, tab: &TabId, gone: PageGone) -> AnyElement {
@@ -1569,6 +1564,7 @@ fn agent_edge(c: &Chrome, page: Rect) -> AnyElement {
                 .border(px(AGENT_EDGE))
                 .border_color(c.p.accent.opacity(ardia_theme::tokens::agent::RING_ALPHA)),
             c,
+            page,
         ))
         .child(edge_hole().top_0().left_0().w_full().h(px(AGENT_EDGE)))
         .child(edge_hole().bottom_0().left_0().w_full().h(px(AGENT_EDGE)))
@@ -2796,9 +2792,7 @@ mod tests {
             page_full_screen: false,
             has_sidebar: true,
             address: crate::window::layout::AddressChrome::Bare,
-            window_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
-            window_edge_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
-            rounded_page_corners: false,
+            corners: crate::window::layout::PageCorners::DEFAULT,
         })
     }
 

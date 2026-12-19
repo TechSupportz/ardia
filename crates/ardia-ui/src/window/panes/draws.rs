@@ -56,6 +56,7 @@ pub fn draw_card(c: &Chrome, spec: &CardSpec, window: &mut Window, cx: &mut App)
         .debug_selector(|| "content-card".into())
         .place_at(card)
         .rounded(px(c.layout.frame.radius))
+        .map(|this| c.layout.page_corner_curve(this))
         .map(|this| crate::content::split_view::card_fill(this, c, card, c.p.card))
         .when(toolbar_row > 0.0 && !spec.collapsed_toolbar, |this| {
             this.child(match c.active {

@@ -528,6 +528,7 @@ mod tests {
                 page_top,
                 inset: 9.0,
                 radius: 10.0,
+                tab_radius: 10.0,
                 buttons: PeekButtons::Top,
                 from: None,
                 at_tab_size: false,

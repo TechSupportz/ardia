@@ -38,8 +38,7 @@ fn base(layout: EffectiveLayout, (width, height): (f32, f32), inset: f32) -> Lay
         page_full_screen: false,
         has_sidebar: true,
         address: crate::window::layout::AddressChrome::Field,
-        window_radius: WINDOW_CORNER_RADIUS,
-        window_edge_radius: WINDOW_CORNER_RADIUS,
+        corners: crate::window::layout::PageCorners::DEFAULT,
     }
 }
 
@@ -52,8 +51,7 @@ fn every_input() -> impl Iterator<Item = LayoutInput> {
                         [false, true].into_iter().map(move |trailing| LayoutInput {
                             compact,
                             trailing,
-                            window_radius: radius,
-                            window_edge_radius: radius,
+                            corners: crate::window::layout::PageCorners::square(radius),
                             ..base(layout, size, f32::from(inset))
                         })
                     })
@@ -105,7 +103,7 @@ fn hidden_chrome_leaves_one_even_concentric_bezel_on_all_four_sides() {
         assert!(
             near(
                 laid.frame.radius,
-                concentric_radius(input.window_radius, inset)
+                concentric_radius(input.corners.window_radius, inset)
             ),
             "{case}: the page corner {} is not concentric with the window corner",
             laid.frame.radius
@@ -133,7 +131,7 @@ fn every_floating_card_rests_one_even_inset_from_the_window_with_a_concentric_co
             near(gap.left, gap.top) && near(gap.top, gap.bottom),
             "{case}: {gap:?}"
         );
-        let want_radius = (input.window_radius.max(laid.frame.inset) - gap.left).max(0.0);
+        let want_radius = (input.corners.window_radius.max(laid.frame.inset) - gap.left).max(0.0);
         assert!(
             near(gap.radius, want_radius),
             "{case}: the floating corner {} is not concentric (want {want_radius})",

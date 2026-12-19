@@ -45,8 +45,8 @@ impl SidebarBackdrop {
         }
     }
 
-    fn circular_corners(mut self) -> Self {
-        self.continuous = false;
+    fn continuous_corners(mut self, continuous: bool) -> Self {
+        self.continuous = continuous;
         self
     }
 
@@ -163,6 +163,7 @@ pub struct FloatingCard {
     pub window: [f32; 2],
     pub rect: Rect,
     pub radius: f32,
+    pub continuous: bool,
     pub keep_active: bool,
     pub painted: Option<PanelFallback>,
     pub elevation: f32,
@@ -179,6 +180,7 @@ pub fn floating_card(
         window,
         rect,
         radius,
+        continuous,
         keep_active,
         painted,
         elevation,
@@ -188,6 +190,7 @@ pub fn floating_card(
     shell
         .place_at(rect)
         .rounded(px(radius))
+        .when(continuous, |this| this.continuous_corners())
         .occlude()
         .child(crate::content::web_slot::page_hole(radius))
         .shadow(raised_shadow(look, elevation))
@@ -195,14 +198,16 @@ pub fn floating_card(
         .child(
             div().absolute().inset_0().opacity(elevation).child(
                 SidebarBackdrop::new(backdrop_id, look, window, rect, radius)
-                    .circular_corners()
+                    .continuous_corners(continuous)
                     .sidebar_tint(look.glass)
                     .keep_active(keep_active)
                     .painted(painted),
             ),
         )
         .child(body)
-        .child(raised_rim(look, radius, elevation))
+        .child(
+            raised_rim(look, radius, elevation).when(continuous, |this| this.continuous_corners()),
+        )
 }
 
 pub const UNMEASURED_HEIGHT: f32 = 120.0;

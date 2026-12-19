@@ -134,7 +134,7 @@ fn the_hover_sidebar_keeps_display_p3_for_a_preset_colour(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn the_hover_sidebar_sits_in_the_page_frame_with_the_pages_circular_corners_at_every_frame(
+fn the_hover_sidebar_sits_in_the_page_frame_with_the_pages_corners_at_every_frame(
     cx: &mut TestAppContext,
 ) {
     let mut problems = Vec::new();
@@ -155,11 +155,17 @@ fn the_hover_sidebar_sits_in_the_page_frame_with_the_pages_circular_corners_at_e
         browser.update(cx, |view, _, _| view.peek.snap(1.0));
         browser.redraw(cx);
         let panel = browser.drawn(cx, "peek-sidebar");
-        let (inset, radius, window_height) = browser.view(cx, |view| {
+        let (inset, radius, page_continuous, window_height) = browser.view(cx, |view| {
             let layout = view.chrome_layout().expect("a window layout");
-            (layout.frame.inset, layout.frame.radius, layout.height)
+            (
+                layout.frame.inset,
+                layout.frame.radius,
+                layout.frame.rounds_window_corner(),
+                layout.height,
+            )
         });
         assert_eq!(inset, f32::from(frame), "frame {frame}");
+        assert_eq!(page_continuous, frame == 0, "frame {frame}");
         let gaps = [
             f32::from(panel.origin.x),
             f32::from(panel.origin.y),
@@ -199,9 +205,10 @@ fn the_hover_sidebar_sits_in_the_page_frame_with_the_pages_circular_corners_at_e
                 })
                 .expect("the hover sidebar draws a material region")
         });
-        if region.0 {
+        if region.0 != page_continuous {
             problems.push(format!(
-                "frame {frame}: the sidebar's corners are continuous, the page's are circular"
+                "frame {frame}: continuous sidebar corners: {}, continuous page corners: {page_continuous}",
+                region.0
             ));
         }
         if region.1.iter().any(|corner| (corner - radius).abs() > 0.5) {

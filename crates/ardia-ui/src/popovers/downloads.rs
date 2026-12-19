@@ -1412,9 +1412,7 @@ mod tests {
             page_full_screen: false,
             has_sidebar: true,
             address: crate::window::layout::AddressChrome::Field,
-            window_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
-            window_edge_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
-            rounded_page_corners: false,
+            corners: crate::window::layout::PageCorners::DEFAULT,
         })
     }
 

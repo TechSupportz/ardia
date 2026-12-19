@@ -1,13 +1,11 @@
 use std::time::Instant;
 
 use ardia_state::TabId;
-use ardia_state::settings::PeekButtons;
 
 use super::{
     PeekFrame, PeekMotion, PeekOutcome, PeekPhase, PinchResult, StageInput, Warp, stage_geometry,
 };
 use crate::sidebar::motion_clock;
-use crate::window::layout::Rect;
 
 pub struct PeekDriver {
     pub(super) epoch: Instant,
@@ -201,25 +199,5 @@ impl PeekDriver {
                 Some(result)
             }
         }
-    }
-}
-
-pub fn stage_input(
-    area: Rect,
-    page: Rect,
-    inset: f32,
-    radius: f32,
-    buttons: PeekButtons,
-    click: Option<[f32; 2]>,
-) -> StageInput {
-    StageInput {
-        width: area.w,
-        height: area.h,
-        page_top: (page.y - area.y).max(0.0),
-        inset,
-        radius,
-        buttons,
-        from: click.map(|[x, y]| [x - area.x, y - area.y]),
-        at_tab_size: false,
     }
 }

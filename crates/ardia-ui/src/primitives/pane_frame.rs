@@ -21,6 +21,9 @@ impl PaneFrame {
     }
 
     pub fn corners(self, area: Rect, rect: Rect, outset: f32) -> gpui::Corners<f32> {
+        if !self.framed && self.radius > 0.0 {
+            return crate::window::layout::outer_corners(rect, [area.w, area.h], self.radius);
+        }
         pane_corners(
             Rect::new(area.x + rect.x, area.y + rect.y, rect.w, rect.h),
             self.viewport,
