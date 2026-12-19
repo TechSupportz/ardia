@@ -4410,10 +4410,10 @@ impl BrowserWindowView {
                 field_hidden: self.state.minimalism_in(id)
                     || ardia_theme::theme_look::hides("addressField")
                     || ardia_theme::theme_look::address_field_bottom(),
-                window_radius: corner.windowed,
-                window_edge_radius: corner.current,
-                rounded_page_corners: self.state.settings.page_corners_rounded
-                    && !self.state.minimalism_in(id),
+                corners: crate::window::layout::PageCorners::of(
+                    corner,
+                    self.state.settings.page_corners_rounded && !self.state.minimalism_in(id),
+                ),
             },
             morph,
         );
@@ -4900,17 +4900,14 @@ impl BrowserWindowView {
                         )
                     },
                 )
-            } else if let Some(pane) = split_held.as_ref().and_then(|split| {
-                split
-                    .panes
-                    .iter()
-                    .find_map(|(id, rect)| (id == &tab.id).then_some(*rect))
-            }) {
-                corners
-                    .within(layout.pane_corners(pane, [live_page.w, live_page.h]))
-                    .native()
             } else {
-                corners.native()
+                split_held
+                    .as_ref()
+                    .and_then(|split| split.pane_rect(&tab.id))
+                    .map_or(corners, |pane| {
+                        corners.within(layout.pane_corners(pane, [live_page.w, live_page.h]))
+                    })
+                    .native()
             };
             let retiring_slot = retiring_slot(&tab.id);
             let retiring = self

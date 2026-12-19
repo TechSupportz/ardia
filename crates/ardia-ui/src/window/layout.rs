@@ -1,5 +1,7 @@
 mod docked_sidebar;
+mod page_corners;
 mod traffic_lights;
+pub use page_corners::{PageCorners, outer_corners};
 pub use traffic_lights::STRIP_LANDING_FADE;
 
 pub use docked_sidebar::FloatMorph;
@@ -60,9 +62,7 @@ pub struct LayoutInput {
     pub page_full_screen: bool,
     pub has_sidebar: bool,
     pub field_hidden: bool,
-    pub window_radius: f32,
-    pub window_edge_radius: f32,
-    pub rounded_page_corners: bool,
+    pub corners: PageCorners,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,22 +101,6 @@ pub struct ChromeLayout {
 pub const DOCK_ROOM_SHARE: f32 = 0.6;
 
 impl ChromeLayout {
-    pub fn pane_corners(&self, pane: Rect, area: [f32; 2]) -> gpui::Corners<f32> {
-        if self.frame.edge_to_edge() {
-            outer_corners(pane, area, self.frame.radius)
-        } else {
-            gpui::Corners::all(self.frame.radius)
-        }
-    }
-
-    pub fn page_corner_curve<E: gpui::Styled>(&self, element: E) -> E {
-        if self.frame.rounds_window_corner() {
-            element.continuous_corners()
-        } else {
-            element
-        }
-    }
-
     pub fn page(&self) -> Rect {
         Rect::new(
             self.card.x,
@@ -329,21 +313,6 @@ pub fn caption_row_height(arc: bool, frame: WindowFrame) -> f32 {
     }
 }
 
-pub fn outer_corners(pane: Rect, area: [f32; 2], radius: f32) -> gpui::Corners<f32> {
-    let touches = |a: f32, b: f32| (a - b).abs() < 0.5;
-    let left = touches(pane.x, 0.0);
-    let top = touches(pane.y, 0.0);
-    let right = touches(pane.right(), area[0]);
-    let bottom = touches(pane.bottom(), area[1]);
-    let at = |a: bool, b: bool| if a && b { radius.max(0.0) } else { 0.0 };
-    gpui::Corners {
-        top_left: at(left, top),
-        top_right: at(right, top),
-        bottom_right: at(right, bottom),
-        bottom_left: at(left, bottom),
-    }
-}
-
 fn caption_corner(card: Rect, row: &toolbar::ToolbarRow, full_screen: bool) -> Option<[f32; 2]> {
     (!full_screen).then(|| [card.right(), card.y + row.center])
 }
@@ -399,7 +368,7 @@ pub fn chrome_layout_morphing(input: LayoutInput, morph: FloatMorph) -> ChromeLa
             inset: 0.0,
             dock: 0.0,
             page_full_screen: false,
-            rounded_page_corners: false,
+            corners: input.corners.square_at_no_frame(),
             ..input
         },
         FloatMorph::default(),
@@ -421,14 +390,9 @@ pub fn chrome_layout_morphing(input: LayoutInput, morph: FloatMorph) -> ChromeLa
 fn docked_layout(input: LayoutInput, morph: FloatMorph) -> ChromeLayout {
     let width = input.width.max(1.0);
     let height = input.height.max(1.0);
-    let window_radius = input.window_radius.max(0.0);
-    let window_edge_radius = input.window_edge_radius.max(0.0);
-    let frame = PageFrame::concentric(input.inset, window_radius);
-    let frame = if input.rounded_page_corners && !input.full_screen {
-        frame.rounded_edge_to_edge(window_edge_radius)
-    } else {
-        frame
-    };
+    let window_radius = input.corners.window_radius.max(0.0);
+    let window_edge_radius = input.corners.window_edge_radius.max(0.0);
+    let frame = input.corners.page_frame(input.inset, input.full_screen);
     let inset = frame.inset;
     let row = toolbar::row(input.compact);
     let sidebar_width = input.sidebar_width.max(0.0);
@@ -773,9 +737,7 @@ mod fixtures {
                 page_full_screen: false,
                 has_sidebar: true,
                 field_hidden: false,
-                window_radius: WINDOW_CORNER_RADIUS,
-                window_edge_radius: WINDOW_CORNER_RADIUS,
-                rounded_page_corners: false,
+                corners: PageCorners::DEFAULT,
             }
         }
     }
@@ -853,6 +815,11 @@ mod tests {
         assert!((side.w - 360.0).abs() < 0.01, "{side:?}");
     }
 
+    const ROUNDED: PageCorners = PageCorners {
+        rounded_at_no_frame: true,
+        ..PageCorners::square(16.0)
+    };
+
     fn input(layout: EffectiveLayout, inset: f32) -> LayoutInput {
         LayoutInput {
             width: 1512.0,
@@ -881,7 +848,10 @@ mod tests {
                 (26.0, 12.0, 14.0),
             ] {
                 let laid = chrome_layout(LayoutInput {
-                    window_radius,
+                    corners: PageCorners {
+                        window_radius,
+                        ..PageCorners::DEFAULT
+                    },
                     ..input(layout, inset)
                 });
                 assert_eq!(laid.window_radius, window_radius);
@@ -902,8 +872,10 @@ mod tests {
             assert_eq!(page_full.card, Rect::new(0.0, 0.0, 1512.0, 949.0));
             let framed_full_screen = chrome_layout(LayoutInput {
                 full_screen: true,
-                window_radius: 16.0,
-                window_edge_radius: 0.0,
+                corners: PageCorners {
+                    window_edge_radius: 0.0,
+                    ..PageCorners::square(16.0)
+                },
                 ..input(layout, 9.0)
             });
             assert_eq!(framed_full_screen.frame.radius, 7.0);
@@ -920,9 +892,10 @@ mod tests {
         ] {
             let rounded = |inset: f32, edge: f32| {
                 chrome_layout(LayoutInput {
-                    rounded_page_corners: true,
-                    window_radius: 16.0,
-                    window_edge_radius: edge,
+                    corners: PageCorners {
+                        window_edge_radius: edge,
+                        ..ROUNDED
+                    },
                     full_screen: edge == 0.0,
                     ..input(layout, inset)
                 })
@@ -937,9 +910,8 @@ mod tests {
                 "full screen stays square"
             );
             let full_screen_before_its_corner_reads_zero = chrome_layout(LayoutInput {
-                rounded_page_corners: true,
+                corners: ROUNDED,
                 full_screen: true,
-                window_edge_radius: 16.0,
                 ..input(layout, 0.0)
             });
             assert_eq!(full_screen_before_its_corner_reads_zero.frame.radius, 0.0);
@@ -951,7 +923,7 @@ mod tests {
             }
             let page_full = chrome_layout(LayoutInput {
                 page_full_screen: true,
-                rounded_page_corners: true,
+                corners: ROUNDED,
                 ..input(layout, 0.0)
             });
             assert_eq!(page_full.frame.radius, 0.0);
@@ -997,7 +969,7 @@ mod tests {
         );
 
         let edge_to_edge = chrome_layout(LayoutInput {
-            rounded_page_corners: true,
+            corners: ROUNDED,
             ..input(EffectiveLayout::Sidebar, 0.0)
         });
         assert_eq!(
@@ -1005,7 +977,7 @@ mod tests {
             (16.0, 0.0, 0.0, 16.0)
         );
         let framed = chrome_layout(LayoutInput {
-            rounded_page_corners: true,
+            corners: ROUNDED,
             ..input(EffectiveLayout::Sidebar, 9.0)
         });
         assert_eq!(

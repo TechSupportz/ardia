@@ -1376,9 +1376,7 @@ impl LittleArdiaWindowView {
             page_full_screen: false,
             has_sidebar: false,
             field_hidden: false,
-            window_radius,
-            window_edge_radius: window_corner.current,
-            rounded_page_corners: false,
+            corners: crate::window::layout::PageCorners::of(window_corner, false),
         });
         let layout = ChromeLayout {
             card,

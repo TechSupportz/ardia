@@ -2194,9 +2194,10 @@ mod tests {
                 page_full_screen: false,
                 has_sidebar: false,
                 field_hidden: false,
-                window_radius: 16.0,
-                window_edge_radius: 16.0,
-                rounded_page_corners: rounded,
+                corners: crate::window::layout::PageCorners {
+                    rounded_at_no_frame: rounded,
+                    ..crate::window::layout::PageCorners::square(16.0)
+                },
             })
         };
         let framed = layout(9.0, true);
