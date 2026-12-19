@@ -31,6 +31,7 @@ use std::time::Duration;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+pub use bridge_event::LinkActivation;
 pub use capture::{CaptureArea, CaptureFrame, CapturedImage};
 pub use commands::{
     EngineQuery, GlobalCommand, ProfileCommand, TabAction, TabCommand, WindowCommand,
@@ -174,6 +175,7 @@ pub trait BrowserEngine {
     fn open_extension_view(
         &self,
         window: EngineWindowId,
+        source: EngineTabId,
         url: &str,
         profile: EngineProfileId,
         kind: ExtensionViewKind,

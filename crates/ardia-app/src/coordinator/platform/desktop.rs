@@ -7,6 +7,7 @@ use ardia_ui::{UiHost, UtilityWindowKind};
 use parking_lot::Mutex;
 
 use super::{AppCoordinator, ShellEffect};
+use crate::shell::PlatformEffect;
 
 type SyncFolderReply = crate::counted::Counted<std::sync::mpsc::SyncSender<Option<String>>>;
 
@@ -16,6 +17,10 @@ pub(super) struct State {
 }
 
 impl AppCoordinator {
+    pub(crate) fn docked_devtools_focused(&self, _: ardia_engine::EngineWindowId) -> bool {
+        false
+    }
+
     pub(crate) fn choose_sync_folder(
         &self,
         prompt: &'static str,
@@ -31,7 +36,10 @@ impl AppCoordinator {
         }
         pickers.insert(id, crate::counted::Counted::new(sender));
         drop(pickers);
-        self.effect(ShellEffect::ChooseSyncFolder { id, prompt });
+        self.effect(ShellEffect::Platform(PlatformEffect::ChooseSyncFolder {
+            id,
+            prompt,
+        }));
         Some((id, receiver))
     }
 
@@ -58,7 +66,7 @@ impl AppCoordinator {
         let me = self.weak();
         crate::app_icon_choice::load(self.config.data_dir.clone(), move |changed| {
             if changed && let Some(coordinator) = me.upgrade() {
-                coordinator.effect(ShellEffect::ApplyAppIcon);
+                coordinator.effect(ShellEffect::Platform(PlatformEffect::ApplyAppIcon));
                 coordinator
                     .signal
                     .emit(ardia_ui::host_data::HostTopics::SYNC);
@@ -67,7 +75,7 @@ impl AppCoordinator {
     }
 
     pub(super) fn apply_app_icon(&self) {
-        self.effect(ShellEffect::ApplyAppIcon);
+        self.effect(ShellEffect::Platform(PlatformEffect::ApplyAppIcon));
     }
 
     pub(super) fn open_meadow_view(
@@ -132,3 +140,11 @@ pub(super) fn apply_onboarding_system(
 pub(super) fn safari_access() -> bool {
     false
 }
+
+pub(super) fn can_exit_page_full_screen(_: &AppCoordinator, _: &gpui::Window) -> bool {
+    true
+}
+
+pub(super) fn will_exit_page_full_screen(_: &AppCoordinator) {}
+
+pub(super) fn settings_pane_shown(_: Option<&'static str>) {}

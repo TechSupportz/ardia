@@ -74,6 +74,7 @@ class Host : public TabStripModelObserver,
   void ParentMoved(HWND parent);
   void ParentActivated(HWND parent);
   void ExtensionViewFocusChanged(HWND window, bool focused);
+  bool DockedDevToolsFocused(HWND window) const;
   bool HandOverWindowCommand(HWND window, WPARAM command, LPARAM point);
   void HoldPagePlace(HWND window, WINDOWPOS& change);
   void PageMoved(HWND window, const WINDOWPOS& change);
@@ -144,6 +145,7 @@ class Host : public TabStripModelObserver,
                          ValueReply reply);
   void FinishOpenExtensionView(
       std::string key,
+      std::string source,
       GURL url,
       ardia::desktop::DesktopExtensionViewKind kind,
       HWND parent,
@@ -151,7 +153,6 @@ class Host : public TabStripModelObserver,
       Profile* profile);
   void NoteExtensionViewForTab(content::WebContents* contents);
   void NoteExtensionViewBrowser(Browser* browser);
-  Browser* ShownBrowserIn(HWND parent, Profile* profile) const;
   void ExtensionViewResized(const std::string& key, const gfx::Size& size);
   void ExtensionViewClosed(const std::string& key);
   void FitExtensionViewsTo(HWND parent);

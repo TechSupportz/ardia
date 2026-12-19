@@ -15,7 +15,7 @@ WIN = REPO / 'scripts/windows/engine/src/ardia/win'
 CHROMIUM_HEADERS = ('ac_desktop_document_reducer.h', 'ac_desktop_engine_api.h',
                     'ac_desktop_engine_ops.h', 'ac_desktop_extension_view.h',
                     'ac_desktop_host_core.h',
-                    'ac_desktop_platform.h', 'ac_desktop_profile_ops.h',
+                    'ac_desktop_pip.h', 'ac_desktop_platform.h', 'ac_desktop_profile_ops.h',
                     'ac_desktop_sleep_core.h', 'ac_desktop_tab_observer.h',
                     'ac_desktop_tab_calls.h', 'ac_desktop_tab_policy.h',
                     'ac_desktop_window_ops.h')
@@ -32,6 +32,34 @@ def gn_sources(text):
 
 
 class DesktopLayerTests(unittest.TestCase):
+    def test_both_hosts_resolve_extension_source_at_open(self):
+        for path, arg, window in ((LINUX / 'ac_linux_app_host.cc', 'StringArg', 'window_handle'),
+                                  (WIN / 'host.cc', 'Text', 'parent')):
+            with self.subTest(host=path.name):
+                host = path.read_text()
+                start = host.index('void ' + ('Host::' if path.parent == WIN else '') + 'OpenExtensionView(')
+                opening = host[start:host.index('DesktopExtensionView::Open(' if path.parent == WIN
+                                               else 'AppExtensionView::Open(', start)]
+                self.assertIn(f'{arg}(args, "source")', opening)
+                self.assertRegex(opening, rf'Browser\* browser = ardia::desktop::ExtensionViewBrowser\(\s*'
+                                          rf'hosted_, extension_view_browsers_, {window}, profile, source,')
+                self.assertNotIn('ShownBrowserIn(', opening)
+                self.assertNotIn('.shown.empty()', opening)
+
+    def test_devtools_lifetime_reaches_both_desktop_hosts(self):
+        patches = REPO / 'engine/patches'
+        name = 'chromium-desktop-devtools-lifecycle.patch'
+        self.assertIn(f'chromium {name} linux,win', (patches / 'series').read_text().splitlines())
+        lifecycle = (patches / name).read_text()
+        for edge in ('Observe(inspected_web_contents);', 'instances.erase(it);'):
+            self.assertIn('NotifyArdiaDevToolsChanged();', lifecycle.split(edge, 1)[1].split('@@')[0])
+        observer = (DESKTOP / 'ac_desktop_tab_observer.cc').read_text()
+        self.assertIn('DevToolsWindow::ardia_devtools_changed =', observer)
+        self.assertIn('event.Set("event", "devToolsChanged")', observer)
+        calls = (DESKTOP / 'ac_desktop_tab_calls.cc').read_text()
+        self.assertNotIn('ToggleDevToolsWindow(', calls)
+        self.assertIn('tools->CloseWindow();', calls)
+
     def test_every_source_is_built_exactly_once(self):
         listed = gn_sources((DESKTOP / 'BUILD.gn').read_text())
         self.assertEqual(len(listed), len(set(listed)))
@@ -95,6 +123,15 @@ class DesktopLayerTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which(os.environ.get('CXX', 'c++')), 'no C++ compiler')
 class StandaloneHeaderTests(unittest.TestCase):
+    def test_extension_view_ownership_for_integer_and_pointer_windows(self):
+        compiler = os.environ.get('CXX', 'c++')
+        with tempfile.TemporaryDirectory(prefix='ardia-extension-view-') as scratch:
+            binary = pathlib.Path(scratch, 'extension_view_policy_test')
+            subprocess.run([compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', str(SOURCE),
+                            str(ROOT / 'tests/extension_view_policy_test.cc'), '-o', str(binary)],
+                           check=True, timeout=120)
+            subprocess.run([str(binary)], check=True, timeout=60)
+
     def test_each_plain_header_compiles_on_its_own(self):
         compiler = os.environ.get('CXX', 'c++')
         with tempfile.TemporaryDirectory(prefix='ardia-desktop-headers-') as scratch:
@@ -1240,6 +1277,94 @@ int main() {
   core_.offered = contents.get();
   retry(3, "private-2@");
   assert(delivered && !core_.expired);
+}
+""")
+
+    def test_web_modals_follow_the_live_host_before_navigation_commits(self):
+        source = (REPO / 'engine/chromium/src/chrome/browser/ardia/ac_page_commands.cc').read_text()
+        start = source.index('void RefreshWebModalDialogs(')
+        refresh = source[start:source.index('\n}', start) + 2]
+        self.compile_and_run(r"""
+#include <cassert>
+#include <functional>
+#include <optional>
+
+std::function<void()> pending;
+constexpr int FROM_HERE = 0;
+namespace base {
+template<class T> struct WeakPtr {
+  T* value;
+  T* get() const { return value->alive ? value : nullptr; }
+  explicit operator bool() const { return get(); }
+  T* operator->() const { assert(get()); return get(); }
+};
+template<class F, class T> auto BindOnce(F f, T page) { return [=] { f(page); }; }
+struct SequencedTaskRunner {
+  static SequencedTaskRunner* GetCurrentDefault() {
+    static SequencedTaskRunner runner;
+    return &runner;
+  }
+  void PostNonNestableTask(int, std::function<void()> task) { pending = task; }
+};
+}
+namespace content {
+enum class Visibility { HIDDEN, OCCLUDED, VISIBLE };
+struct WebContents {
+  bool alive = true, active = true, attached = true;
+  std::optional<bool> shown = true;
+  int host = 1, dialog_host = 0;
+  Visibility visibility = Visibility::HIDDEN;
+  base::WeakPtr<WebContents> GetWeakPtr() { return {this}; }
+  Visibility GetVisibility() { return visibility; }
+  void UpdateWebContentsVisibility(Visibility next) {
+    assert(dialog_host == host);
+    visibility = next;
+  }
+};
+}
+namespace ardiacore {
+auto ShownByHost(content::WebContents* page) { return page->shown; }
+}
+namespace web_modal {
+struct WebContentsModalDialogManager {
+  content::WebContents* page;
+  static WebContentsModalDialogManager* FromWebContents(content::WebContents* page) {
+    static WebContentsModalDialogManager manager;
+    manager.page = page;
+    return &manager;
+  }
+  bool IsDialogActive() { return page->active; }
+  bool delegate() { return page->attached; }
+  void UpdateDialogHost() { page->dialog_host = page->host; }
+};
+}
+""" + refresh + r"""
+int main() {
+  using content::Visibility;
+  content::WebContents page;
+  page.active = false;
+  RefreshWebModalDialogs(&page);
+  assert(!pending);
+  page.active = true;
+  RefreshWebModalDialogs(&page);
+  assert(pending && !page.dialog_host);
+  page.host = 2;
+  pending();
+  assert(page.dialog_host == 2 && page.visibility == Visibility::VISIBLE);
+  for (int scenario = 0; scenario < 6; ++scenario) {
+    page = {};
+    RefreshWebModalDialogs(&page);
+    if (scenario == 0) page.alive = false;
+    if (scenario == 1) page.active = false;
+    if (scenario == 2) page.shown = false;
+    if (scenario == 3) page.attached = false;
+    if (scenario == 4) page.visibility = Visibility::OCCLUDED;
+    if (scenario == 5) page.shown.reset();
+    const auto before = page.visibility;
+    pending();
+    assert(page.dialog_host == (scenario < 4 ? 0 : 1));
+    assert(page.visibility == before);
+  }
 }
 """)
 

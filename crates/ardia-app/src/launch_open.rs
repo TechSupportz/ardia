@@ -288,7 +288,11 @@ impl LaunchProgress {
 }
 
 impl AppCoordinator {
-    pub(crate) fn open_launch_urls(&self, params: &Value) -> Result<Value, ControlError> {
+    pub(crate) fn open_launch_urls(
+        &self,
+        params: &Value,
+        mut activation: ardia_engine::LinkActivation,
+    ) -> Result<Value, ControlError> {
         if let Some(problem) = crate::control_methods::params_problem(OPEN_URLS, params, &["urls"])
         {
             return Err(problem);
@@ -302,7 +306,7 @@ impl AppCoordinator {
         let id = self.new_link_batch();
         let mut opened = 0;
         for (index, url) in openable.into_iter().enumerate() {
-            if self.open_url_at(url, Batch { index, len, id }) {
+            if self.open_url_activated(url, Batch { index, len, id }, activation.take_for_link()) {
                 opened += 1;
             }
         }
@@ -356,6 +360,14 @@ impl AppCoordinator {
         Ok((private, targets))
     }
 
+    fn open_launch_home(&self) -> Result<(), ControlError> {
+        if !self.try_open_home_window(None) {
+            return Err(ControlError::new("failed", "No window opened."));
+        }
+        ardia_telemetry::counts::count(WINDOWS_OPENED);
+        Ok(())
+    }
+
     pub(crate) fn open_launch_window_then(
         &self,
         params: &Value,
@@ -364,9 +376,10 @@ impl AppCoordinator {
         match self.launch_targets(params) {
             Err(problem) => done(Err(problem)),
             Ok((false, targets)) if targets.is_empty() => {
-                self.open_home_window_now(None);
-                ardia_telemetry::counts::count(WINDOWS_OPENED);
-                done(Ok(json!({"opened":true,"links":0})));
+                done(
+                    self.open_launch_home()
+                        .map(|()| json!({"opened":true,"links":0})),
+                );
             }
             Ok((private, targets)) => {
                 self.start_launch_window(private, targets, WINDOWS_OPENED, done)
@@ -439,7 +452,7 @@ impl AppCoordinator {
             return false;
         };
         ardia_telemetry::counts::count("incoming_links_settings");
-        self.effect(ShellEffect::OpenSettings(destination));
+        self.effect(ShellEffect::open_settings(destination));
         true
     }
 
@@ -723,7 +736,7 @@ mod tests {
         let panes = app
             .take_effects()
             .into_iter()
-            .filter(|e| matches!(e, ShellEffect::OpenSettings(_)))
+            .filter(|e| matches!(e, ShellEffect::OpenSettings { .. }))
             .count();
         assert_eq!(panes, 3);
     }
@@ -1109,16 +1122,16 @@ mod tests {
         let settings: Vec<ShellEffect> = app
             .take_effects()
             .into_iter()
-            .filter(|e| matches!(e, ShellEffect::OpenSettings(_)))
+            .filter(|e| matches!(e, ShellEffect::OpenSettings { .. }))
             .collect();
         assert_eq!(
             settings,
             [
-                ShellEffect::OpenSettings(ardia_ui::settings::SettingsDestination::from_section(
+                ShellEffect::open_settings(ardia_ui::settings::SettingsDestination::from_section(
                     "passwords",
                     None
                 )),
-                ShellEffect::OpenSettings(None),
+                ShellEffect::open_settings(None),
             ]
         );
 
@@ -1191,6 +1204,36 @@ mod tests {
             switch_windows_counted(),
             2,
             "only windows that opened are counted"
+        );
+    }
+
+    #[test]
+    fn launch_handoff_confirms_a_blank_window_when_the_home_link_is_vetoed() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_hooks(
+            dir.path(),
+            json!({"hooks":[
+                {"name":"Block","on":"tab.opening","match":["*://home.test/*"],"cancel":true}
+            ]}),
+        );
+        app.dispatch_action(ardia_state::actions::Action::UpdateSettings {
+            patch: SettingsPatch::new().set("newTabUrl", "https://home.test/"),
+            from_sync: false,
+        })
+        .unwrap();
+        settle(&app);
+        let before = windows(&app, WindowKind::Main).len();
+        let reply = forwarded(&app, json!({"private":false,"more":false,"urls":[]})).unwrap();
+        assert_eq!(reply, json!({"accepted":[]}));
+        let main = windows(&app, WindowKind::Main);
+        assert_eq!(main.len(), before + 1);
+        assert!(
+            !main
+                .last()
+                .unwrap()
+                .1
+                .contains(&"https://home.test/".to_owned())
         );
     }
 
@@ -1358,7 +1401,7 @@ mod tests {
         assert!(
             app.take_effects()
                 .iter()
-                .any(|e| matches!(e, crate::coordinator::ShellEffect::OpenSettings(_)))
+                .any(|e| matches!(e, crate::coordinator::ShellEffect::OpenSettings { .. }))
         );
         let next = forwarded(&app,json!({"private":false,"more":false,"continuation":first["continuation"],"urls":["https://a.test/","https://b.test/","ardia://settings","https://c.test/"]})).unwrap();
         assert_eq!(next["accepted"], json!([0, 2, 3]));

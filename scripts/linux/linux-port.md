@@ -1457,6 +1457,16 @@ longer reached from the GPUI app.
     With the address bar in a left sidebar and both groups, the right group sits at the sidebar's right end of the row
     atop it (`windowControlsInset`). A change wakes every window-settings hook (`onWindowChromeChange`). Traffic
     lights and Hidden ignore the layout.
+  - **Never on the page.** In the GPUI app no window button or `…` ever sits on the web page, on any desktop,
+    button layout, style or title-bar owner. With the address bar in a hidden sidebar there is no row to hold them, so
+    they leave with the sidebar and come back in its peek (as Traffic lights and Hidden always did); in the toolbar
+    they fit inside its row (a compact or developer bar lifts them) and fade out with a toolbar that hides while
+    scrolling, returning in its peek; a hidden top strip's peek then carries them. While the sidebar or top strip
+    slides, its buttons are clipped to the chrome the page card leaves uncovered, so the sliding page passes over
+    them. No plate cuts a hole in the page for them. Two tests in
+    `crates/ardia-ui/src/tests/window_buttons.rs` check every combination:
+    `linux_window_buttons_never_sit_on_the_page_on_any_desktop` and
+    `linux_window_buttons_leave_the_page_with_an_auto_hiding_toolbar`.
   - **Who draws the title bar.** The browser, Settings and Little Ardia ask for client decorations for Native and
     Traffic lights and server decorations for From the desktop (`hidden`). A setting change updates every open window
     (`wanted_decorations` and `follow_decorations` in `crates/ardia-ui/src/window/client_frame.rs`). From the desktop
@@ -2547,6 +2557,12 @@ Mac leaves `source` out too when it doesn't know.
   two places Chromium turns command-line arguments into tabs: `StartupBrowserCreator::Start` (the launch that starts
   Ardia) and `ProcessCommandLineWithProfile` (a second launch, handed to the running process through the process
   singleton). The URLs are the ones Chromium itself would open (`StartupTabProviderImpl::GetCommandLineTabs`).
+- **Wayland activation for external links.** Chromium forwards `XDG_ACTIVATION_TOKEN` or the fallback
+  `DESKTOP_STARTUP_ID` on its singleton command line. Keep the token with that launch through the inbox and
+  `openUrls` event. The fallback socket captures it before Chromium consumes the environment and carries it in
+  the request envelope so older builds can still read the same URL parameters. Only the first link receives
+  the token. Use the routed window’s surface for activation. A token minted by the unfocused browser may
+  convey no permission to switch workspaces. Background launches request no activation.
 - **What the shell takes** (`ShellTakesLaunch` in `ac_linux_open_urls.cc`, no Chromium in it): 1 to 64 valid `http`,
   `https` or `file` URLs of at most 32 KiB each. Anything else stays with Chromium, which opens it as before and the
   window adopts the tab (`unclaimedTabs.ts`): another scheme, a launch with `--incognito`, `--new-window`, `--app`,
@@ -2796,9 +2812,19 @@ prerequisite for naming the Linux executable `ardia`.
   quit, a switch needs a launch of its own, or the links were more than 64 or not ones it takes from another app) and
   exits `PROFILE_IN_USE` (21); it never opens the profile.
 - **A bare launch through Chromium's singleton.** The app library adds `--no-startup-window` to every launch, and the
-  singleton hands that command line to the running browser, so stock Chromium would open nothing. A launch with no
-  links and no switch that keeps Chromium's own path (`ShellOpensWindowFor` in `ac_linux_open_urls.cc`) instead becomes
-  a window request: the app host emits the `openWindow` bridge event, and the app brings back the last window it kept
+  singleton hands that command line to the running browser, so stock Chromium would open nothing. Ardia marks the
+  switch it adds with `--ardia-added-no-startup-window`. `ProcessCmdLineImpl` (`chromium-linux-open-urls.patch`) drops
+  the marked switch for a launch that names a web app (`ChromiumOpensWebApp`: a nonempty `--app-id`, or an `--app` URL
+  accepted by Chromium's app URL policy), unless the instance or the launch is hidden. An installed app's desktop
+  entry opens the app whether Ardia is already running or starts with the launch. Chromium can replay the marked
+  command line on restart to reopen the app. For web app launches, Chromium keeps an explicit
+  `--no-startup-window` without the marker. Wrappers that reuse Chromium's arguments must remove
+  `--ardia-added-no-startup-window` when requesting explicit suppression.
+
+  A bare launch forwarded to a running app-library instance takes a separate path. `TakeLinuxLaunchUrls`
+  ignores `--no-startup-window` with or without the marker when checking for a shell window request.
+  If `ShellOpensWindowFor` accepts the launch, the app host emits the `openWindow` bridge event. The app brings
+  back the last window it kept
   when no main window is open, or opens a new one when one is. A hidden (`ARDIA_BACKGROUND`) instance keeps Chromium's
   path.
 - **The last window.** Linux has no Dock to bring a windowless Ardia back from, so when the last GPUI window closes

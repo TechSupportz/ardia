@@ -9,8 +9,8 @@ still need more cores, Xcode 27 or a sticky disk.
 | Label | Machine | Used for |
 | - | - | - |
 | `ubuntu-24.04-arm` | Native arm64 | reserved for lightweight native ARM64 checks |
-| `ubuntu-24.04` | 4 vCPU, 16 GB | the Land gate, vouch, CLA, stale, the PR shepherd, caches, every `gate`, `changes`, `plan`, `identity`, `coverage`, `tables` and verdict job, `checks.yml`, conventions, deploys, symbolication, the engine bots, `rust.yml`'s Linux jobs, `mobile-core.yml` `rust` and `android` (with `mobile-ci` fast profile and `prebuilt` cache), `gpui.yml`'s `GPUI Linux shards` check, the `linux.yml` and `windows.yml` GPUI jobs of a pull request that skips the package build, the Android app and lab APK, Linux engine fixtures, the Windows source pack, the release's `preflight`, `checks`, `linux-sign`, `linux-rpm-sign`, `windows-sign`, `publish` and `aur`, the iPhone release's App Store Connect jobs, `scripts/agent/run --runner ubuntu` |
-| `macos-26` | M1, 3 vCPU, 7 GB | `core-rs (macos-latest)`, `ios.yml` `packages`, `release.yml` `sign-package` and `intel-sign-package` (signing, notarization, packaging, symbols and Sparkle deltas), `checks-macos` (when `packages/sync` or `packages/core-rs` changed since `main`'s `Checks`; otherwise free `ubuntu-24.04`), `scripts/agent/run` on CI (its default `macos` runner) |
+| `ubuntu-24.04` | 4 vCPU, 16 GB | the Land gate, vouch, CLA, stale, the PR shepherd, caches, every `gate`, `changes`, `plan`, `identity`, `coverage`, `tables` and verdict job, `checks.yml`, conventions, deploys, symbolication, the engine bots, `rust.yml`'s Linux jobs, `mobile-core.yml` `rust` and `android` (with `mobile-ci` fast profile and `prebuilt` cache), `gpui.yml`'s `GPUI Linux shards` check, the `linux.yml` and `windows.yml` GPUI jobs of a pull request that skips the package build, the Android app and lab APK, Linux engine fixtures, the Windows source pack, the release's `preflight`, `checks`, `checks-macos`, `linux-sign`, `linux-rpm-sign`, `windows-sign`, `publish` and `aur`, the iPhone release's App Store Connect jobs, `scripts/agent/run --runner ubuntu` |
+| `macos-26` | M1, 3 vCPU, 7 GB | `core-rs (macos-latest)`, `release.yml` `sign-package` (signing, notarization, packaging and symbols) and `intel-sign-package` (signing, notarization, packaging, symbols and Intel Sparkle deltas), `macos-tests` (sync and four root shards when release preflight needs fresh coverage), `scripts/agent/run` on CI (its default `macos` runner) |
 | `windows-latest` | 4 vCPU, 16 GB | `gpui.yml` `windows` shards (unpacks and executes the `windows-build` archive via an NTFS junction at the build root), `core-rs (windows-latest)`, `scripts/agent/run --runner windows` |
 | `windows-11-arm` | 4 vCPU, 16 GB | the native Windows Arm64 installer verification (`windows.yml` `gpui-arm64`, downloading the cross-built installer from `gpui-arm64-build`), `scripts/agent/run --runner windows-arm` |
 
@@ -48,7 +48,7 @@ runners with fewer than 6 cores `gpui-tests.py` builds the test binaries before 
 | `blacksmith-2vcpu-ubuntu-2404` | `engine-ci.yml` `keepalive` (Mon/Thu sticky-disk mount without repo checkout) |
 | `blacksmith-8vcpu-windows-2025` | `gpui.yml` `windows-build` (compiles Windows GPUI test binaries once for free `windows-latest` shards), `windows.yml` `gpui-x64-build` (build-only; smoke/packaging/install verification runs on free `windows-latest`), and `windows.yml` `gpui-arm64-build` (cross-compiles `aarch64-pc-windows-msvc` before `gpui-arm64` runs native verification on `windows-11-arm`) |
 | `blacksmith-12vcpu-macos-27` | `gpui.yml` `macos` (gated on PRs to macOS-native/gpui/workspace diffs or `land`/`full-ci`), `ios-release.yml` `release` (App Store Connect polling runs on free `ubuntu-24.04`), `engine-ci.yml` `pr-mac` and `main-mac`, `engine-seed-mac.yml` `chunk`, `engine-series-base.yml` `pack-mac`, `release.yml` `build` and `intel-build` (compile and hand off unsigned archives with dSYMs) |
-| `blacksmith-6vcpu-macos-27` | `mobile-core.yml` `xcframework` (Simulator-only `mobile-ci` + Debug Xcode CAS), `gpui.yml` `bundle` (PR/tag DMG only; skipped on `main` pushes), `ios.yml` `app` (`packages` runs on free `macos-26`), `release.yml` `intel-launch` (Rosetta 2 launch check: on free `macos-26` the `x86_64` app hung past 180 s with an empty `app.out.log` and an orphaned `Ardia` process, #10622) |
+| `blacksmith-6vcpu-macos-27` | `mobile-core.yml` `xcframework` (Simulator-only `mobile-ci` + Debug Xcode CAS), `gpui.yml` `bundle` (PR/tag DMG only; skipped on `main` pushes), `release.yml` `appcast-deltas` (arm64 Sparkle deltas and feed generation run alongside smoke and invariant checks after serial `BinaryDelta` on `macos-26` delayed both by 18–30 min, #11803), `release.yml` `intel-launch` (Rosetta 2 launch check: on free `macos-26` the `x86_64` app hung past 180 s with an empty `app.out.log` and an orphaned `Ardia` process, #10622) |
 
 The GPUI Linux jobs moved back to Blacksmith for pull request wall-clock time (#8732). On `ubuntu-24.04` the two
 `GPUI Linux (x64)` shards each compiled every test binary (6m 47s apiece) and `GPUI lint (Linux)` took 10.3 minutes
@@ -101,20 +101,23 @@ execution environment.
   files hash>`, restoring the newest one when the hash changes. Only pushes to `main` save it.
 - `core-rs` keeps its Cargo registry and `target` in the Actions cache, keyed by the toolchain and lockfiles.
 - The GPUI jobs keep their Cargo registry and `target` through `.github/actions/rust-env` and `rust-cache-save`, keyed
-  `<prefix>-rust-<toolchain>-{main-<lockfiles hash>-<UTC day or commit> | pr-<N>-<lockfiles hash>}`. A run restores
+  `<prefix>-rust-<toolchain>-{main-<lockfiles hash>-<UTC day or source tree> | pr-<N>-<lockfiles hash>}`. A run restores
   main's cache of its own lockfile first and then main's newest cache of the same toolchain (`<prefix>-rust-<toolchain>-main-`,
   never a pull request's), so a `Cargo.lock` bump rebuilds only the crates it changed. `rust-env` picks the save policy
   from `RUNNER_ENVIRONMENT`. Blacksmith runners (Linux, macOS and Windows x64) don't report `github-hosted`, so they save on every
-  `main` push (keyed by commit) and on pull requests that change the lockfile. Blacksmith's Linux and Windows runners keep those in
+  new `main` source tree and on pull requests that change the lockfile. Blacksmith's Linux and Windows runners keep those in
   Blacksmith's own cache, and its macOS runners keep them in GitHub's repository cache (30 GB since December 2026).
   GitHub-hosted runners (`windows-11-arm`, `core-rs`) share that cache, so there pull requests only restore, and `main` saves one cache per UTC day and
   lockfile (keyed by day, so concurrent `main` runs race for one entry and the loser skips). The Windows GPUI
   tests compile once in `GPUI Windows (x64) build` on `blacksmith-8vcpu-windows-2025`, which alone restores and saves that cache; its shards unpack the build's archive on free `windows-latest`. The `Caches` workflow keeps only `main`'s newest copy of each, one prefix per architecture
   (`--main-only` and `--newest-only` in `caches.yml`, checked by `scripts/ci/prune-caches.test.mjs`), and deletes the
-  GPUI Linux prefixes outright (`--drop-prefix`), since only Blacksmith saves those now. A full GitHub cache budget turns
-  every save read-only ("Cache reservation failed: You have reached your configured budget"), which is why the
-  `rust-toolchain-v1-Windows-X64` entry never saved; the Linux caches leaving it is what frees that room. The job log's
-  `Cargo cache:` line says what was restored and why the run saves or not.
+  GPUI Linux prefixes outright (`--drop-prefix`), since only Blacksmith saves those now.
+  Paid Windows GPUI test and packaging builds set `cache_toolchain: "false"` so retried rustup runs alongside the
+  Cargo restore. Keep the ARM64 target on the cross-build. The job log's `Cargo cache:` line explains the save decision.
+- On warm focused macOS builds, `attached_macos` overlaps nextest, nonactivating WebKit and headless harnesses.
+  Keep tests that can take focus or show foreground windows in the serial group after the attached harness joins.
+  On cache saves, use Cargo's active artifacts and fingerprints to identify orphan binaries. A focused run omits
+  other valid test binaries, and build-script output directories can contain generated files named like compiler scratch.
 - `scripts/agent/run` on CI restores the Cargo cache the GPUI workflow saved on `main` for the same runner. On
   `ubuntu-24.04` the GPUI Linux job's cache now lives in Blacksmith's cache, out of its reach, so that run builds from
   scratch like it already relinked everything (the GPUI job's linker flag is part of every crate's fingerprint). The

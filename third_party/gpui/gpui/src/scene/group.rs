@@ -825,6 +825,7 @@ impl Scene {
             }
         }
         flat.finish();
+        flat.copy_platform_state_from(self);
         flat
     }
 

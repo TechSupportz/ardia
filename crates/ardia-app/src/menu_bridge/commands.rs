@@ -120,6 +120,14 @@ impl AppCoordinator {
                 ran
             }
             BridgeCommand::About => self.show_about(),
+            BridgeCommand::RestartArdia => {
+                if self.bridge.lock().relaunch.is_none() {
+                    return Err("Ardia can't restart this launch".to_owned());
+                }
+                ardia_telemetry::counts::count("page_launch_failed_restarts_chosen");
+                self.request_quit_to_relaunch();
+                ran
+            }
             BridgeCommand::App(Command::MinimizeAll) => {
                 self.arrange_windows(ShellEffect::MinimizeAll)
             }
@@ -149,7 +157,7 @@ impl AppCoordinator {
                     Some(section) => {
                         let destination =
                             ardia_ui::settings::SettingsDestination::from_section(section, profile);
-                        self.effect(ShellEffect::OpenSettings(destination));
+                        self.effect(ShellEffect::open_settings(destination));
                     }
                     None => self.effect(ShellEffect::OpenUtility(UtilityWindowKind::Settings)),
                 }

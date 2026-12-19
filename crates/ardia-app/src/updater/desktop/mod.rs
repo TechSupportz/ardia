@@ -11,7 +11,7 @@ use super::{
     SwitchEvent, current_channel, display_version, note_later, notify_updates, set_pending,
     settle_now,
 };
-use crate::coordinator::{AppCoordinator, CoordinatorConfig};
+use crate::coordinator::AppCoordinator;
 use crate::net::Transport;
 pub(crate) use crate::updater_progress::later_on;
 use crate::updater_progress::{
@@ -20,10 +20,10 @@ use crate::updater_progress::{
 };
 use crate::windows_updates::{Failure, Prefs};
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(windows)]
-mod windows;
+#[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(not(windows), path = "linux.rs")]
+mod driver;
 
 const AUTOMATIC_CHECKS_KEY: &str = "SUEnableAutomaticChecks";
 const AUTOMATIC_DOWNLOADS_KEY: &str = "SUAutomaticallyUpdate";
@@ -46,10 +46,6 @@ pub(crate) trait DesktopUpdateDriver: 'static {
 
     const AUTOMATIC_DOWNLOADS_PREF: &'static str;
     const LABELS: DesktopLabels;
-
-    fn names_data_dir(config: &CoordinatorConfig) -> bool {
-        config.scratch || config.data_dir_from_env
-    }
 
     fn available() -> bool;
 
@@ -140,6 +136,8 @@ pub(crate) struct Attached {
     pub(crate) named_data_dir: bool,
     #[allow(dead_code)]
     pub(crate) background: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) relaunch_flags: crate::relaunch::RelaunchFlags,
 }
 
 thread_local! {
@@ -147,7 +145,7 @@ thread_local! {
     static PREFS: RefCell<Option<Prefs>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn attach_with<D: DesktopUpdateDriver>(coordinator: &Arc<AppCoordinator>) {
+fn attach_desktop(coordinator: &Arc<AppCoordinator>) {
     let config = coordinator.config();
     let data_dir = config.data_dir.clone();
     PREFS.with(|prefs| {
@@ -160,8 +158,10 @@ pub(crate) fn attach_with<D: DesktopUpdateDriver>(coordinator: &Arc<AppCoordinat
             coordinator: coordinator.weak(),
             data_dir,
             scratch: config.scratch,
-            named_data_dir: D::names_data_dir(config),
+            named_data_dir: crate::relaunch::names_data_dir(config),
             background: config.background,
+            #[cfg(target_os = "linux")]
+            relaunch_flags: config.relaunch_flags.clone(),
         })
     });
 }
@@ -180,6 +180,8 @@ pub(super) fn set_attached_for_test(data_dir: Option<PathBuf>) {
             scratch: false,
             named_data_dir: false,
             background: false,
+            #[cfg(target_os = "linux")]
+            relaunch_flags: Default::default(),
         })
     });
 }
@@ -541,15 +543,13 @@ mod active {
 
     use ardia_ui::host::UpdateChannel;
 
-    #[cfg(target_os = "linux")]
-    use super::linux::LinuxDriver as ActiveDriver;
-    #[cfg(windows)]
-    use super::windows::WindowsDriver as ActiveDriver;
-
+    use super::driver::ActiveDriver;
     use crate::coordinator::AppCoordinator;
 
     pub(crate) type Sparkle = super::DesktopSparkle<ActiveDriver>;
 
+    pub const STARTS_ON_LAUNCH: bool = true;
+    pub(crate) fn prepare_install() {}
     pub fn reject_prewarm() {}
     pub fn stop_prewarm() {}
     pub fn can_offer_restart(_backend: Option<&Sparkle>) -> bool {
@@ -557,7 +557,7 @@ mod active {
     }
 
     pub fn attach(coordinator: &Arc<AppCoordinator>) {
-        super::attach_with::<ActiveDriver>(coordinator);
+        super::attach_desktop(coordinator);
     }
 
     pub fn held_update_dropped() {
@@ -586,10 +586,10 @@ mod active {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-pub(crate) use active::*;
+pub use active::*;
 
 #[cfg(all(test, windows))]
-pub(crate) use windows::{INSTALL_FAILED_KEY, attach_for_test, deliver, held_for_quit};
+pub(crate) use driver::{INSTALL_FAILED_KEY, attach_for_test, deliver, held_for_quit};
 
 #[cfg(test)]
 mod tests {
@@ -600,6 +600,7 @@ mod tests {
 
     use super::super as updater;
     use super::*;
+    use crate::coordinator::CoordinatorConfig;
     use crate::updater::SwitchCheck;
 
     const FAKE_INSTALL_FAILED_KEY: &str = "ACUpdateInstallFailedBuild";
@@ -1196,7 +1197,7 @@ mod tests {
         );
 
         let coordinator = test_coordinator(data.path().to_path_buf());
-        attach_with::<FakeLinuxDriver>(&coordinator);
+        attach_desktop(&coordinator);
         assert!(with_attached(|a| a.scratch && a.named_data_dir && a.background).unwrap());
         assert!(DesktopSparkle::<FakeLinuxDriver>::available());
         assert_eq!(
