@@ -1,4 +1,5 @@
 use super::{ChromeLayout, Rect};
+use crate::content::web_slot::SlotCorners;
 use ardia_theme::layout::PageFrame;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,12 +46,48 @@ impl PageCorners {
 }
 
 impl ChromeLayout {
+    pub fn page_shape(&self) -> SlotCorners {
+        let radius = self.frame.radius;
+        let top = if self.toolbar > 0.0 { 0.0 } else { radius };
+        SlotCorners::new(top, radius)
+    }
+
+    pub fn window_pane_shape(&self, pane: Rect) -> SlotCorners {
+        let page = self.page();
+        let within_page = Rect::new(pane.x - page.x, pane.y - page.y, pane.w, pane.h);
+        self.page_shape()
+            .within(self.pane_corners(within_page, [page.w, page.h]))
+    }
+
     pub fn pane_corners(&self, pane: Rect, area: [f32; 2]) -> gpui::Corners<f32> {
         if self.frame.edge_to_edge() {
             outer_corners(pane, area, self.frame.radius)
         } else {
             gpui::Corners::all(self.frame.radius)
         }
+    }
+
+    pub fn split_pane_corners(
+        &self,
+        pane: Rect,
+        area: [f32; 2],
+        toolbar: f32,
+    ) -> gpui::Corners<f32> {
+        let corners = self.pane_corners(pane, area);
+        let under_toolbar = pane.y <= 0.5 && toolbar > 0.0;
+        if under_toolbar {
+            gpui::Corners {
+                top_left: 0.0,
+                top_right: 0.0,
+                ..corners
+            }
+        } else {
+            corners
+        }
+    }
+
+    pub fn round_corners<E: gpui::Styled>(&self, element: E, corners: gpui::Corners<f32>) -> E {
+        self.page_corner_curve(SlotCorners(corners).round(element))
     }
 
     pub fn page_corner_curve<E: gpui::Styled>(&self, element: E) -> E {

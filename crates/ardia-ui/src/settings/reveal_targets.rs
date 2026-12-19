@@ -36,7 +36,7 @@ pub fn enabler(when: When, settings: &Settings, system: &System) -> Option<&'sta
         When::SidebarAddress if top => "tabs.layout",
         When::ToolbarAddress if !minimalism => "appearance.addressBar",
         When::CentredCommandBar if !minimalism => "appearance.commandBarPlacement",
-        When::Framed if !minimalism => "appearance.pageFrame",
+        When::Framed | When::Frameless if !minimalism => "appearance.pageFrame",
         When::NewTabPage if settings.new_tab_opens != NewTabOpens::Page => "tabs.newTabOpens",
         When::NewTabCommandBar if settings.new_tab_opens() != NewTabOpens::CommandBar => {
             "appearance.newTabOpens"
@@ -55,6 +55,7 @@ pub fn enabler(when: When, settings: &Settings, system: &System) -> Option<&'sta
         | When::ToolbarAddress
         | When::CentredCommandBar
         | When::Framed
+        | When::Frameless
         | When::NewTabPage => "appearance.minimalismMode",
         When::NeverCleansUp => "tabs.cleanUp",
         When::SharedDownloads | When::SeparateDownloads => "general.separateDownloadFolders",
@@ -95,7 +96,15 @@ mod tests {
             enabler(When::Framed, &settings, &system),
             Some("appearance.minimalismMode")
         );
+        assert_eq!(
+            enabler(When::Frameless, &settings, &system),
+            Some("appearance.minimalismMode")
+        );
         settings.minimalism_mode = false;
+        assert_eq!(
+            enabler(When::Frameless, &settings, &system),
+            Some("appearance.pageFrame")
+        );
         assert_eq!(
             enabler(When::Framed, &settings, &system),
             Some("appearance.pageFrame")
