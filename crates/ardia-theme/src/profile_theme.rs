@@ -1336,15 +1336,6 @@ impl Theme {
         }
     }
 
-    pub fn shows_saved_theme(&self) -> bool {
-        match (&self.custom, self.family.preset()) {
-            (Some(custom), Some(color)) => {
-                !Arc::ptr_eq(custom, crate::preset_look::preset_look(color))
-            }
-            (custom, _) => custom.is_some(),
-        }
-    }
-
     pub fn dark(&self) -> bool {
         self.roles.dark
     }

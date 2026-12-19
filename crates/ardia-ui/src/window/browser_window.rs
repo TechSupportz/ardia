@@ -68,6 +68,7 @@ mod overlay_catcher;
 mod overlay_claims;
 #[cfg(test)]
 mod quiet_bar_tests;
+mod rename_style;
 mod store_draw;
 mod switch_redraw;
 
@@ -763,46 +764,12 @@ impl BrowserWindowView {
         self.sync_rename_style(cx);
     }
 
-    fn sync_rename_style(&mut self, cx: &mut Context<Self>) {
-        if let Some(target) = &self.ui.rename {
-            let style = self.rename_style(target);
-            self.rename_input
-                .update(cx, |input, cx| input.set_style(style, cx));
-        }
-    }
-
     fn find_style(&self) -> InputStyle {
         InputStyle::command(
             &self.look,
             FieldSurface::PopoverField,
             crate::content::find_bar::find_font(),
         )
-    }
-
-    fn rename_style(&self, target: &RenameTarget) -> InputStyle {
-        let on_window_surface = matches!(target, RenameTarget::Tab(tab)
-            if self.state.effective_layout(self.window_id.as_str()) == EffectiveLayout::TopStrip
-                && self.state.active_tab(self.window_id.as_str()).is_some_and(|active| &active.id == tab));
-        let look = if on_window_surface {
-            &self.look
-        } else {
-            self.look.ink()
-        };
-        let size = look.points(crate::primitives::tokens::type_size::body());
-        let mut style = InputStyle::command(look, FieldSurface::Field, size);
-        let on_selected_row = !on_window_surface
-            && matches!(target, RenameTarget::Tab(tab)
-                if self.state.active_tab(self.window_id.as_str()).is_some_and(|active| &active.id == tab))
-            && !self.state.minimalism_in(self.window_id.as_str());
-        style.text = if on_selected_row {
-            look.p.text_selected
-        } else {
-            look.p.text
-        };
-        if on_selected_row {
-            style.caret = look.p.text_selected;
-        }
-        style
     }
 
     pub(crate) fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {

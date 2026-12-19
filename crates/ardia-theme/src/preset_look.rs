@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::color::RgbaColor;
 use crate::profile_theme::{
-    ProfileTheme, ThemeColor, ThemeLook, ThemeMode, ThemeStop, ThemeTexture, pad_position,
+    ProfileTheme, Theme, ThemeColor, ThemeLook, ThemeMode, ThemeStop, ThemeTexture, pad_position,
 };
 use crate::tokens::ProfileColor;
 
@@ -64,6 +64,15 @@ pub fn preset_look(color: ProfileColor) -> &'static Arc<ProfileTheme> {
         .position(|c| *c == color)
         .unwrap_or_default();
     &looks[index]
+}
+
+impl Theme {
+    pub fn shows_saved_theme(&self) -> bool {
+        match (&self.custom, self.family.preset()) {
+            (Some(custom), Some(color)) => !Arc::ptr_eq(custom, preset_look(color)),
+            (custom, _) => custom.is_some(),
+        }
+    }
 }
 
 fn near(a: f64, b: f64, within: f64) -> bool {
