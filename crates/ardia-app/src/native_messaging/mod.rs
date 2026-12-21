@@ -5,16 +5,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
-#[cfg(any(target_os = "linux", test))]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg_attr(target_os = "linux", path = "linux/platform.rs")]
-mod platform;
-mod stamp;
 mod system;
 
-pub use platform::*;
+pub use crate::platform::native_messaging::*;
 use stamp::{TargetFingerprint, observe_target};
 pub use system::{
     CHROME_SYSTEM_DIR, KnownHost, Places, SYSTEM_REGISTERED, built_in_manifest, known_hosts,
@@ -124,7 +117,7 @@ fn read_capped_file(file: std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
     Ok((bytes.len() as u64 <= MAX_MANIFEST_BYTES).then_some(bytes))
 }
 
-fn read_capped_with(path: &Path, follow: bool) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_capped_with(path: &Path, follow: bool) -> std::io::Result<Option<Vec<u8>>> {
     let Some((file, _)) = open_capped(path, follow)? else {
         return Ok(None);
     };
@@ -302,7 +295,7 @@ fn still_ours(path: &Path, recorded: Option<&BTreeSet<String>>, legacy: bool) ->
     }
 }
 
-fn sync_manifests(
+pub(crate) fn sync_manifests(
     user_data_dir: &Path,
     hosts: BTreeMap<String, Vec<u8>>,
     unusable: usize,
@@ -410,7 +403,7 @@ fn sync_manifests(
     }
 }
 
-fn probe(dir: &Path, hosts: &BTreeMap<String, Vec<u8>>, unusable: usize) -> Probe {
+pub(crate) fn probe(dir: &Path, hosts: &BTreeMap<String, Vec<u8>>, unusable: usize) -> Probe {
     let managed = read_managed(dir);
     let mut probe = Probe {
         found: hosts.len(),
@@ -430,7 +423,7 @@ fn probe(dir: &Path, hosts: &BTreeMap<String, Vec<u8>>, unusable: usize) -> Prob
     probe
 }
 
-static LAUNCH_PROBE: Mutex<Option<Probe>> = Mutex::new(None);
+pub(crate) static LAUNCH_PROBE: Mutex<Option<Probe>> = Mutex::new(None);
 
 pub fn launch_props() -> Map<String, Value> {
     LAUNCH_PROBE
@@ -438,6 +431,3 @@ pub fn launch_props() -> Map<String, Value> {
         .map(|probe| probe.props())
         .unwrap_or_default()
 }
-
-#[cfg(test)]
-mod tests;

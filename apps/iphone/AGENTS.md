@@ -204,6 +204,10 @@ UI
   once. If the API is missing or WebKit declines, the in-app player stays visible. Returning to the tab or leaving
   the allowed scope cancels only that request in its original frame. Only manual pop-out can use the older
   `webkitSetPresentationMode` API because it gives no way to identify a late response.
+- Page Zoom sets WebKit's view scale (`WKWebView.pageScale` in `ArdiaWeb/Host`, KVC `viewScale`, as Firefox and Brave
+  for iOS do), not public `pageZoom`. On iOS `pageZoom` shrinks the page inside the width it already laid out, so
+  zooming out leaves a blank strip on the right (#10426). The view scale lays the page out again at the new width.
+  It is WebKit SPI, guarded by `responds(to:)` with a fallback to `pageZoom`.
 - Leaving Ardia floats only a video playing full screen (video or element full screen). WebKit does that itself: its
   AVKit player exists only in full screen or full-screen standby, and it always lets AVKit start Picture in Picture on
   entering the background. An inline video has no such player, and asking it to float from the resign-active or
@@ -259,6 +263,9 @@ always the replacement identity.
   dictionaries, export options and `release-ios` arguments match Expo's. Change the contract only with the owner's
   agreement: a changed bundle id, app group, scheme, icon name or widget kind strands existing users' data, links,
   icons or placed widgets.
+- `spec/feature-matrix.json` and `scripts/parity-check.mjs` (Conventions CI) track Desktop ↔ iPhone ↔ Android feature,
+  setting, and command parity. When adding or wiring a mobile setting or capability through `crates/ardia-mobile`,
+  update its status in `spec/feature-matrix.json` and run `node scripts/parity-check.mjs`.
 - `scripts/release-ios <build> [--version] [--unsigned | --no-upload | --development [--lab]] [--no-default-browser]`
   takes the Expo script's arguments and runs its checks, plus the identity in every bundle, extension points,
   background tasks, alternate icons, privacy manifests, per-extension dSYMs and the app group in every signature. It

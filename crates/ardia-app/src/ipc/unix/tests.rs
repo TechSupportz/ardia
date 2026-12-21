@@ -126,8 +126,7 @@ fn a_write_to_a_program_that_stopped_reading_ends_when_its_approval_runs_out() {
     assert!(rest.len() < 4 << 20);
 }
 
-#[cfg(target_os = "macos")]
-fn add_acl(path: &Path, entry: &str) {
+pub(crate) fn add_acl(path: &Path, entry: &str) {
     let added = std::process::Command::new("/bin/chmod")
         .arg("+a")
         .arg(entry)
@@ -137,44 +136,11 @@ fn add_acl(path: &Path, entry: &str) {
     assert!(added.success(), "chmod +a {entry}");
 }
 
-fn private_folder(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+pub(crate) fn private_folder(dir: &tempfile::TempDir, name: &str) -> PathBuf {
     let folder = std::fs::canonicalize(dir.path()).expect("real").join(name);
     std::fs::create_dir(&folder).expect("folder");
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).expect("private");
     folder
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn an_access_list_that_lets_someone_else_in_is_refused_like_the_old_app() {
-    let dir = tempfile::tempdir().expect("dir");
-    let folder = private_folder(&dir, "data");
-    assert_eq!(folder_problem(&folder), None);
-    add_acl(&folder, "everyone deny delete");
-    assert_eq!(folder_problem(&folder), None, "a deny-only list is fine");
-    add_acl(&folder, "everyone allow list");
-    assert!(
-        folder_problem(&folder).is_some_and(|p| p.contains("access list")),
-        "{:?}",
-        folder_problem(&folder)
-    );
-    let holder = private_folder(&dir, "holder");
-    let inner = holder.join("inner");
-    std::fs::create_dir(&inner).expect("inner");
-    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).expect("private");
-    assert_eq!(ancestor_problem(&inner), None);
-    add_acl(&holder, "everyone allow list");
-    assert_eq!(
-        ancestor_problem(&inner),
-        None,
-        "reading a parent changes nothing"
-    );
-    add_acl(&holder, "everyone allow delete_child");
-    assert!(
-        ancestor_problem(&inner).is_some_and(|p| p.contains("access list")),
-        "{:?}",
-        ancestor_problem(&inner)
-    );
 }
 
 #[test]
@@ -199,8 +165,9 @@ fn one_server_holds_the_socket_lock_until_it_stops() {
     );
     drop(first);
     std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).expect("loosened");
-    #[cfg(target_os = "macos")]
-    add_acl(&lock, "everyone allow read");
+    if ardia_platform::OsKind::current().is_mac() {
+        add_acl(&lock, "everyone allow read");
+    }
     let again = claim(&socket).expect("the lock is free once the first stops");
     assert_eq!(
         std::fs::symlink_metadata(&lock).expect("lock").mode() & 0o7777,
@@ -228,8 +195,10 @@ fn stale_unreadable_owned_lock_recovers_and_healthy_detects_missing_socket() {
     let socket = folder.join("ArdiaControl.sock");
     let lock = lock_path(&socket);
     std::fs::write(&lock, b"").expect("lock");
-    #[cfg(target_os = "macos")]
-    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).expect("unreadable");
+    if ardia_platform::OsKind::current().is_mac() {
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000))
+            .expect("unreadable");
+    }
     let store = Arc::new(crate::test_fixtures::fresh_store(
         ardia_state::ids::IdGen::with_launch("ipc-stale-lock"),
     ));

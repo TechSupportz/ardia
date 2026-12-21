@@ -23,18 +23,6 @@ use super::store::{Durable, RealFs};
 use super::vault::{PlainFolders, Ubiquity, Vault};
 use super::{SYNC_FOLDERS_UNSUPPORTED, SyncEngine, SyncPlatformPolicy, TurnOnError};
 
-#[cfg(target_os = "linux")]
-#[test]
-fn device_name_uses_the_linux_hostname() {
-    let hostname = fs::read("/proc/sys/kernel/hostname").unwrap();
-    let expected = std::str::from_utf8(&hostname)
-        .ok()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or("This Computer");
-    assert_eq!(super::device_name(), expected);
-}
-
 pub(super) struct Mac {
     pub(super) engine: Arc<SyncEngine>,
     pub(super) store: Arc<BrowserStore>,
@@ -1430,20 +1418,23 @@ fn windows_and_linux_os_version_helpers_format_cleanly() {
         );
     }
     assert_eq!(
-        super::host::parse_linux_os_release(
+        super::host::os_release::parse_linux_os_release(
             "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n"
         ),
         Some("Linux (Ubuntu 24.04.1 LTS)".to_owned())
     );
     assert_eq!(
-        super::host::format_linux_os_label("Linux Mint 22"),
+        super::host::os_release::format_linux_os_label("Linux Mint 22"),
         "Linux Mint 22"
     );
     assert_eq!(
-        super::host::parse_linux_os_release("NAME=Arch Linux\n"),
+        super::host::os_release::parse_linux_os_release("NAME=Arch Linux\n"),
         Some("Linux (Arch Linux)".to_owned())
     );
-    assert_eq!(super::host::parse_linux_os_release("ID=custom\n"), None);
+    assert_eq!(
+        super::host::os_release::parse_linux_os_release("ID=custom\n"),
+        None
+    );
 }
 
 #[test]

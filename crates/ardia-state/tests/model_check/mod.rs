@@ -2,7 +2,9 @@
 mod bounded;
 
 mod bookmarks;
+mod desktop;
 mod group_edits;
+mod lifecycle;
 mod panes;
 mod profiles;
 mod roundtrip;

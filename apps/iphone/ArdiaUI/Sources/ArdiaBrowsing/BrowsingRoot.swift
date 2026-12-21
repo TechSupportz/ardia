@@ -208,8 +208,12 @@ public struct BrowsingRoot: View {
       let slotTab = isCurrent ? tab : session.existingTab(core.id)
       ZStack {
         PageSlot(core: core, tab: slotTab, isCurrent: isCurrent, snapshots: session.snapshots, topInset: safeTop, bottomInset: bottomInset)
-        if #unavailable(iOS 26), let slotTab {
-          PageStatusBand(page: slotTab.state, height: safeTop)
+        if let slotTab {
+          if #unavailable(iOS 26) {
+            PageStatusBand(page: slotTab.state, height: safeTop)
+          } else if slotTab.state.isNightShadeActive {
+            PageStatusBand(page: slotTab.state, height: safeTop)
+          }
         }
         if isCurrent, let failure = tab.state.failure {
           PageFailureView(failure: failure, isRetrying: tab.state.isRetrying, retry: { tab.reload() }, visitAnyway: { tab.visitDespiteCertificate() })
@@ -395,15 +399,14 @@ public struct BrowsingRoot: View {
       openDeck: { openDeck(core: core, geometry: geometry) },
       newTab: {
         model.isIncognito = tab.isPrivate
-        model.selectTab(id: nil)
-        model.send(.openSearch(SearchSession(anchor: .startPlus, incognito: tab.isPrivate)))
+        model.send(.openSearch(SearchSession(anchor: .barPlus, incognito: tab.isPrivate)))
       },
       newIncognitoTab: {
         model.isIncognito = true
-        model.selectTab(id: nil)
-        model.send(.openSearch(SearchSession(anchor: .startPlus, incognito: true)))
+        model.send(.openSearch(SearchSession(anchor: .barPlus, incognito: true)))
       },
       editAddress: {
+        model.isIncognito = tab.isPrivate
         model.send(.openSearch(SearchSession(anchor: .address, query: tab.state.url?.absoluteString ?? "", incognito: tab.isPrivate)))
       },
       pageMenu: { model.send(.present(.pageMenu)) },

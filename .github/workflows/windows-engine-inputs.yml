@@ -21,6 +21,7 @@ on:
       - "apps/browser/assets/offline-game/**"
       - "apps/browser/assets/offline-game-pipeline/**"
       - ".github/workflows/windows-engine-inputs.yml"
+      - "tools/lint-rules/rules/desktop-host-reimplements-shared-op.yml"
   push:
     branches: [main]
     paths: *inputs
@@ -33,11 +34,18 @@ concurrency:
   group: windows-engine-inputs-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
+env:
+  GIT_CONFIG_COUNT: "2"
+  GIT_CONFIG_KEY_0: http.lowSpeedLimit
+  GIT_CONFIG_VALUE_0: "1000"
+  GIT_CONFIG_KEY_1: http.lowSpeedTime
+  GIT_CONFIG_VALUE_1: "30"
+
 jobs:
   gate:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -45,9 +53,11 @@ jobs:
       run: ${{ steps.vouch.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+          filter: blob:none
           sparse-checkout: .github
       - id: vouch
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
@@ -66,6 +76,7 @@ jobs:
       - name: Parallel checkout
         run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 6
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -73,12 +84,15 @@ jobs:
           sparse-checkout: |
             apps/browser/assets/offline-game
             apps/browser/assets/offline-game-pipeline
+            crates/ardia-engine/include
             crates/ardia-engine/src
             engine
             packages/ardiacore/ios
             packages/core-rs
             scripts/agent
+            scripts/lib
             scripts/windows/engine
+            tools/lint-rules/rules
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
@@ -124,6 +138,8 @@ jobs:
           }
           launch engine-key-js env TMPDIR=/dev/shm node --test --test-name-pattern="two-platform code" engine/engine-key.test.mjs
           launch check-inputs-test python3 scripts/windows/engine/check_inputs_test.py
+          launch api-v2-test python3 scripts/windows/engine/api_v2_test.py
+          launch desktop-parity-test python3 scripts/windows/engine/desktop_parity_test.py
           launch launch-memory-test bash -c 'cd engine/ardiacore-linux/tests && python3 -m unittest test_launch_switches.LaunchSwitchTests.test_desktop_memory_policy_matches_across_browser_launchers'
           launch prebuilt-test python3 scripts/windows/engine/prebuilt_test.py
           launch check-inputs python3 scripts/windows/engine/check_inputs.py

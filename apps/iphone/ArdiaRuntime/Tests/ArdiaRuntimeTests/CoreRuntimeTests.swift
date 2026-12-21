@@ -11,13 +11,35 @@ struct CoreRuntimeTests {
   func firstLaunch() async throws {
     let scratch = try Scratch()
     defer { scratch.remove() }
-    let (runtime, report) = await scratch.openRuntime()
-    #expect(report.phase == .open)
+    let runtime = CoreRuntime(rulesCacheFile: scratch.rulesCache)
+    var startup = runtime.events().makeAsyncIterator()
+    let report = await runtime.open(paths: scratch.paths)
+    try #require(report.phase == .open)
     #expect(report.legacy == .nothingToImport)
     #expect(runtime.tabsSnapshot().tabs.isEmpty)
+    #expect(await startup.next() == .resync)
+    #expect(await startup.next() == .outboxWaiting(count: 0))
     var events = runtime.events().makeAsyncIterator()
     #expect(await events.next() == .resync)
     await runtime.close()
+    #expect(await events.next() == nil)
+  }
+
+  @Test("Closing cancels the pending batch and prevents late events from scheduling another")
+  func closeCancelsFlush() async throws {
+    let scratch = try Scratch()
+    defer { scratch.remove() }
+    let runtime = CoreRuntime(flushDelay: .seconds(60), rulesCacheFile: scratch.rulesCache)
+    let report = await runtime.open(paths: scratch.paths)
+    try #require(report.phase == .open)
+    var events = runtime.events().makeAsyncIterator()
+    #expect(await events.next() == .resync)
+    runtime.receive(.outboxWaiting(count: 1))
+    let pending = try #require(runtime.pendingFlush)
+    await runtime.close()
+    #expect(pending.isCancelled)
+    runtime.receive(.outboxWaiting(count: 2))
+    #expect(runtime.pendingFlush == nil)
     #expect(await events.next() == nil)
   }
 
@@ -139,24 +161,28 @@ struct CoreRuntimeTests {
     let scratch = try Scratch()
     defer { scratch.remove() }
     let (runtime, _) = await scratch.openRuntime()
-    let omnibox = LiveOmnibox(runtime: runtime)
     let now = Date().unixMilliseconds
     let tabId = try #require(try runtime.apply(.open(url: "https://swift.org/", isPrivate: false, fromAnotherApp: false), nowMs: 1).selectedId)
     _ = try await runtime.commitNavigation(
       CoreNavigationCommit(
         tabId: tabId, navigationId: 1, url: "https://swift.org/", title: "Swift", faviconUrl: nil, transition: .typed, canGoBack: false,
         canGoForward: false, committedMs: now))
+    _ = try runtime.apply(.close(id: tabId), nowMs: now)
+    await runtime.close()
+    let (reopened, report) = await scratch.openRuntime()
+    try #require(report.phase == .open)
+    let omnibox = LiveOmnibox(runtime: reopened)
     #expect(omnibox.classify("swift.org") == .url("https://swift.org/") || omnibox.classify("swift.org").isURL)
     let options = OmniboxSuggestOptions(limit: 8, nowMs: now)
     let result = try await omnibox.suggest("swif", options: options)
-    #expect(result.items.contains { if case .page(_, let url, _, _, _) = $0 { url == "https://swift.org/" } else { false } })
+    #expect(result.items.contains { if case .page(_, let url, _, _, nil) = $0 { url == "https://swift.org/" } else { false } })
     #expect(omnibox.suggestWarm("swif", options: options) == result)
     let cancelled = Task {
       withUnsafeCurrentTask { $0?.cancel() }
       return try await omnibox.suggest("swift", options: OmniboxSuggestOptions(limit: 8, nowMs: 1))
     }
     await #expect(throws: ArdiaShell.CoreError.cancelled) { try await cancelled.value }
-    await runtime.close()
+    await reopened.close()
     #expect(omnibox.suggestWarm("swif", options: options) == nil)
   }
 
@@ -301,6 +327,53 @@ struct CoreRuntimeTests {
     #expect(runtime.tabsSnapshot() == CoreMapping.snapshot(client.tabs.snapshot()))
     #expect(runtime.cachedTabsSnapshot == client.tabs.snapshot())
 
+    await runtime.close()
+  }
+
+  @Test("The runtime returns consecutive navigation changes and stops at a revision without a change")
+  func recentTabsChanges() async throws {
+    let scratch = try Scratch()
+    defer { scratch.remove() }
+    let (runtime, _) = await scratch.openRuntime()
+    let opened = try runtime.apply(.open(url: "https://a.example/", isPrivate: false, fromAnotherApp: false), nowMs: 1)
+    let id = try #require(opened.selectedId)
+    var events = runtime.mobileEvents().makeAsyncIterator()
+    let first = try await runtime.commitNavigation(navigation(id, to: "https://a.example/one", at: 2))
+    let firstEvent = await tabsChange(at: first.revision, in: &events) ?? nil
+    let firstChange = try #require(firstEvent)
+    let second = try await runtime.commitNavigation(navigation(id, to: "https://a.example/two", at: 3))
+    let secondEvent = await tabsChange(at: second.revision, in: &events) ?? nil
+    let secondChange = try #require(secondEvent)
+    #expect(runtime.tabsChanges(after: opened.revision, through: second.revision) == [firstChange, secondChange])
+
+    let gap = try runtime.apply(.open(url: "https://b.example/", isPrivate: false, fromAnotherApp: false), nowMs: 4)
+    let missing = await tabsChange(at: gap.revision, in: &events)
+    #expect(missing == .some(nil))
+    let third = try await runtime.commitNavigation(navigation(id, to: "https://a.example/three", at: 5))
+    let thirdEvent = await tabsChange(at: third.revision, in: &events) ?? nil
+    let thirdChange = try #require(thirdEvent)
+    #expect(runtime.tabsChanges(after: second.revision, through: third.revision) == nil)
+    #expect(runtime.tabsChanges(after: gap.revision, through: third.revision) == [thirdChange])
+    await runtime.close()
+    #expect(runtime.tabsChanges(after: gap.revision, through: third.revision) == nil)
+  }
+
+  @Test("Typed changes that arrive out of order still chain by revision once both are in")
+  func outOfOrderTabsChanges() async throws {
+    let scratch = try Scratch()
+    defer { scratch.remove() }
+    let (runtime, _) = await scratch.openRuntime()
+    let base = runtime.tabsRevision
+    func change(_ revision: UInt64) -> TabsChange {
+      TabsChange(
+        revision: revision, opened: nil, reopenedIds: [], endedPageIds: [], selectedId: nil, upserted: [], removedIds: [],
+        clearArchived: false, archivedCount: 0, canReopen: false)
+    }
+    runtime.receive(.tabsChanged(revision: base + 2, change: change(base + 2)))
+    #expect(runtime.tabsChanges(after: base, through: base + 2) == nil)
+    #expect(runtime.tabsChanges(after: base + 1, through: base + 2) == [change(base + 2)])
+    runtime.receive(.tabsChanged(revision: base + 1, change: change(base + 1)))
+    #expect(runtime.tabsChanges(after: base, through: base + 2) == [change(base + 1), change(base + 2)])
     await runtime.close()
   }
 

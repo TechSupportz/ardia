@@ -43,7 +43,13 @@ use std::{
     sync::OnceLock,
 };
 
+mod first_responder;
 mod staging;
+
+use first_responder::{
+    FIRST_RESPONDER_REQUESTS, Responder, holder_of, input_target_for_focus, may_take_input,
+    reclaims_before_key_down,
+};
 
 pub(super) use staging::{cancel_pending, try_adopt};
 
@@ -130,7 +136,8 @@ pub(super) struct NativeViews {
     stacked: Vec<*const NSView>,
     promoted: Vec<NativeViewId>,
     stacked_above: Vec<*const NSView>,
-    last_material_order: Vec<(MaterialUnit, [f64; 4])>,
+    last_material_order: Rc<[(MaterialUnit, [f64; 4])]>,
+    cached_layout: std::cell::Cell<Option<Layout>>,
     remapped_target: Option<NativeViewId>,
     layer_drag_targets: Vec<(isize, NativeViewId)>,
     /// The color the window was last given behind its native views.
@@ -644,15 +651,19 @@ impl NativeViews {
         native_window: *mut AnyObject,
         gpui_view: *mut AnyObject,
     ) -> InputHolder {
-        if responder.is_null() || responder == native_window {
-            InputHolder::Window
+        holder_of(if responder.is_null() {
+            Responder::Nothing
+        } else if responder == native_window {
+            Responder::Window
         } else if responder == gpui_view {
-            InputHolder::GpuiView
+            Responder::GpuiView
         } else if let Some(id) = self.containing(responder) {
-            InputHolder::NativeView(id)
+            Responder::InsideNativeView(id)
+        } else if encloses_gpui_view(responder, gpui_view) {
+            Responder::EnclosingGpuiView
         } else {
-            InputHolder::Other
-        }
+            Responder::Unrelated
+        })
     }
 
     /// The attached view that contains `responder`, if it is a view inside one.
@@ -675,6 +686,16 @@ impl NativeViews {
                 inside.then_some(attached.id)
             })
         }
+    }
+}
+
+fn encloses_gpui_view(responder: *mut AnyObject, gpui_view: *mut AnyObject) -> bool {
+    if responder.is_null() || gpui_view.is_null() {
+        return false;
+    }
+    unsafe {
+        let is_view: bool = msg_send![responder, isKindOfClass: class!(NSView)];
+        is_view && msg_send![gpui_view, isDescendantOf: responder]
     }
 }
 
@@ -1044,9 +1065,95 @@ struct PlannedPlacement {
     warp: Option<(u64, gpui::LayerMesh, f64)>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct MaterialView {
+    id: NativeViewId,
+    order: DrawOrder,
+    visible: Bounds<ScaledPixels>,
+    covered: bool,
+}
+
+fn material_views(scene: &Scene) -> impl Iterator<Item = MaterialView> {
+    scene.attached_native_views().map(|view| {
+        let visible = view.bounds.intersect(&view.content_mask.bounds);
+        MaterialView {
+            id: view.id,
+            order: view.order,
+            visible,
+            covered: has_overlay_above(scene, view.order, visible),
+        }
+    })
+}
+
+struct Materials {
+    appearance: gpui::BackdropAppearance,
+    backdrop: bool,
+    glass: Vec<gpui::LiquidGlassRegion>,
+    effects: Vec<gpui::VisualEffectRegion>,
+    holes: Vec<(DrawOrder, Bounds<ScaledPixels>)>,
+    backings: Vec<(u64, Rgba, Bounds<ScaledPixels>)>,
+    views: Vec<MaterialView>,
+    attachments: Vec<(NativeViewId, [f64; 4], bool)>,
+}
+
+fn glass_backings(scene: &Scene) -> impl Iterator<Item = (u64, Rgba, Bounds<ScaledPixels>)> {
+    scene.liquid_glass_regions.iter().filter_map(|region| {
+        let (color, bounds) = scene.glass_backing(region)?;
+        Some((region.id, color, bounds))
+    })
+}
+
+impl Materials {
+    fn matches_scene(&self, scene: &Scene, appearance: gpui::BackdropAppearance) -> bool {
+        self.appearance == appearance
+            && self.glass == scene.liquid_glass_regions
+            && self.effects == scene.visual_effect_regions
+            && self.holes == scene.native_holes
+            && self.backings.iter().copied().eq(glass_backings(scene))
+            && self.views.iter().copied().eq(material_views(scene))
+    }
+
+    fn matches_views(
+        &self,
+        state: &MacWindowState,
+        scene: &Scene,
+        scale: f64,
+        frame: [f64; 4],
+    ) -> bool {
+        self.backdrop == state.backdrop.is_some()
+            && self.attachments.len() == state.native_views.views.len()
+            && self
+                .attachments
+                .iter()
+                .zip(&state.native_views.views)
+                .all(|(key, attached)| {
+                    if *key
+                        != (
+                            attached.id,
+                            attached.corner_radii,
+                            attached.is_in_container(),
+                        )
+                    {
+                        return false;
+                    }
+                    let placement = scene
+                        .attached_native_views()
+                        .find(|view| view.id == attached.id)
+                        .and_then(|view| Placement::new(view, scale, frame).map(|p| (view, p)));
+                    let background = placement.and_then(|(view, _)| {
+                        let color = Rgba::from(view.background);
+                        (color.a > 0.).then_some(color)
+                    });
+                    !attached.needs_placement(placement.map(|(_, p)| p))
+                        && attached.background == background
+                })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Layout {
-    material_order: std::cell::OnceCell<Vec<(MaterialUnit, [f64; 4])>>,
+    materials: Option<Materials>,
+    material_order: std::cell::OnceCell<Rc<[(MaterialUnit, [f64; 4])]>>,
     placements: Vec<PlannedPlacement>,
     shown: Vec<(DrawOrder, NativeViewId)>,
     shown_rects: Vec<(DrawOrder, NativeViewId, [f64; 4])>,
@@ -1069,7 +1176,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    fn material_order(&self) -> Vec<(MaterialUnit, [f64; 4])> {
+    fn material_order(&self) -> Rc<[(MaterialUnit, [f64; 4])]> {
         let mut entries = self
             .glass
             .order_entries()
@@ -1094,6 +1201,10 @@ impl Layout {
             .into_iter()
             .map(|(_, unit, rect)| (unit, rect))
             .collect()
+    }
+
+    fn forget_placement(&mut self, id: NativeViewId) {
+        self.placements.retain(|planned| planned.id != id);
     }
 
     pub(super) fn set_traffic_light(&mut self, request: Option<TrafficLightRequest>) {
@@ -1154,6 +1265,7 @@ impl Layout {
             {
                 return;
             }
+            self.materials = None;
             self.reuse_surfaces = false;
             self.idle = false;
         }
@@ -1301,6 +1413,7 @@ pub(super) fn plan_layout(
     places_every_view: bool,
     groups: &[gpui::CompositedGroup],
 ) -> Layout {
+    super::frame_drawable::prefetch(state, groups);
     let scale_factor = state.scale_factor() as f64;
     // SAFETY: The GPUI view is live for as long as the window state.
     let gpui_frame: NSRect = unsafe { msg_send![state.native_view.as_ptr(), frame] };
@@ -1310,7 +1423,38 @@ pub(super) fn plan_layout(
         gpui_frame.size.width,
         gpui_frame.size.height,
     ];
+    let has_groups = !groups.is_empty();
+    let reuse_surfaces = has_groups
+        && !places_every_view
+        && !state
+            .composited_groups
+            .surfaces
+            .changes(groups, scale_factor, gpui_frame);
+    let appearance = state.glass_appearance();
+    let cacheable = !places_every_view
+        && (reuse_surfaces || !has_groups && state.composited_groups.is_idle())
+        && (!state.native_views.views.is_empty()
+            || !scene.liquid_glass_regions.is_empty()
+            || !scene.visual_effect_regions.is_empty())
+        && scene.liquid_glass_regions.iter().all(|r| r.alpha >= 1.)
+        && scene.visual_effect_regions.iter().all(|r| r.alpha >= 1.)
+        && scene.attached_native_views().all(|view| view.opacity >= 1.);
+    if let Some(mut layout) = state.native_views.cached_layout.take()
+        && cacheable
+        && layout.scale_factor == scale_factor
+        && layout.gpui_frame == gpui_frame
+        && layout.materials.as_ref().is_some_and(|materials| {
+            materials.matches_scene(scene, appearance)
+                && materials.matches_views(state, scene, scale_factor, gpui_frame)
+        })
+    {
+        layout.has_groups = has_groups;
+        layout.reuse_surfaces = reuse_surfaces;
+        layout.composited.planned_after = state.composited_groups.preparations();
+        return layout;
+    }
     let underlay = Underlay::for_layout(scene, || state.unpainted_base());
+    let backings = underlay.glass_backings(&scene.liquid_glass_regions);
     let glass = GlassLayout::new(
         underlay
             .adjusted_glass()
@@ -1319,14 +1463,10 @@ pub(super) fn plan_layout(
         glass_occluders(scene),
         scale_factor,
         gpui_frame,
-        state.glass_appearance(),
+        appearance,
     )
     .with_holes(&scene.native_holes, scale_factor, gpui_frame)
-    .with_backings(
-        &underlay.glass_backings(&scene.liquid_glass_regions),
-        scale_factor,
-        gpui_frame,
-    )
+    .with_backings(&backings, scale_factor, gpui_frame)
     .join_pointers(scale_factor);
     let glass_idle = state
         .liquid_glass
@@ -1341,13 +1481,6 @@ pub(super) fn plan_layout(
         gpui_frame,
     )
     .with_holes(&scene.native_holes, scale_factor, gpui_frame);
-    let has_groups = !groups.is_empty();
-    let reuse_surfaces = has_groups
-        && !places_every_view
-        && !state
-            .composited_groups
-            .surfaces
-            .changes(groups, scale_factor, gpui_frame);
     let containers = CompositedLayout {
         planned_after: state.composited_groups.preparations(),
         ..Default::default()
@@ -1372,8 +1505,24 @@ pub(super) fn plan_layout(
             ..Layout::default()
         };
     }
+    let materials = cacheable.then(|| Materials {
+        appearance,
+        backdrop: state.backdrop.is_some(),
+        glass: scene.liquid_glass_regions.clone(),
+        effects: scene.visual_effect_regions.clone(),
+        holes: scene.native_holes.clone(),
+        backings,
+        views: material_views(scene).collect(),
+        attachments: state
+            .native_views
+            .views
+            .iter()
+            .map(|v| (v.id, v.corner_radii, v.is_in_container()))
+            .collect(),
+    });
     if state.native_views.views.is_empty() {
         return Layout {
+            materials,
             glass,
             effects,
             composited: containers,
@@ -1451,6 +1600,7 @@ pub(super) fn plan_layout(
         }
     }
     Layout {
+        materials,
         material_order: Default::default(),
         placements,
         shown,
@@ -1532,7 +1682,11 @@ pub(super) fn with_backdrop(
 
 fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layout) {
     with_backdrop(window_state, |backdrop, host, looks_key| {
-        backdrop.set_holes(host, std::mem::take(&mut layout.backdrop_holes), looks_key);
+        if layout.materials.is_none() || layout.backdrop_holes.is_empty() {
+            backdrop.set_holes(host, std::mem::take(&mut layout.backdrop_holes), looks_key);
+        } else if backdrop.holes_changed(&layout.backdrop_holes) {
+            backdrop.set_holes(host, layout.backdrop_holes.clone(), looks_key);
+        }
         backdrop.relayout(host.bounds().size, layout.scale_factor, looks_key);
     });
     if layout.idle {
@@ -1548,8 +1702,8 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
     let mut layout = layout;
     let material_order = layout
         .material_order
-        .take()
-        .unwrap_or_else(|| layout.material_order());
+        .get_or_init(|| layout.material_order())
+        .clone();
     let compiled_meshes = std::mem::take(&mut layout.compiled_meshes);
     let mut restyled = Vec::new();
     let (native_window, gpui_view, placements, shown, warped_above, glass, effects) = {
@@ -1564,7 +1718,7 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
             corner_radii,
             background,
             warp,
-        } in layout.placements
+        } in layout.placements.drain(..)
         {
             if let Some(attached) = lock
                 .native_views
@@ -1758,7 +1912,7 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
                 let units = effects.sync(&layout.effects, &host, gpui_ns_view, &containers);
                 drop(containers);
                 composited.retire_unplaced(&layout.composited);
-                composited.surfaces = layout.surfaces;
+                composited.surfaces = std::mem::take(&mut layout.surfaces);
                 units
             });
             super::restore_visual_effects(window_state, Some(effects));
@@ -1769,7 +1923,7 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
                 let _containers =
                     composited.place(&layout.composited, &host, gpui_ns_view, &compiled_meshes);
                 composited.retire_unplaced(&layout.composited);
-                composited.surfaces = layout.surfaces;
+                composited.surfaces = std::mem::take(&mut layout.surfaces);
             });
             if effects.is_some() {
                 super::restore_visual_effects(window_state, effects);
@@ -1817,7 +1971,7 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
             || lock.native_views.stacked_above != above_gpui
             || lock.native_views.promoted != layout.promoted;
         changed.then(|| {
-            lock.native_views.promoted = layout.promoted;
+            lock.native_views.promoted.clone_from(&layout.promoted);
             lock.native_views.stacked = stacked.clone();
             lock.native_views.stacked_above = above_gpui.clone();
             let mut attached = lock
@@ -1850,6 +2004,16 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
             }
         })
     };
+    if layout.materials.is_some() {
+        layout.traffic_light = None;
+        layout.deferred_gesture = None;
+        layout.deferred_input = None;
+        window_state
+            .lock()
+            .native_views
+            .cached_layout
+            .set(Some(layout));
+    }
     let restacked = stacking.is_some();
     if let Some(mut stacking) = stacking {
         // SAFETY: The GPUI view is live and in the content view, the comparison
@@ -1932,9 +2096,7 @@ pub(super) fn wake_behind(
     }
     let prepared = {
         let mut lock = window_state.lock();
-        if lock.closed.load(std::sync::atomic::Ordering::Acquire)
-            || !lock.deferred_presents.is_empty()
-        {
+        if lock.closed.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
         let Some((mut placement, behind_ptr)) = lock
@@ -1975,6 +2137,8 @@ pub(super) fn wake_behind(
         let gpui_view = lock.native_view.as_ptr();
         lock.native_views.stacked.clear();
         lock.native_views.drew_since_pointer_check = true;
+        lock.deferred_presents
+            .revise_layouts(|layout| layout.forget_placement(id));
         (gpui_view, view, container, behind_ptr, placement, corners)
     };
     let (gpui_view, view, container, behind_ptr, placement, corners) = prepared;
@@ -2188,7 +2352,7 @@ fn place_in_window(
     false
 }
 
-const K_CALAYER_FULL_SIZE: u32 = (1 << 1) | (1 << 4);
+pub(super) const K_CALAYER_FULL_SIZE: u32 = (1 << 1) | (1 << 4);
 const MAX_AUTORESIZING_DRIFT: f64 = 4.0;
 
 thread_local! {
@@ -3033,97 +3197,14 @@ unsafe extern "C-unwind" fn compare_stacking(
     }
 }
 
-/// What has, or is asking for, a window's keyboard input.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum InputHolder {
-    /// The window itself, which has it when no view does.
-    Window,
-    /// The view GPUI draws its own content in.
-    GpuiView,
-    /// An attached native view, or a view inside it.
-    NativeView(NativeViewId),
-    /// A view GPUI didn't attach, such as a control the app or AppKit put in
-    /// the titlebar. GPUI's focus says nothing about those.
-    Other,
-}
-
-/// The native view GPUI has focused.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct FocusedNativeView {
-    id: NativeViewId,
-    /// Whether it is on screen. A view can be focused before it is shown, and
-    /// stays focused when it is hidden.
-    shown: bool,
-    /// Whether it was asked to take keyboard input and didn't.
-    declined: bool,
-}
+type InputHolder = first_responder::InputHolder<NativeViewId>;
+type FocusedNativeView = first_responder::FocusedNativeView<NativeViewId>;
+type InputTarget = first_responder::InputTarget<NativeViewId>;
 
 #[derive(Debug, PartialEq)]
 enum InputMove {
     ToView(Retained<NSView>),
     ToGpuiView,
-}
-
-/// A view keyboard input is moved to so that it matches GPUI's focus.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum InputTarget {
-    GpuiView,
-    NativeView(NativeViewId),
-}
-
-/// Where keyboard input should move so that it matches GPUI's focus, or `None`
-/// to leave it with `current`.
-fn input_target_for_focus(
-    focused: Option<FocusedNativeView>,
-    current: InputHolder,
-) -> Option<InputTarget> {
-    let (target, holder) = match focused {
-        Some(FocusedNativeView {
-            id,
-            shown: true,
-            declined: false,
-        }) => (InputTarget::NativeView(id), InputHolder::NativeView(id)),
-        // A hidden view can't take keyboard input until it is shown, and a view
-        // that declined it would only decline again.
-        Some(_) | None => (InputTarget::GpuiView, InputHolder::GpuiView),
-    };
-    (current != InputHolder::Other && current != holder).then_some(target)
-}
-
-/// Whether `requested` may take keyboard input from `current` when AppKit or
-/// the view itself asks.
-///
-/// `clicked` is the native view a mouse press is being delivered to.
-/// `voice_over_reaches_it` is whether VoiceOver is on and `requested` is a
-/// native view on screen, which is where its cursor can go. A hidden view
-/// asking for keyboard input is a page script, VoiceOver or not.
-fn may_take_input(
-    requested: InputHolder,
-    current: InputHolder,
-    focused: Option<FocusedNativeView>,
-    clicked: Option<NativeViewId>,
-    voice_over_reaches_it: bool,
-) -> bool {
-    match requested {
-        // AppKit offers the GPUI view keyboard input on every press inside it.
-        // While GPUI's focus stays on a native view, taking it and handing it
-        // straight back would make the native view lose and regain keyboard
-        // input, so it is refused. A press that moves GPUI's focus does so
-        // first, and is accepted.
-        InputHolder::GpuiView => !matches!(
-            focused,
-            Some(FocusedNativeView { id, shown: true, .. }) if current == InputHolder::NativeView(id)
-        ),
-        // Web views ask for keyboard input on their own, such as when a page
-        // script focuses its window. Only GPUI's focus, a click, or VoiceOver's
-        // cursor may move it.
-        InputHolder::NativeView(requested) => {
-            focused.is_some_and(|focused| focused.id == requested)
-                || clicked == Some(requested)
-                || voice_over_reaches_it
-        }
-        InputHolder::Window | InputHolder::Other => true,
-    }
 }
 
 fn live_subview(view: &NSView, wanted: *const AnyObject) -> Option<Retained<NSView>> {
@@ -3154,7 +3235,6 @@ pub(super) fn set_focused(window_state: &Rc<Mutex<MacWindowState>>, id: Option<N
 /// A responder that is neither the window, the GPUI view, nor inside an
 /// attached view is left with keyboard input, such as a control the app or
 /// AppKit put in the titlebar. GPUI's focus says nothing about those.
-const FIRST_RESPONDER_REQUESTS: usize = 3;
 
 pub(super) fn reconcile_first_responder(window_state: &Rc<Mutex<MacWindowState>>) {
     // The window is asked to move first responder, and reconciles again as it
@@ -3641,6 +3721,7 @@ pub(super) unsafe fn route_send_event(
         let Some(window_state) = window_state else {
             return call_super(event);
         };
+        reclaim_root_input_before_key_down(&window_state, this, event);
         if let Some(key_down) = key_down_for_native_view(&window_state, this, event) {
             let key_code: u16 = msg_send![event, keyCode];
             if offer_key_down_before_native_view(&window_state, key_down) {
@@ -3942,10 +4023,6 @@ pub(super) unsafe fn route_make_first_responder(
         let Some(lock) = window_state.try_lock() else {
             return call_super();
         };
-        if lock.native_views.views.is_empty() {
-            drop(lock);
-            return call_super();
-        }
         let views = &lock.native_views;
         let gpui_view = lock.native_view.as_ptr();
         let native_window = lock.native_window;
@@ -4001,6 +4078,33 @@ pub(super) unsafe fn route_make_first_responder(
 
 /// Returns the key press `event` describes, if a native view would receive it.
 ///
+unsafe fn reclaim_root_input_before_key_down(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    window: &AnyObject,
+    event: *mut AnyObject,
+) {
+    unsafe {
+        let event_type: NSEventType = msg_send![event, type];
+        if event_type != NSEventType::KeyDown {
+            return;
+        }
+        let root_holds_input = {
+            let Some(lock) = window_state.try_lock() else {
+                return;
+            };
+            let first_responder: *mut AnyObject = msg_send![window, firstResponder];
+            reclaims_before_key_down(lock.native_views.holder(
+                first_responder,
+                lock.native_window,
+                lock.native_view.as_ptr(),
+            ))
+        };
+        if root_holds_input {
+            reconcile_first_responder(window_state);
+        }
+    }
+}
+
 /// # Safety
 ///
 /// `window` must be a live GPUI window and `event` a live `NSEvent`.
@@ -4375,6 +4479,44 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_materials_reject_moved_views_holes_appearance_and_new_paint() {
+        let bounds = Bounds {
+            origin: point(ScaledPixels(20.), ScaledPixels(20.)),
+            size: size(ScaledPixels(60.), ScaledPixels(40.)),
+        };
+        let mut scene = Scene::default();
+        scene.native_views.push(native_view(bounds, bounds));
+        let appearance = gpui::BackdropAppearance::Dark;
+        let materials = Materials {
+            appearance,
+            backdrop: false,
+            glass: vec![],
+            effects: vec![],
+            holes: vec![],
+            backings: vec![],
+            attachments: vec![],
+            views: material_views(&scene).collect(),
+        };
+        assert!(materials.matches_scene(&scene, appearance));
+        assert!(!materials.matches_scene(&scene, gpui::BackdropAppearance::Light));
+        scene.native_holes.push((1, bounds));
+        assert!(!materials.matches_scene(&scene, appearance));
+        scene.native_holes.clear();
+        scene.native_views[0].bounds.size.width = ScaledPixels(55.);
+        assert!(!materials.matches_scene(&scene, appearance));
+        scene.native_views[0].bounds = bounds;
+        assert!(materials.matches_scene(&scene, appearance));
+        scene.quads.push(gpui::Quad {
+            order: 5,
+            bounds,
+            background: gpui::white().into(),
+            content_mask: gpui::ContentMask { bounds },
+            ..Default::default()
+        });
+        assert!(!materials.matches_scene(&scene, appearance));
+    }
+
+    #[test]
     fn page_promotion_tracks_clipped_overlays_and_native_siblings() {
         let rect = |x, y, w, h| Bounds {
             origin: point(ScaledPixels(x), ScaledPixels(y)),
@@ -4503,7 +4645,7 @@ mod tests {
 
     #[test]
     fn keyboard_input_follows_gpui_focus_except_from_views_gpui_did_not_attach() {
-        use InputHolder::{GpuiView, NativeView, Other, Window};
+        use first_responder::InputHolder::{GpuiView, NativeView, Other, Window};
         let shown = focused(1, true);
         let hidden = focused(1, false);
         let to_view = Some(InputTarget::NativeView(id(1)));
@@ -4535,7 +4677,7 @@ mod tests {
 
     #[test]
     fn views_take_keyboard_input_only_when_gpui_focus_a_click_or_voice_over_allows() {
-        use InputHolder::{GpuiView, NativeView, Other};
+        use first_responder::InputHolder::{GpuiView, NativeView, Other};
         let (view, view_2) = (NativeView(id(1)), NativeView(id(2)));
         let (shown, hidden) = (focused(1, true), focused(1, false));
         let (click, click_2) = (Some(id(1)), Some(id(2)));
@@ -4567,7 +4709,7 @@ mod tests {
 
     #[test]
     fn a_view_that_declines_keyboard_input_leaves_it_with_the_gpui_view() {
-        use InputHolder::{GpuiView, NativeView, Window};
+        use first_responder::InputHolder::{GpuiView, NativeView, Window};
         let declined = Some(FocusedNativeView {
             id: id(1),
             shown: true,

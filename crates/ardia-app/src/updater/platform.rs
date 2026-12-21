@@ -95,3 +95,9 @@ impl Sparkle {
         false
     }
 }
+
+#[cfg(test)]
+#[path = "desktop/mod.rs"]
+mod desktop;
+#[cfg(test)]
+pub(super) use desktop::progress;

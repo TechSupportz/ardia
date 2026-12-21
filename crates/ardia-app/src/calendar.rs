@@ -15,8 +15,7 @@ mod alerts;
 mod meeting_groups;
 mod source;
 
-#[cfg_attr(target_os = "macos", path = "calendar/macos.rs")]
-mod platform;
+use crate::platform::calendar as platform;
 
 #[cfg(unix)]
 #[path = "calendar/unix.rs"]
@@ -398,6 +397,7 @@ impl CalendarHub {
         let spawned = std::thread::Builder::new()
             .name("ardia-calendar".into())
             .spawn(move || {
+                ardia_platform::scheduling::ThreadRole::Utility.apply();
                 if let Some(hub) = weak.upgrade() {
                     hub.refresh();
                 }
@@ -504,7 +504,7 @@ mod tests {
             assert_eq!(fixture_requested(value), fixture, "{value:?}");
             assert_eq!(
                 source_for(fixture_requested(value)),
-                cfg!(target_os = "macos") || fixture,
+                ardia_platform::OsKind::current().is_mac() || fixture,
                 "{value:?}"
             );
         }

@@ -1,9 +1,6 @@
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as Stream;
 
-#[cfg(target_os = "linux")]
-mod linux;
-
 use super::*;
 use crate::control_peer::Signer;
 
@@ -19,7 +16,22 @@ fn a_closed_write_half_has_left_but_only_a_full_close_has_hung_up() {
     assert!(!peer_hung_up(&ours), "it still waits for the answer");
     drop(theirs);
     assert!(peer_left(&ours));
-    assert!(peer_hung_up(&ours), "nobody is left to answer");
+    assert!(
+        hung_up_once_inherited_copies_close(&ours),
+        "nobody is left to answer"
+    );
+}
+
+#[cfg(unix)]
+fn hung_up_once_inherited_copies_close(ours: &Stream) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !peer_hung_up(ours) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
 }
 
 #[test]
@@ -437,7 +449,7 @@ fn settling_rig() -> (Arc<AppCoordinator>, Arc<ControlGate>) {
     settling_rig_in(None)
 }
 
-fn settling_rig_in(
+pub(crate) fn settling_rig_in(
     data_dir: Option<std::path::PathBuf>,
 ) -> (Arc<AppCoordinator>, Arc<ControlGate>) {
     use ardia_engine::{BrowserEngine, MockBrowserEngine};
@@ -565,7 +577,7 @@ fn an_expired_connection_is_judged_from_memory_and_a_new_approval_renews_it() {
     );
 }
 
-fn coordinator_with_control(
+pub(crate) fn coordinator_with_control(
     on: bool,
 ) -> (Arc<AppCoordinator>, Arc<ardia_engine::MockBrowserEngine>) {
     let store = Arc::new(crate::test_fixtures::fresh_store(

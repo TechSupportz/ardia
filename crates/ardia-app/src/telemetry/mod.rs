@@ -9,12 +9,8 @@ use serde_json::{Map, Value, json};
 
 use crate::net::Transport;
 
-#[cfg_attr(target_os = "macos", path = "macos.rs")]
-#[cfg_attr(not(target_os = "macos"), path = "stub.rs")]
-mod platform;
-
-pub use platform::{boot_time_ms, memory_gb, os_version};
-use platform::{recorded_engine_match, share_native_consent};
+pub use crate::platform::telemetry::{boot_time_ms, memory_gb, os_version};
+use crate::platform::telemetry::{recorded_engine_match, share_native_consent};
 
 pub struct SharedNetPoster;
 
@@ -37,11 +33,13 @@ fn warm_off_main() {
     let _ = std::thread::Builder::new()
         .name("ardia-net-warm".into())
         .spawn(|| {
+            ardia_platform::scheduling::ThreadRole::Utility.apply();
             crate::net::shared();
         });
     let _ = std::thread::Builder::new()
         .name("ardia-telemetry-warm".into())
         .spawn(|| {
+            ardia_platform::scheduling::ThreadRole::Utility.apply();
             ardia_telemetry::sanitize::clean_properties(&Map::from_iter([(
                 "warm".to_owned(),
                 json!("warm"),

@@ -61,10 +61,9 @@ use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_x
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    Keystroke, Modifiers, ModifiersChangedEvent, Pixels, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta,
+    Size, TouchPhase, WindowButtonLayout, WindowParams, WindowVisibility, point, px,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -1659,6 +1658,9 @@ impl X11Client {
                 let window = self
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                if crate::fast::x11_window_move::dragged_past_slop(&window, &event) {
+                    window.begin_window_move();
+                }
                 if crate::fast::x11_window_move::moved(&window, &event) {
                     let mut state = self.0.borrow_mut();
                     if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
@@ -3466,6 +3468,8 @@ mod tests {
 
     #[test]
     fn a_press_on_a_window_outside_gpui_breaks_the_x11_click_sequence() {
+        use gpui::MouseButton;
+
         let start = Instant::now();
         let bar = point(px(40.0), px(10.0));
         let soon = start + Duration::from_millis(100);

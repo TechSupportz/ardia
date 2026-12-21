@@ -438,7 +438,31 @@ impl AppCoordinator {
             Err(problem) => return UnloadOutcome::Busy(problem.to_string()),
         }
         let mut unloaded_tabs: Vec<TabId> = Vec::new();
-        for (tab, engine_tab) in &hosted {
+        let slice_started = Instant::now();
+        let slice_budget =
+            Duration::from_millis(crate::tab_lifecycle::pressure_budget::PRESSURE_SLICE_BUDGET_MS);
+        for (index, (tab, engine_tab)) in hosted.iter().enumerate() {
+            if index > 0 && slice_started.elapsed() >= slice_budget {
+                self.apply_profile_unload(&unloaded_tabs);
+                let remaining = folder;
+                self.later_under(
+                    "ardia-profile-unload-slice",
+                    crate::counted::token(),
+                    Duration::from_millis(
+                        crate::tab_lifecycle::pressure_budget::SLICE_YIELD_DELAY_MS,
+                    ),
+                    move |coordinator| {
+                        if !coordinator.is_shutting_down() {
+                            let _ = coordinator.unload_idle_profile(
+                                &remaining,
+                                ardia_state::store::now_ms(),
+                                true,
+                            );
+                        }
+                    },
+                );
+                return UnloadOutcome::Settling;
+            }
             self.bridge.lock().closing_tabs.insert(*engine_tab);
             let done = engine
                 .tab_action(*engine_tab, TabAction::UnloadKeepingHistory)
@@ -1115,9 +1139,14 @@ mod tests {
         }
 
         fn reserve(&self, ep: EngineProfileId) -> HiddenReservation {
-            self.app()
-                .reserve_hidden(ep, Purpose::Offscreen, || None, |_| true)
-                .unwrap()
+            futures::executor::block_on(self.app().reserve_hidden(
+                ep,
+                Purpose::Offscreen,
+                Rect::default(),
+                self.app().clock_now() + LONGEST_RETRY,
+                || Ok(()),
+            ))
+            .unwrap()
         }
 
         fn tick_hidden(&self) {

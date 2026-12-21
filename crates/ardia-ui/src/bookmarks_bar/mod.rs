@@ -214,6 +214,10 @@ impl BarUi {
         self.context_menu.is_some() || !self.panels.is_empty()
     }
 
+    pub fn holds_keyboard(&self) -> bool {
+        self.dialog.is_some() || self.prompt.is_some()
+    }
+
     pub fn open_panel(&mut self, panel: Panel, sprung: bool) {
         if self
             .panels
@@ -315,6 +319,12 @@ pub fn escape(window: &WindowId, cx: &mut App) -> bool {
         cx.notify();
         true
     })
+}
+
+pub fn holds_keyboard(window: &WindowId, cx: &App) -> bool {
+    cx.try_global::<BarWindows>()
+        .and_then(|all| all.0.get(window))
+        .is_some_and(|ui| ui.read(cx).holds_keyboard())
 }
 
 pub fn ui_for(window: &WindowId, cx: &mut App) -> Entity<BarUi> {
@@ -1005,12 +1015,7 @@ impl RenderOnce for BarView {
         };
         let children: Vec<BookmarkId> = tree.children(bar_root.as_str()).to_vec();
         let show_import = children.is_empty() && !self.import_dismissed;
-        let leading = if show_import {
-            (fit::HEIGHT - fit::ITEM) / 2.0
-        } else {
-            fit::PADDING
-        };
-        let room = (self.width - leading - fit::PADDING - other_width).max(0.0);
+        let room = (self.width - 2.0 * fit::PADDING - other_width).max(0.0);
         let mut items: Vec<Item> = Vec::new();
         let mut used = 0.0;
         for id in &children {
@@ -1097,7 +1102,7 @@ impl RenderOnce for BarView {
             .iter()
             .map(|id| {
                 let rect = ctx.ui.read(cx).rect(&format!("bar:{id}"))?;
-                Some((rect.x - bar_x? - leading, rect.w))
+                Some((rect.x - bar_x? - fit::PADDING, rect.w))
             })
             .collect();
         let target_line = line_slot.and_then(|slot| {
@@ -1303,8 +1308,7 @@ impl RenderOnce for BarView {
             .when_some(ink.fill, |this, fill| this.bg(fill))
             .flex()
             .items_center()
-            .pl(px(leading))
-            .pr(px(fit::PADDING))
+            .px(px(fit::PADDING))
             .child(measure(&ctx.ui, "bar".into()))
             .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                 cx.stop_propagation();

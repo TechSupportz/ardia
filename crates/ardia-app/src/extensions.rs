@@ -5,13 +5,16 @@ use ardia_engine::{EngineTabId, ExtensionActionStates, ExtensionViewKind, Servic
 use ardia_state::extension_rules::ExtensionInstallSource;
 use ardia_state::{ProfileId, TabId, WindowId};
 use ardia_ui::host_data::{ExtensionItem, ExtensionList, ExtensionPopupView, HostTopics};
-use ardia_ui::primitives::favicon::encoded_data_uri;
+use ardia_ui::primitives::favicon::{PreparedImage, encoded_data_uri, prepared_data_uri};
 use serde_json::{Value, json};
 
 use crate::coordinator::AppCoordinator;
 
 mod actions;
 mod changes;
+mod icons;
+
+pub(crate) use icons::TabActions;
 mod staging;
 
 pub(crate) use actions::PendingExtension;
@@ -196,6 +199,7 @@ pub struct PopupEntry {
     pub engine_tab: EngineTabId,
     pub opened_on: TabId,
     pub size: (f32, f32),
+    pub content_scale: Option<f32>,
     pub sized: bool,
 }
 
@@ -218,20 +222,24 @@ fn image_of(url: &str) -> Option<Arc<gpui::Image>> {
 }
 
 pub fn parse_list(reply: &Value, private: bool) -> Vec<ExtensionItem> {
-    let rows = reply
-        .get("extensions")
-        .or(Some(reply))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    rows.iter()
+    parse_rows(reply, private, |row| {
+        image_of(&text(row, "actionIcon")).or_else(|| image_of(&text(row, "icon")))
+    })
+}
+
+fn parse_rows(
+    reply: &Value,
+    private: bool,
+    icon: impl Fn(&Value) -> Option<Arc<gpui::Image>>,
+) -> Vec<ExtensionItem> {
+    icons::rows(reply)
+        .iter()
         .filter_map(|row| {
             let id = text(row, "id");
             if id.is_empty() || (private && !flag(row, "incognito")) {
                 return None;
             }
-            let action_icon = text(row, "actionIcon");
-            let icon = image_of(&action_icon).or_else(|| image_of(&text(row, "icon")));
+            let icon = icon(row);
             Some(ExtensionItem {
                 name: Some(text(row, "name"))
                     .filter(|name| !name.is_empty())
@@ -267,6 +275,14 @@ pub fn with_action_states(
     items: &[ExtensionItem],
     states: &ExtensionActionStates,
 ) -> Vec<ExtensionItem> {
+    merge_actions(items, states, |_, uri| image_of(uri))
+}
+
+fn merge_actions(
+    items: &[ExtensionItem],
+    states: &ExtensionActionStates,
+    icon: impl Fn(&str, &str) -> Option<Arc<gpui::Image>>,
+) -> Vec<ExtensionItem> {
     items
         .iter()
         .map(|item| {
@@ -279,7 +295,7 @@ pub fn with_action_states(
                 item.badge_color = state.badge_color.clone();
                 item.badge_text_color = state.badge_text_color.clone();
                 item.action_enabled = state.enabled;
-                if let Some(icon) = state.icon.as_deref().and_then(image_of) {
+                if let Some(icon) = state.icon.as_deref().and_then(|uri| icon(&item.id, uri)) {
                     item.icon = Some(icon);
                 }
             }
@@ -410,7 +426,7 @@ impl crate::coordinator::Bridge {
 }
 
 impl AppCoordinator {
-    fn extension_profile(&self, window: &WindowId) -> Option<(ProfileId, bool)> {
+    pub(crate) fn extension_profile(&self, window: &WindowId) -> Option<(ProfileId, bool)> {
         let state = self.store.snapshot();
         let profile = state.window(window.as_str())?.profile_id.clone();
         if profile.is_incognito() {
@@ -446,32 +462,6 @@ impl AppCoordinator {
                 }
             }
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn menu_extensions(
-        &self,
-        state: &ardia_state::BrowserState,
-    ) -> Vec<ardia_engine::macos::menu::MenuEntry> {
-        let Some(window) = crate::menu_bridge::focused_window(state) else {
-            return Vec::new();
-        };
-        let Some((profile, private)) = self.extension_profile(&window) else {
-            return Vec::new();
-        };
-        let bridge = self.bridge.lock();
-        bridge
-            .extension_lists
-            .get(&profile)
-            .into_iter()
-            .flat_map(|items| items.iter())
-            .filter(|(item, incognito)| item.enabled && item.has_action && (!private || *incognito))
-            .map(|(item, _)| ardia_engine::macos::menu::MenuEntry {
-                id: item.id.clone(),
-                title: item.name.clone(),
-                current: false,
-            })
-            .collect()
     }
 
     fn schedule_snapshot(&self, window: &WindowId) {
@@ -545,35 +535,8 @@ impl AppCoordinator {
         ExtensionList {
             profile: Some(profile),
             loaded: true,
-            items: Arc::new(with_action_states(&visible, &states)),
+            items: Arc::new(states.merge(&visible)),
         }
-    }
-
-    fn tab_action_states(&self, tab: &TabId, items: &[ExtensionItem]) -> ExtensionActionStates {
-        if let Some(known) = self.bridge.lock().runtime(tab).action_states.as_ref() {
-            return known.clone();
-        }
-        let ids: Vec<String> = items
-            .iter()
-            .filter(|item| item.enabled && item.has_action)
-            .map(|item| item.id.clone())
-            .collect();
-        let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
-            return ExtensionActionStates::new();
-        };
-        if ids.is_empty() {
-            return ExtensionActionStates::new();
-        }
-        ardia_telemetry::counts::count("extension_action_state_requests");
-        let states = engine
-            .extension_action_states(engine_tab, &ids)
-            .unwrap_or_else(|problem| {
-                ardia_telemetry::counts::count("extension_action_state_failures");
-                log::debug!("{tab} has no extension action states: {problem}");
-                ExtensionActionStates::new()
-            });
-        self.bridge.lock().runtime_mut(tab).action_states = Some(states.clone());
-        states
     }
 
     pub(crate) fn fetch_extensions(&self, profile: &ProfileId) {
@@ -636,8 +599,13 @@ impl AppCoordinator {
         let me = self.weak();
         let profile = profile.clone();
         let profile_dir = dir;
+        let executor = self.background_executor.get().cloned();
         self.spawn(async move {
             let listed = reply.await;
+            let parsed = match &listed {
+                Ok(value) => icons::parse(executor.as_ref(), value).await,
+                Err(_) => Vec::new(),
+            };
             let Some(me) = me.upgrade() else {
                 return;
             };
@@ -655,13 +623,10 @@ impl AppCoordinator {
             }
             let items = match &listed {
                 Ok(value) => {
-                    let all = parse_list(value, false);
-                    note_extensions_installed(&profile, &all);
-                    let private: Vec<String> = parse_list(value, true)
+                    note_extensions_installed(&profile, &parsed);
+                    let private = icons::ids_with_flag(value, "incognito");
+                    parsed
                         .into_iter()
-                        .map(|item| item.id)
-                        .collect();
-                    all.into_iter()
                         .map(|item| {
                             let incognito = private.contains(&item.id);
                             (item, incognito)
@@ -690,8 +655,9 @@ impl AppCoordinator {
             me.read_new_tab_list(&profile, listed.ok(), profile_dir, request);
             me.password_app_lists_changed();
             me.refresh_snapshots();
-            #[cfg(target_os = "macos")]
-            me.wake();
+            if Self::PRELOAD_MENU_EXTENSIONS {
+                me.wake();
+            }
         });
     }
 
@@ -828,11 +794,7 @@ impl AppCoordinator {
                     return;
                 };
                 if let Ok(value) = result {
-                    let enabled = parse_list(&value, false)
-                        .into_iter()
-                        .filter(|item| item.enabled)
-                        .map(|item| item.id)
-                        .collect();
+                    let enabled = icons::ids_with_flag(&value, "enabled");
                     me.post(move |me| {
                         me.finish_extension_install_notices(&folder, &lookup, Some(enabled));
                     });
@@ -1103,9 +1065,11 @@ impl AppCoordinator {
                     engine_tab: opened,
                     opened_on: tab.clone(),
                     size: POPUP_SIZE,
+                    content_scale: None,
                     sized: false,
                 },
             );
+            bridge.mirror_escape_facts(window);
         }
         if self.hands_out_page_views()
             && let (Some(side), Ok(view)) = (self.side(), engine.native_view_handle(opened))
@@ -1132,12 +1096,18 @@ impl AppCoordinator {
             name: entry.name,
             view,
             size: entry.size,
+            content_scale: entry.content_scale,
             sized: entry.sized,
         })
     }
 
     pub(crate) fn close_popup(&self, window: &WindowId) {
-        let Some(entry) = self.bridge.lock().popups.remove(window) else {
+        let Some(entry) = ({
+            let mut bridge = self.bridge.lock();
+            let entry = bridge.popups.remove(window);
+            bridge.mirror_escape_facts(window);
+            entry
+        }) else {
             return;
         };
         self.bridge.lock().popup_tabs.remove(&entry.engine_tab);
@@ -1673,13 +1643,58 @@ impl AppCoordinator {
                 (owner == Some(window)).then(|| prompt.clone())
             })?
         };
+        let icon = self.install_icon(&prompt.request_id, &prompt.icon);
         Some(ardia_ui::host_data::ExtensionInstallView {
             request_id: prompt.request_id,
             name: prompt.name,
             kind: prompt.kind,
-            icon: image_of(&prompt.icon),
+            icon,
             permissions: prompt.permissions,
         })
+    }
+
+    pub(crate) fn install_icon(&self, request_id: &str, uri: &str) -> Option<Arc<gpui::Image>> {
+        if !uri.starts_with("data:") {
+            return None;
+        }
+        match prepared_data_uri(uri) {
+            PreparedImage::Ready(image) => return Some(image),
+            PreparedImage::Unreadable => return None,
+            PreparedImage::Pending => {}
+        }
+        if !self
+            .bridge
+            .lock()
+            .install_icons
+            .insert(request_id.to_owned())
+        {
+            return None;
+        }
+        let owned = uri.to_owned();
+        let prepared = crate::counted::prepare_in_background(
+            self.background_executor.get(),
+            "extension-install-icon",
+            move || encoded_data_uri(&owned).is_some(),
+        );
+        let me = self.weak();
+        let request = request_id.to_owned();
+        self.spawn(async move {
+            let _ = prepared.await;
+            let Some(me) = me.upgrade() else {
+                return;
+            };
+            let held = {
+                let mut bridge = me.bridge.lock();
+                bridge.install_icons.remove(&request);
+                bridge
+                    .prompts
+                    .holds(&ardia_engine::PromptKey::ExtensionInstall(request))
+            };
+            if held {
+                me.signal.emit(HostTopics::EXTENSIONS);
+            }
+        });
+        None
     }
 
     pub(crate) fn drop_tab_held_prompts(&self, tab: EngineTabId) {
@@ -1798,10 +1813,29 @@ impl AppCoordinator {
             ardia_telemetry::counts::count("dropped_crx_refused");
             return;
         }
-        for path in ardia_ui::host_data::crx_paths(paths) {
-            ardia_telemetry::counts::count("dropped_crx_from_pages");
-            self.stage_crx_install(&profile, Some(tab), &path);
+        let paths = ardia_ui::host_data::looks_like_crx_paths(paths);
+        if paths.is_empty() {
+            return;
         }
+        let me = self.weak();
+        let carried = crate::counted::carried();
+        let _ = std::thread::Builder::new()
+            .name("ardia-crx-drop-check".into())
+            .spawn(move || {
+                let _counting = carried.enter();
+                let verified = ardia_ui::host_data::crx_paths(&paths);
+                if verified.is_empty() {
+                    return;
+                }
+                if let Some(me) = me.upgrade() {
+                    me.post(move |app| {
+                        for path in verified {
+                            ardia_telemetry::counts::count("dropped_crx_from_pages");
+                            app.stage_crx_install(&profile, Some(tab), &path);
+                        }
+                    });
+                }
+            });
     }
 
     fn install_staged_crx(
@@ -1891,6 +1925,7 @@ impl AppCoordinator {
                 Some(entry) if entry.engine_tab == tab => bridge.popups.remove(&window).is_some(),
                 _ => false,
             };
+            bridge.mirror_escape_facts(&window);
             let panel = match bridge.side_panels.get_mut(&window) {
                 Some(entry) if entry.cards.iter().any(|card| card.engine_tab == tab) => {
                     entry.cards.retain(|card| card.engine_tab != tab);
@@ -1916,7 +1951,13 @@ impl AppCoordinator {
         }
     }
 
-    pub(crate) fn popup_resized(&self, tab: EngineTabId, width: f64, height: f64) {
+    pub(crate) fn popup_resized(
+        &self,
+        tab: EngineTabId,
+        width: f64,
+        height: f64,
+        content_scale: Option<f64>,
+    ) {
         let changed = {
             let mut bridge = self.bridge.lock();
             let Some(window) = bridge.popup_tabs.get(&tab).cloned() else {
@@ -1925,6 +1966,7 @@ impl AppCoordinator {
             match bridge.popups.get_mut(&window) {
                 Some(entry) if width.is_finite() && height.is_finite() => {
                     entry.size = (width as f32, height as f32);
+                    entry.content_scale = content_scale.map(|scale| scale as f32);
                     entry.sized = true;
                     true
                 }
@@ -2628,38 +2670,6 @@ mod tests {
         assert!(toast.expires_at.is_some());
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_menu_does_not_queue_work_for_an_unloaded_extension_list() {
-        use ardia_state::ids::IdGen;
-        use ardia_state::persistence::session::{LoadOptions, SessionData};
-
-        let state = ardia_state::BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        );
-        let store = Arc::new(ardia_state::BrowserStore::in_memory(
-            state,
-            IdGen::with_launch("menu-extension-list"),
-        ));
-        let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let coordinator = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
-        coordinator.set_waker(|| {});
-        coordinator.start();
-        for _ in 0..12 {
-            coordinator.poll_parked();
-            if coordinator.pump().rounds == 0 && coordinator.poll_parked() == 0 {
-                break;
-            }
-        }
-        let state = coordinator.store.snapshot();
-        assert!(crate::menu_bridge::focused_window(&state).is_some());
-        coordinator.bridge.lock().extension_lists.clear();
-
-        assert!(coordinator.menu_extensions(&state).is_empty());
-        assert!(coordinator.bridge.lock().snapshots_pending.is_empty());
-    }
-
     #[test]
     fn a_late_extension_reply_leaves_the_reopened_profiles_request_pending() {
         let mut bridge = crate::coordinator::Bridge::default();
@@ -2958,5 +2968,67 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(trailing, 1);
         drop(started);
+    }
+
+    fn hold_install_prompt(app: &AppCoordinator, request_id: &str, icon: &str) {
+        app.bridge
+            .lock()
+            .prompts
+            .hold(ardia_engine::EngineEvent::ExtensionInstallPrompt {
+                profile: None,
+                tab: None,
+                prompt: ardia_engine::ExtensionInstallPrompt {
+                    request_id: request_id.into(),
+                    icon: icon.into(),
+                    ..Default::default()
+                },
+            });
+    }
+
+    fn drive_until(app: &AppCoordinator, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the icon worker stalled"
+            );
+            app.poll_parked();
+            std::thread::yield_now();
+        }
+        app.poll_parked();
+    }
+
+    #[test]
+    fn an_install_prompt_icon_is_prepared_on_a_worker_and_only_announced_while_held() {
+        let world = crate::tab_lifecycle::tests::World::new(0);
+        let app = &world.app;
+        let (announce, announced) = std::sync::mpsc::channel();
+        let _listening = app.signal.subscribe(HostTopics::EXTENSIONS, move |_| {
+            let _ = announce.send(());
+        });
+        let fresh = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='%23a1b2c3'/></svg>";
+        hold_install_prompt(app, "fresh", fresh);
+        assert!(app.install_icon("fresh", fresh).is_none());
+        drive_until(app, || announced.try_recv().is_ok());
+        assert!(app.install_icon("fresh", fresh).is_some());
+
+        let cancelled = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='%23c3b2a1'/></svg>";
+        assert!(app.install_icon("cancelled", cancelled).is_none());
+        drive_until(app, || app.bridge.lock().install_icons.is_empty());
+        assert!(matches!(
+            prepared_data_uri(cancelled),
+            PreparedImage::Ready(_)
+        ));
+        assert!(announced.try_recv().is_err());
+
+        let broken = "data:image/png;base64,@@@";
+        hold_install_prompt(app, "broken", broken);
+        assert!(app.install_icon("broken", broken).is_none());
+        drive_until(app, || announced.try_recv().is_ok());
+        assert!(app.install_icon("broken", broken).is_none());
+        assert!(matches!(
+            prepared_data_uri(broken),
+            PreparedImage::Unreadable
+        ));
     }
 }

@@ -15,10 +15,10 @@ use gpui::{
     DevicePixels, ExternalDragPayload, FileDropEvent, ForegroundExecutor, FrameRequestSource,
     InputLatencySample, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ScrollPhase, SharedString, Size, SystemWindowTab,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
-    WindowParams, WindowVisibility, point, px, size,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PresentationHealth, PromptButton, PromptLevel, RequestFrameOptions, ScrollPhase, SharedString,
+    Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -79,9 +79,12 @@ mod deferred_presents;
 mod drawable_parking;
 pub(crate) mod external_drag_source;
 use external_drag_source::ExternalDragSource;
+mod drawable_budget;
 mod external_drop;
 mod first_frame;
 mod frame_drawable;
+#[cfg(test)]
+mod frame_sequences;
 pub(crate) mod gesture_forwarding;
 mod gesture_present;
 pub(crate) mod hosted;
@@ -99,7 +102,7 @@ mod underlay;
 mod visual_effect;
 
 pub(crate) const WINDOW_STATE_IVAR: &CStr = c"windowState";
-const PRESENT_RETRIES: u32 = 3;
+use drawable_budget::PRESENT_RETRIES;
 
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
@@ -2264,6 +2267,20 @@ impl MacWindow {
         })
     }
 
+    fn place_native_views_unseen(
+        &self,
+        mut this: parking_lot::MutexGuard<'_, MacWindowState>,
+        scene: &gpui::Scene,
+    ) {
+        let places_every_view = this.deferred_presents.holds_layouts();
+        let native_view_layout = native_views::plan_layout(&this, scene, places_every_view, &[]);
+        let native_view_layout = this.deferred_presents.supersede_all(native_view_layout);
+        native_views::update_background(&mut this, scene);
+        native_views::scene_drawn(&mut this, scene);
+        drop(this);
+        native_views::apply_layout(&self.0, native_view_layout);
+    }
+
     fn draw_scene(&self, scene: &gpui::Scene, presentation: first_frame::Presentation) -> bool {
         if layout_writes::in_layout_or_display_callback() {
             self.draw_with_next_commit();
@@ -2272,6 +2289,7 @@ impl MacWindow {
         let mut this = self.0.lock();
         if this.keeps_drawables_parked() {
             this.unpresented_frames = 0;
+            self.place_native_views_unseen(this, scene);
             return false;
         }
         let groups = scene.composited_groups();
@@ -2301,10 +2319,15 @@ impl MacWindow {
             && metal_frames
                 .as_ref()
                 .is_some_and(|frames| frames.is_attached());
+        let supports_gesture_present = metal_frames
+            .as_ref()
+            .is_some_and(|frames| frames.supports_gesture_present());
         let chrome_transaction = material_changes
             && presentation == first_frame::Presentation::Normal
+            && (!link_callback || this.deferred_present_delivery.is_some())
             && (scene.traffic_lights.is_some()
-                || (!link_callback && native_view_layout.changes_composited_groups(&this)));
+                || native_view_layout.changes_composited_groups(&this)
+                || (link_callback && !supports_gesture_present));
         this.renderer.set_chrome_transaction(chrome_transaction);
         if this.in_commit_frame
             && !material_changes
@@ -2326,11 +2349,7 @@ impl MacWindow {
         let onset = presents_material_changes && this.in_frame_callback;
         let mut restart_link = false;
         if presents_material_changes {
-            if onset
-                && !metal_frames
-                    .as_ref()
-                    .is_some_and(|frames| frames.supports_gesture_present())
-            {
+            if onset && !supports_gesture_present {
                 this.renderer.set_frame_drawable(None);
                 this.frame_drawable_discarded = true;
                 this.unpresented_frames = this.unpresented_frames.saturating_add(1);
@@ -2367,7 +2386,7 @@ impl MacWindow {
         let draws_into_link_drawable =
             link_callback && matches!(drawable, frame_drawable::FrameDrawable::Supplied);
         if draws_into_link_drawable
-            && !chrome_transaction
+            && !this.renderer.uses_chrome_surfaces()
             && composited_groups::moves_groups(
                 &this.composited_groups.placed_keys(),
                 &composited.groups,
@@ -2375,9 +2394,7 @@ impl MacWindow {
         {
             this.renderer.set_frame_drawable(None);
             this.frame_drawable_discarded = true;
-            this.pending_material_motion = metal_frames
-                .as_ref()
-                .is_some_and(|frames| frames.supports_gesture_present());
+            this.pending_material_motion = supports_gesture_present;
             this.unpresented_frames = this.unpresented_frames.saturating_add(1);
             this.link_frames_deferred_for_groups += 1;
             return false;
@@ -2417,8 +2434,9 @@ impl MacWindow {
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         this.renderer.set_composited_targets(composited.targets);
+        let uses_chrome_surfaces = this.renderer.uses_chrome_surfaces();
         let present = || self.present_and_place(this, drawable, scene, native_view_layout);
-        let drew = if chrome_transaction {
+        let drew = if uses_chrome_surfaces {
             liquid_glass::with_disabled_actions(present)
         } else {
             present()
@@ -2509,7 +2527,7 @@ impl MacWindow {
         scene: &gpui::Scene,
         mut native_view_layout: native_views::Layout,
     ) -> bool {
-        if this.renderer.presents_with_transaction() {
+        if this.renderer.presents_with_transaction() || this.renderer.uses_chrome_surfaces() {
             let interval = this.cached_refresh_interval();
             this.renderer.set_display_refresh_interval(interval);
         }
@@ -2596,12 +2614,11 @@ impl MacWindow {
     pub fn active_window() -> Option<AnyWindowHandle> {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let key_window: *mut AnyObject = msg_send![app, keyWindow];
             let main_window: *mut AnyObject = msg_send![app, mainWindow];
-            if main_window.is_null() {
-                return None;
-            }
-
-            normal_window_state(main_window).map(|window_state| window_state.lock().handle)
+            normal_window_state(key_window)
+                .or_else(|| normal_window_state(main_window))
+                .map(|window_state| window_state.lock().handle)
         }
     }
 
@@ -2620,6 +2637,46 @@ impl MacWindow {
             }
 
             window_handles
+        }
+    }
+
+    pub fn trim_memory_all() {
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if app.is_null() {
+                return;
+            }
+            let windows: *mut AnyObject = msg_send![app, windows];
+            if windows.is_null() {
+                return;
+            }
+            let count: NSUInteger = msg_send![windows, count];
+            let mut states = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let window: *mut AnyObject = msg_send![windows, objectAtIndex:i];
+                if let Some(window_state) = normal_window_state(window) {
+                    states.push(window_state);
+                }
+            }
+            for window_state in states {
+                let Some(mut lock) = window_state.try_lock() else {
+                    continue;
+                };
+                if lock.closed.load(Ordering::Acquire)
+                    || lock.in_frame_callback
+                    || lock.in_commit_frame
+                    || lock.in_link_step
+                {
+                    continue;
+                }
+                let hidden = !lock.is_occlusion_visible()
+                    || lock.native_window().isMiniaturized()
+                    || !lock.native_window().isVisible();
+                if hidden {
+                    lock.park_drawables();
+                }
+                lock.renderer.trim_unused_memory();
+            }
         }
     }
 
@@ -3242,6 +3299,21 @@ impl PlatformWindow for MacWindow {
         visibility(&self.0.lock())
     }
 
+    fn presentation_health(&self) -> PresentationHealth {
+        let state = self.0.lock();
+        let window = state.native_window();
+        PresentationHealth {
+            key: window.isKeyWindow(),
+            main: window.isMainWindow(),
+            on_screen: window.isVisible() && visibility(&state).is_visible(),
+            display_link_attached: state.frame_source_attached(),
+            drawables_parked: state.drawable_parking.is_parked(),
+            pending_presents: state
+                .unpresented_frames
+                .saturating_add(u32::try_from(state.deferred_presents.len()).unwrap_or(u32::MAX)),
+        }
+    }
+
     // is_hovered is unused on macOS. See Window::is_window_hovered.
     fn is_hovered(&self) -> bool {
         false
@@ -3569,12 +3641,7 @@ impl PlatformWindow for MacWindow {
         }
         let presentation =
             first_frame::Presentation::first(lock.host.is_some(), lock.native_window().isVisible());
-        let attached = match &lock.frame_source {
-            FrameSource::Metal(frames) => frames.is_attached(),
-            FrameSource::DisplayLink(source) => {
-                source.as_ref().is_some_and(WindowFrameSource::is_attached)
-            }
-        };
+        let attached = lock.frame_source_attached();
         if attached {
             lock.stop_display_link();
         }
@@ -5051,6 +5118,7 @@ extern "C" fn handle_key_event(
                 && !key_down_event.keystroke.modifiers.control
                 && !key_down_event.keystroke.modifiers.function
                 && !key_down_event.keystroke.modifiers.platform
+                && crate::fast::ime_key::ime_sees_key_first(&key_down_event.keystroke)
                 && unsafe { is_ime_input_source_active() }
                 && with_input_handler(this, |input_handler| {
                     input_handler.query_prefers_ime_for_printable_keys()
@@ -5306,6 +5374,17 @@ pub(crate) extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_even
         }
 
         gesture_present::dispatch_event(&window_state, lock, native_event, event, gesture_phase);
+    }
+}
+
+impl MacWindowState {
+    fn frame_source_attached(&self) -> bool {
+        match &self.frame_source {
+            FrameSource::Metal(frames) => frames.is_attached(),
+            FrameSource::DisplayLink(source) => {
+                source.as_ref().is_some_and(WindowFrameSource::is_attached)
+            }
+        }
     }
 }
 
@@ -5778,6 +5857,7 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
 
     if selector == sel!(windowDidBecomeKey:) && is_active {
         native_views::report_held_modifiers_later(window_state.clone());
+        native_views::reconcile_first_responder(&window_state);
         let mut lock = window_state.lock();
         if lock.closed.load(Ordering::Acquire) {
             return;
@@ -5971,14 +6051,6 @@ fn present_commit_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         gesture_present::present_if_due(window_state, &frames);
         return;
     }
-    if let FrameSource::Metal(frames) = &lock.frame_source
-        && frames.is_attached()
-        && frames.has_follow_up()
-        && !lock.native_window().inLiveResize()
-    {
-        lock.commit_request.hand_off_to_next_frame();
-        return;
-    }
     if let Some(mut callback) = lock.request_frame_callback.take() {
         let pending = lock.drawable_acquisition.is_pending();
         let requested = lock.commit_request.take_for_layer(pending);
@@ -6141,8 +6213,18 @@ extern "C" fn commit_display_before_waiting(
     let action = {
         let mut lock = state.lock();
         let closed = lock.closed.load(Ordering::Acquire);
-        lock.commit_request
-            .before_waiting(closed, std::time::Instant::now())
+        let now = std::time::Instant::now();
+        if !closed
+            && !lock.pending_material_motion
+            && let FrameSource::Metal(frames) = &lock.frame_source
+            && frames.is_attached()
+            && frames.has_follow_up()
+            && !lock.native_window().inLiveResize()
+        {
+            let interval = lock.cached_refresh_interval();
+            lock.commit_request.yield_to_link(now, interval);
+        }
+        lock.commit_request.before_waiting(closed, now)
     };
     use commit_request::BeforeWaiting;
     match action {
@@ -6150,6 +6232,7 @@ extern "C" fn commit_display_before_waiting(
         BeforeWaiting::Commit => present_commit_frame(&state),
         BeforeWaiting::AfterCallback | BeforeWaiting::YieldFor(_) => {
             let lock = state.lock();
+            let deadline = lock.commit_request.link_deadline();
             let background = lock.background_executor.clone();
             let weak = Rc::downgrade(&state);
             lock.foreground_executor
@@ -6158,7 +6241,9 @@ extern "C" fn commit_display_before_waiting(
                         background.timer(remaining).await;
                     }
                     layout_writes::after_callbacks().await;
-                    if let Some(state) = weak.upgrade() {
+                    if let Some(state) = weak.upgrade()
+                        && state.lock().commit_request.link_deadline() == deadline
+                    {
                         schedule_commit_display(&state);
                     }
                 })

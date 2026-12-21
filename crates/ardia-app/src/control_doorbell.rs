@@ -10,9 +10,7 @@ use crate::control_peer::{ControlPeer, HALF_HOUR_SECONDS, PeerToken, Policy};
 use crate::coordinator::AppCoordinator;
 
 mod coordinator;
-#[cfg_attr(target_os = "macos", path = "control_doorbell/macos.rs")]
-#[cfg_attr(not(target_os = "macos"), path = "control_doorbell/desktop.rs")]
-mod prompt;
+use crate::platform::doorbell_prompt as prompt;
 mod queue;
 mod transport;
 #[cfg(unix)]
@@ -463,7 +461,7 @@ impl std::fmt::Debug for ControlGate {
     }
 }
 
-fn now_seconds() -> f64 {
+pub(crate) fn now_seconds() -> f64 {
     ardia_state::store::now_ms() as f64 / 1000.0
 }
 
@@ -515,4 +513,4 @@ pub fn shown_window_unavailable(background: bool, policy: &Policy) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

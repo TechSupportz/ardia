@@ -15,7 +15,7 @@ use gpui::{
 use crate::content::toolbar::is_new_tab_page;
 use crate::content::web_slot::{PageSlots, SlotCorners, web_slot};
 use crate::host::{HostCommand, UiHost};
-use crate::keybindings::{Dismiss, RunCommand, RunReservedCommand};
+use crate::keybindings::{RunCommand, RunReservedCommand};
 use crate::look::{Look, ui_font};
 use crate::msg::{Emit, Msg};
 use crate::omnibox::{CommandPanel, Disposition, Outcome, PanelKey, PanelMsg, PanelRequest};
@@ -31,6 +31,7 @@ use crate::window::overlay_layers;
 use crate::window::page_overlays::{PaneOverlayMsg, PaneOverlays};
 pub use keep_on_top::{KEEP_ON_TOP_COMMAND, KeepOnTopButton, keep_on_top_button};
 
+mod dismiss;
 mod extensions;
 pub mod find;
 pub mod gestures;
@@ -38,12 +39,13 @@ pub mod keep_on_top;
 mod page_focus;
 mod panel;
 pub mod small_chrome;
+mod swipes;
 
 pub use extensions::field_anchor;
 use extensions::{bar_profile, field_trailing};
 use small_chrome::{
     NAV_CENTER_PAST_ZOOM, SMALL_BAR_BUTTON, SMALL_BAR_GAP, SMALL_FIELD_GAP, SMALL_FIELD_HEIGHT,
-    SMALL_INSET, SmallButton, TRAFFIC_LIGHT_PITCH, page_label, small_button,
+    SmallButton, TRAFFIC_LIGHT_PITCH, bar_trailing, page_label, small_button,
 };
 
 pub(crate) const WINDOW_TITLE: &str = "Little Ardia";
@@ -114,6 +116,7 @@ pub struct LittleArdiaWindowView {
     pub(crate) backdrop: BackdropDriver,
     removed: bool,
     page_focus_parked: bool,
+    viewless: page_focus::ViewlessPageAsk,
     gpui_window: gpui::WindowId,
     last_bar: Option<CommandBarState>,
     copied: Option<gpui::Task<()>>,
@@ -121,7 +124,7 @@ pub struct LittleArdiaWindowView {
     pinch: crate::primitives::pinch::PinchTracker,
     zoom: gestures::LittleZoom,
     swipe: gestures::LittleSwipe,
-    history_swipe: crate::window::swipe_overlay::SwipeOverlay,
+    pub(crate) history_swipe: crate::window::swipe_overlay::SwipeOverlay,
     history_menu: PaneOverlays,
     swipe_closing: bool,
     leaving: bool,
@@ -176,6 +179,11 @@ impl LittleArdiaWindowView {
                 crate::scale::sync(&this.state, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
+                this.host.window_activation_changed();
+                if !window.is_window_active() {
+                    this.abandon_history_swipe(cx);
+                    this.close_menus_left_open(cx);
+                }
                 this.sync(Topics::ALL, window, cx)
             }),
             cx.on_release(|this, cx| this.release(cx)),
@@ -190,6 +198,7 @@ impl LittleArdiaWindowView {
         let host_link = crate::host_data::HostLink::new(
             host.host_signal(),
             crate::host_data::HostTopics::PAGE
+                | crate::host_data::HostTopics::PAGE_PRESSED
                 | crate::host_data::HostTopics::SITE
                 | crate::host_data::HostTopics::MENU_CLOSED
                 | crate::host_data::HostTopics::EXTENSIONS,
@@ -223,6 +232,7 @@ impl LittleArdiaWindowView {
             backdrop: BackdropDriver::default(),
             removed: false,
             page_focus_parked: false,
+            viewless: page_focus::ViewlessPageAsk::default(),
             gpui_window: window.window_handle().window_id(),
             last_bar: None,
             copied: None,
@@ -285,7 +295,14 @@ impl LittleArdiaWindowView {
         if self.removed {
             return;
         }
-        self.state = self.host.store().snapshot();
+        let next = self.host.store().snapshot();
+        let swipe_outlived = self
+            .history_swipe
+            .input_stale(&self.state, &next, &self.window_id);
+        self.state = next;
+        if swipe_outlived {
+            self.abandon_history_swipe(cx);
+        }
         crate::scale::sync(&self.state, cx);
         crate::window::client_frame::follow_decorations(
             self.state.settings.window_buttons,
@@ -319,7 +336,7 @@ impl LittleArdiaWindowView {
             .state
             .active_tab(self.window_id.as_str())
             .is_some_and(|tab| self.shows_current_page(&tab.id));
-        if attached && self.focus.is_focused(window) {
+        if (attached || self.switched_to_viewless_page()) && self.focus.is_focused(window) {
             self.return_focus_to_page(window, cx);
         }
         if let Some(ardia_state::windows::Popover::Custom(name)) = &little.chrome.popover
@@ -699,7 +716,7 @@ impl LittleArdiaWindowView {
         self.run_panel_outcome(outcome, window, cx);
     }
 
-    fn handle(&mut self, msg: Msg, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle(&mut self, msg: Msg, window: &mut Window, cx: &mut Context<Self>) {
         let Some(msg) = msg.deliver(&*self.host, Some(&self.window_id), cx) else {
             self.menu = None;
             self.sync(Topics::ALL, window, cx);
@@ -722,7 +739,8 @@ impl LittleArdiaWindowView {
                 | PaneOverlayMsg::ShowFullHistory),
             ) => self.history(msg, cx),
             Msg::CloseOverlays => {
-                if self.history_menu.close_history()
+                if self.abandon_history_swipe(cx)
+                    || self.history_menu.close_history()
                     || self.menu.take().is_some()
                     || self.close_extension_popup()
                 {
@@ -1098,6 +1116,11 @@ impl LittleArdiaWindowView {
         if topics.contains(crate::host_data::HostTopics::MENU_CLOSED) && self.page_focus_parked {
             cx.notify();
         }
+        if topics.contains(crate::host_data::HostTopics::PAGE_PRESSED)
+            && self.host.take_page_press(&self.window_id)
+        {
+            self.abandon_history_swipe(cx);
+        }
         if topics.contains(crate::host_data::HostTopics::PAGE) {
             self.on_page_swipes(window, cx);
             self.redraw_for_replace_note(cx);
@@ -1107,49 +1130,6 @@ impl LittleArdiaWindowView {
         ) {
             cx.notify();
         }
-    }
-
-    fn on_page_swipes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for swipe in self.host.take_page_swipes(&self.window_id) {
-            let can_go_back = self
-                .state
-                .tab(swipe.tab.as_str())
-                .is_some_and(|tab| tab.live.can_go_back);
-            if matches!(
-                swipe.phase,
-                crate::window::swipe_overlay::SwipePhase::Began
-                    | crate::window::swipe_overlay::SwipePhase::Swipe
-            ) {
-                self.swipe_closing =
-                    gestures::swipe_closes(swipe.direction, can_go_back, window.is_fullscreen());
-            }
-            if self.swipe_closing {
-                self.take_swipe(&swipe, can_go_back, window, cx);
-            } else {
-                self.history_swipe(&swipe, window, cx);
-            }
-        }
-    }
-
-    fn history_swipe(
-        &mut self,
-        swipe: &crate::window::swipe_overlay::PageSwipe,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let host = Arc::clone(&self.host);
-        let items = crate::window::swipe_overlay::items_for(host.as_ref(), &swipe.tab);
-        let height = self.history_swipe.pane_height();
-        let out = self
-            .history_swipe
-            .on_swipe(swipe, height, items, motion_clock::now());
-        let state = Arc::clone(&self.state);
-        for msg in
-            crate::window::swipe_overlay::effects_msgs(&state, host.as_ref(), &self.window_id, out)
-        {
-            self.handle(msg, window, cx);
-        }
-        cx.notify();
     }
 
     fn take_swipe(
@@ -1211,41 +1191,6 @@ impl LittleArdiaWindowView {
         self.state
             .active_tab(self.window_id.as_str())
             .is_none_or(|tab| tab.url.is_empty())
-    }
-
-    fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.history_menu.close_history() {
-            cx.notify();
-        } else if self.panel.is_open() {
-            self.dismiss_open_panel(window, cx);
-        } else if self.menu.take().is_some() || self.close_extension_popup() {
-            cx.notify();
-        } else if self
-            .state
-            .active_tab(self.window_id.as_str())
-            .is_some_and(|tab| tab.live.find.open)
-        {
-            self.find(crate::msg::FindMsg::Close, window, cx);
-        } else if self.prompts_drawn {
-            log::debug!("Escape keeps Little Ardia open while a page prompt waits for an answer");
-        } else if self.state.fullscreen_tab(self.window_id.as_str()).is_none()
-            && !window.is_fullscreen()
-            && !self
-                .state
-                .window(self.window_id.as_str())
-                .is_some_and(|browser| browser.is_full_screen())
-        {
-            let blank = self.is_blank();
-            ardia_telemetry::counts::count(if blank {
-                "little_ardia_escape_closes_blank"
-            } else if self.natives.holds_focus(window, cx) {
-                "little_ardia_escape_closes"
-            } else {
-                "little_ardia_escape_closes_unfocused"
-            });
-            self.host.request_window_close(self.window_id.clone());
-            self.sync(Topics::ALL, window, cx);
-        }
     }
 }
 
@@ -1375,7 +1320,7 @@ impl LittleArdiaWindowView {
             titled_by_desktop: crate::window::caption_buttons::titled_by_desktop(window),
             page_full_screen: false,
             has_sidebar: false,
-            field_hidden: false,
+            address: crate::window::layout::AddressChrome::Field,
             window_radius,
             window_edge_radius: window_corner.current,
         });
@@ -1497,6 +1442,7 @@ impl LittleArdiaWindowView {
         let sections = std::rc::Rc::new(crate::sidebar::model::Sections::default());
         let chrome = Chrome {
             drag_source: Default::default(),
+            memo: Default::default(),
             state: &state,
             window: &browser,
             look: &self.look,
@@ -1704,8 +1650,13 @@ impl LittleArdiaWindowView {
                 )
             })
             .when_some(popup, |this, popup| {
-                let card =
-                    crate::popovers::extensions::extension_popup(&chrome, &popup, width, body);
+                let card = crate::popovers::extensions::extension_popup(
+                    &chrome,
+                    &popup,
+                    width,
+                    window.scale_factor(),
+                    body,
+                );
                 this.child(deferred(card).with_priority(overlay_layers::POPOVER_PRIORITY))
             })
             .when_some(toast_layer, |this, toasts| {
@@ -1882,7 +1833,7 @@ fn little_bar(
         .child(
             div()
                 .absolute()
-                .right(px(SMALL_INSET))
+                .right(px(bar_trailing(c.layout.window_edge_radius)))
                 .top(px(button_top))
                 .flex()
                 .gap(px(SMALL_BAR_GAP))

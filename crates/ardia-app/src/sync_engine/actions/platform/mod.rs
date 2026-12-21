@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use super::ActionContext;
+use crate::sync_engine::actions::{ActionContext, CHOOSE_PROMPT, PANEL_WAIT};
+use crate::sync_engine::{owner_check, recovery_kit};
 
 #[cfg(windows)]
 #[path = "windows.rs"]
@@ -10,17 +11,10 @@ mod copy;
 mod copy;
 pub use copy::{copy_concealed, copy_file};
 
-#[cfg(target_os = "linux")]
-mod linux_reauth;
-#[cfg(not(target_os = "linux"))]
-pub(super) fn confirm_disclosure(_engine: &ActionContext, reason: &str) -> bool {
-    super::owner_check::confirm(reason)
-}
-#[cfg(target_os = "linux")]
-pub(super) use linux_reauth::confirm_disclosure;
+pub(crate) use crate::platform::sync_reauth::confirm_disclosure;
 
 pub fn choose_folder(engine: &ActionContext, current: Option<String>) -> Option<String> {
-    pick_folder(engine, current, super::CHOOSE_PROMPT, None)
+    pick_folder(engine, current, CHOOSE_PROMPT, None)
 }
 
 pub fn pick_folder(
@@ -38,7 +32,7 @@ pub fn pick_folder(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if host.quitting() || host.app_shutting_down() || started.elapsed() >= super::PANEL_WAIT {
+        if host.quitting() || host.app_shutting_down() || started.elapsed() >= PANEL_WAIT {
             if let Some(app) = engine.app.upgrade() {
                 app.post(move |app| app.answer_sync_picker(id, None));
             }
@@ -81,7 +75,7 @@ pub fn save_panel(
     }
 }
 
-pub fn share_file(_engine: &ActionContext, _kit: super::recovery_kit::TempKit) -> bool {
+pub fn share_file(_engine: &ActionContext, _kit: recovery_kit::TempKit) -> bool {
     false
 }
 
@@ -90,13 +84,13 @@ pub fn reveal(path: &str) {
         log::warn!("the sync folder is not a directory");
         return;
     }
-    if !crate::native_ui::shell::reveal_path(path) {
+    if !futures::executor::block_on(crate::native_ui::shell::reveal_path_result(path)) {
         log::warn!("the sync folder could not be shown");
     }
 }
 
 pub fn open_url(url: &str) {
-    crate::native_ui::shell::open_link(url, super::owner_check::background());
+    crate::native_ui::shell::open_link(url, owner_check::background());
 }
 
 pub fn backing_scale() -> f64 {

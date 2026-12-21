@@ -176,6 +176,7 @@ const greptileNode = { __typename: "CheckRun", databaseId: 2, name: "Greptile Re
 const failedNode = { __typename: "CheckRun", databaseId: 3, name: "GPUI crates", status: "COMPLETED", conclusion: "FAILURE", checkSuite: { databaseId: 30, app: { slug: "github-actions" }, workflowRun: { databaseId: 77, event: "pull_request", workflow: { name: "GPUI" } } } };
 const gateNode = (status = "COMPLETED", conclusion = "SUCCESS", databaseId = 9) => ({ __typename: "CheckRun", databaseId, name: gate.GATE, status, conclusion, title: "", checkSuite: { databaseId: 90, app: { slug: "github-actions" }, workflowRun: null } });
 const passing = [conventionsNode, greptileNode, gateNode()];
+const codexSummary = (head) => ({ author: { __typename: "Bot", login: "chatgpt-codex-connector" }, body: `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${head}","has_any_findings":false,"has_unresolved_findings":false,"status":"completed"}} -->` });
 
 function node({ number = 1, updatedAt = ago(45), mergeable = "MERGEABLE", base = "main", baseOid = "9".repeat(40), threads = [], totalThreads, labels = ["vouch:trusted", "land"], author = "mantrakp04", autoMerge = true, contexts = passing, hasNextPage = false, state = "OPEN", body = "Closes #12", bodyHTML = `<p>${body}</p>`, closing = [12], files = [], moreFiles = false } = {}) {
   const head = String(number).repeat(40).slice(0, 40);
@@ -200,15 +201,17 @@ function node({ number = 1, updatedAt = ago(45), mergeable = "MERGEABLE", base =
     author: { __typename: "User", login: author },
     autoMergeRequest: autoMerge ? { enabledAt: ago(60) } : null,
     labels: { totalCount: labels.length, nodes: labels.map((name) => ({ name })) },
+    comments: { totalCount: 1, nodes: [codexSummary(head)] },
     reviewThreads: { totalCount: totalThreads === undefined ? threads.length : totalThreads, nodes: threads.map((isResolved) => ({ isResolved })) },
     commits: { nodes: [{ commit: { oid: head, checkSuites: { totalCount: 0, nodes: [] }, statusCheckRollup: { contexts: { pageInfo: { hasNextPage, endCursor: hasNextPage ? "c" : null }, nodes: contexts } } } }] },
   };
 }
 
-function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(state), stalledSearch = [], singles = {}, comments = {}, pulls = {}, runs = {}, jobs = {}, logs = {}, refs = {}, siblings = {}, contextPages = {}, filePages = {}, prFiles = {}, revisions = {} }) {
+function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(state), stalledSearch = [], singles = {}, comments = {}, pulls = {}, runs = {}, jobs = {}, logs = {}, refs = {}, siblings = {}, contextPages = {}, filePages = {}, prFiles = {}, revisions = {}, cacheUsage = 0, cacheUsageError = null, dispatchError = null, labelMissing = false }) {
   const queries = [];
   const refShas = { "pr-board": boardBranch ? "board1" : null, ...Object.fromEntries(Object.keys(landed).map((name) => [name, "tip"])), ...refs };
   const calls = [];
+  const labelCalls = [];
   const queue = [...pages];
   const knownNodes = new Map();
   for (const page of pages || []) {
@@ -249,10 +252,23 @@ function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(st
       listJobsForWorkflowRun: async ({ run_id }) => ({ data: jobs[run_id] || [] }),
       downloadJobLogsForWorkflowRun: async ({ job_id }) => ({ data: logs[job_id] || "" }),
       reRunWorkflowFailedJobs: async (params) => (calls.push({ kind: "rerun", params }), { data: {} }),
+      getActionsCacheUsageForRepo: async () => {
+        if (cacheUsageError) throw cacheUsageError;
+        return { data: { active_caches_size_in_bytes: cacheUsage, active_caches_count: cacheUsage ? 1 : 0 } };
+      },
+      createWorkflowDispatch: async (params) => {
+        if (dispatchError) throw dispatchError;
+        calls.push({ kind: "dispatch", params });
+        return { status: 204 };
+      },
     },
     issues: {
-      getLabel: async () => ({ data: {} }),
-      createLabel: async () => ({ data: {} }),
+      getLabel: async (params) => {
+        labelCalls.push({ kind: "getLabel", params });
+        if (labelMissing) throw Object.assign(new Error("missing"), { status: 404 });
+        return { data: {} };
+      },
+      createLabel: async (params) => (labelCalls.push({ kind: "createLabel", params }), { data: {} }),
       getComment: async ({ comment_id }) => {
         if (!comments[comment_id]) throw Object.assign(new Error("missing"), { status: 404 });
         return { data: comments[comment_id] };
@@ -267,6 +283,7 @@ function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(st
   };
   return {
     calls,
+    labelCalls,
     queries,
     rest,
     paginate: async (method, params) => (await method(params)).data,
@@ -832,4 +849,62 @@ test("the board judges UI surface sign-off as the gate does, caches it per head+
   });
   assert.equal(movedSibling.prs.find((entry) => entry.number === 3).gate, "pending");
   assert.deepEqual(movedSibling.state.uiSurfaceByHead, {});
+});
+
+test("ensureLabel runs lazily only when at least one PR needs the stalled label added, and at most once per run", async () => {
+  const quiet = fakeGithub({ pages: [[node({ number: 1 })]] });
+  await shepherd.run({ github: quiet, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(quiet.labelCalls, []);
+
+  const alreadyLabeled = fakeGithub({
+    pages: [[node({ number: 1, labels: ["vouch:trusted", "land", "stalled"], threads: [false] })]],
+    state: boardState({ stalled: { 1: { key: "old", commentId: 42 } } }),
+  });
+  await shepherd.run({ github: alreadyLabeled, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(alreadyLabeled.labelCalls, []);
+
+  const clearing = fakeGithub({
+    pages: [[node({ number: 1, labels: ["vouch:trusted", "stalled"], updatedAt: ago(2) })]],
+    state: boardState({ stalled: { 1: { key: "old", commentId: 42 } } }),
+  });
+  await shepherd.run({ github: clearing, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(clearing.labelCalls, []);
+
+  const flaggingTwo = fakeGithub({
+    pages: [[node({ number: 1, threads: [false] }), node({ number: 2, threads: [false] })]],
+    labelMissing: true,
+  });
+  await shepherd.run({ github: flaggingTwo, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(flaggingTwo.labelCalls.map((call) => call.kind), ["getLabel", "createLabel"]);
+});
+
+test("the cache-usage guard dispatches caches.yml above 7.5 GB, respects dryRun, and never breaks the shepherd on error", async () => {
+  const under = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsage: 7.5e9 });
+  const underBoard = await shepherd.run({ github: under, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(under.calls.filter((call) => call.kind === "dispatch"), []);
+  assert.deepEqual(underBoard.actions, []);
+
+  const over = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsage: 10.83e9 });
+  const overBoard = await shepherd.run({ github: over, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(
+    over.calls.filter((call) => call.kind === "dispatch").map((call) => call.params),
+    [{ owner: "o", repo: "r", workflow_id: "caches.yml", ref: "main" }],
+  );
+  assert.deepEqual(overBoard.actions, [{ action: "prune-caches", bytes: 10.83e9 }]);
+
+  const dry = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsage: 9.2e9 });
+  const dryBoard = await shepherd.run({ github: dry, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.deepEqual(dry.calls, []);
+  assert.deepEqual(dryBoard.actions, [{ action: "would-prune-caches", bytes: 9.2e9 }]);
+
+  const warnings = [];
+  const recorder = { info() {}, warning(message) { warnings.push(message); } };
+  const usageFailed = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsageError: new Error("API down") });
+  await shepherd.run({ github: usageFailed, context, core: recorder, now: NOW, appToken: "" });
+  assert.match(warnings.join("\n"), /cache usage guard: API down/);
+
+  warnings.length = 0;
+  const dispatchFailed = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsage: 8.1e9, dispatchError: new Error("dispatch 502") });
+  await shepherd.run({ github: dispatchFailed, context, core: recorder, now: NOW, appToken: "" });
+  assert.match(warnings.join("\n"), /cache usage guard: dispatch 502/);
 });

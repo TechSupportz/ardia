@@ -1,18 +1,11 @@
 mod devtools;
 mod menu;
 
-#[cfg(not(target_os = "macos"))]
-#[path = "app_commands/fallback.rs"]
-mod platform;
-#[cfg(target_os = "macos")]
-#[path = "app_commands/macos.rs"]
-mod platform;
-
+pub use crate::platform::app_commands::*;
 pub use menu::{
     deferred_fullscreen_deadline_fires, defers_until_webkit_full_screen_exits,
     is_settings_menu_command, leaves_webkit_full_screen,
 };
-pub use platform::*;
 
 use ardia_engine::TabAction;
 use ardia_state::windows::WindowKind;
@@ -1970,6 +1963,14 @@ mod tests {
             menu(&app, cx, "copyUrl");
             assert_eq!(taken(), 0);
             mock.set_awaiting_first_document(app.engine_tab(&tab).expect("a live tab"), true);
+            menu(&app, cx, "copyUrl");
+            assert_eq!(
+                taken(),
+                0,
+                "Copy Link answers from what the app already knows, never asking the engine"
+            );
+            app.resync();
+            settle(&app, cx);
             menu(&app, cx, "copyUrl");
             assert_eq!(taken(), 1);
         }

@@ -1,26 +1,15 @@
-#[cfg_attr(target_os = "linux", path = "linux.rs")]
-#[cfg_attr(not(target_os = "linux"), path = "fcntl.rs")]
-mod socket;
-
-cfg_select! {
-    target_os = "macos" => {
-        fn set_address_length(addr: &mut libc::sockaddr_un, len: libc::socklen_t) {
-            addr.sun_len = len as u8;
-        }
-    }
-    _ => {
-        fn set_address_length(_: &mut libc::sockaddr_un, _: libc::socklen_t) {}
-    }
-}
+use crate::platform::set_address_length;
 
 use std::time::{Duration, Instant};
 
 use super::super::WRITE_TIMEOUT;
 use super::super::dial::time_left;
 use super::{SOCKET_POLL, STOPPED, StreamParts, validated_unix_socket_path};
-use socket::open_nonblocking_unix_socket;
+use crate::platform::plugin_socket::open_nonblocking_unix_socket;
 
-fn unix_sockaddr(path: &std::path::Path) -> Result<(libc::sockaddr_un, libc::socklen_t), String> {
+pub(crate) fn unix_sockaddr(
+    path: &std::path::Path,
+) -> Result<(libc::sockaddr_un, libc::socklen_t), String> {
     use std::os::unix::ffi::OsStrExt as _;
     let bytes = path.as_os_str().as_bytes();
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -37,7 +26,7 @@ fn unix_sockaddr(path: &std::path::Path) -> Result<(libc::sockaddr_un, libc::soc
     Ok((addr, addr_len))
 }
 
-fn connect_unix_nonblocking(
+pub(crate) fn connect_unix_nonblocking(
     path: &std::path::Path,
     deadline: Instant,
     canceled: &dyn Fn() -> bool,
@@ -45,7 +34,7 @@ fn connect_unix_nonblocking(
     connect_unix_nonblocking_with_wait(path, deadline, canceled, &mut std::thread::park_timeout)
 }
 
-fn connect_unix_nonblocking_with_wait(
+pub(crate) fn connect_unix_nonblocking_with_wait(
     path: &std::path::Path,
     deadline: Instant,
     canceled: &dyn Fn() -> bool,

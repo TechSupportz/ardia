@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -43,7 +43,7 @@ const runCheck = (script, setup) => {
   }
 };
 
-for (const name of ["build", "intel-build", "sign-package", "appcast-deltas", "intel-sign-package"]) {
+for (const name of ["build", "intel-build", "sign-package", "appcast-deltas", "intel-sign-package", "intel-appcast-deltas"]) {
   test(`${name} passes the clean-tree check with an explicit gpui_ref checked out into gpui/`, () => {
     const result = runCheck(checkFor(name), (workspace) => {
       repo(join(workspace, "gpui"));
@@ -74,5 +74,35 @@ for (const name of ["build", "intel-build", "sign-package", "appcast-deltas", "i
     assert.notEqual(result.status, 0);
     assert.match(result.stdout, /Cargo\.toml/);
     assert.match(result.stdout, /gpui\/stray\.txt/);
+  });
+}
+
+for (const name of ["build", "intel-build"]) {
+  test(`${name} prunes only transient target files and leaves both checkouts clean`, (t) => {
+    const workspace = mkdtempSync(join(tmpdir(), "release-cache-"));
+    t.after(() => rmSync(workspace, { recursive: true, force: true }));
+    repo(workspace);
+    const tree = join(workspace, "gpui");
+    repo(tree);
+    const target = join(workspace, ".gpui-target");
+    const profile = jobs[name].env.METAL_PROFILE;
+    const drop = ["ardia", "libardia_app.rlib", "doc/index.html", "incremental/state", "deps/test.d", "build/helper/out/helper.dSYM/file", "test.rcgu.o"];
+    const keep = ["build/ardia-app/hash/out/ardia", "build/ardia-app/hash/out/libardia_app-hash.rlib", "build/ardia/hash/out/ardia.dSYM/file", ".fingerprint/hash/dep-bin-ardia", "deps/libtest.rlib"];
+    for (const file of [...drop, ...keep]) {
+      const path = join(target, profile, file);
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, "data");
+    }
+    const script = jobs[name].steps.find((step) => step.id === "prepare-cache").run;
+    const result = spawnSync("bash", ["-ec", 'PORT_SHA=$(git -C "$GPUI_TREE" rev-parse HEAD)\n' + script], {
+      env: { ...scrubbedGitEnv(), GPUI_TREE: tree, GPUI_TARGET_DIR: target, METAL_PROFILE: profile, GITHUB_WORKSPACE: process.cwd(), XCODE: "27A" },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    for (const file of drop) assert.ok(!existsSync(join(target, profile, file)), file);
+    for (const file of keep) assert.ok(existsSync(join(target, profile, file)), file);
+    assert.ok(existsSync(join(target, "gpui-source-times.json")));
+    const clean = spawnSync("bash", ["-ec", checkFor(name)], { cwd: workspace, env: scrubbedGitEnv(), encoding: "utf8" });
+    assert.equal(clean.status, 0, clean.stdout + clean.stderr);
   });
 }

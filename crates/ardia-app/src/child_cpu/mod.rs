@@ -1,23 +1,9 @@
 use std::cell::Cell;
 
 use crate::busy_tabs::CpuReading;
-
-#[cfg_attr(target_os = "linux", path = "linux.rs")]
-#[cfg_attr(target_os = "macos", path = "macos.rs")]
-#[cfg_attr(windows, path = "windows.rs")]
-mod platform;
-
-#[cfg(not(target_os = "macos"))]
-mod stub;
+use crate::platform::child_cpu as platform;
 
 pub use platform::{gpu_processes, sample};
-
-#[cfg(any(windows, target_os = "linux", test))]
-mod counters;
-#[cfg(any(windows, test))]
-pub(crate) use counters::bytes_from_memory_counters;
-#[cfg(any(windows, target_os = "linux", test))]
-pub(crate) use counters::collect_descendants;
 
 thread_local! {
     static SHARED_FOOTPRINT: Cell<Option<u64>> = const { Cell::new(None) };
@@ -39,7 +25,7 @@ impl Drop for SharedFootprint {
     }
 }
 
-fn take_shared_footprint() -> Option<u64> {
+pub(crate) fn take_shared_footprint() -> Option<u64> {
     SHARED_FOOTPRINT.with(Cell::take)
 }
 
@@ -83,6 +69,7 @@ pub fn argv_of(procargs: &[u8]) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::child_counters::{bytes_from_memory_counters, collect_descendants};
 
     #[test]
     fn only_page_renderers_are_watched() {

@@ -48,9 +48,7 @@ impl RestMark {
 }
 
 pub(super) struct CachedPageSnapshot {
-    pub(super) key: PageSnapKey,
-    pub(super) scale: u32,
-    pub(super) epoch: (u64, u64),
+    pub(super) key: super::SnapshotKey<PageSnapKey, crate::host::PipTabs>,
     pub(super) snapshot: Rc<gpui::SceneSnapshot>,
     pub(super) scroll_bounds: Bounds<Pixels>,
     pub(super) scroll_child_bounds: Rc<Vec<Bounds<Pixels>>>,
@@ -116,6 +114,14 @@ pub(super) fn drop_slot(slot: &str) {
 
 pub(super) fn rest(window: &str, current: &ProfileId, order: &[ProfileId]) {
     PAGE_SNAPSHOTS.with_borrow_mut(|map| keep_at_rest(map, window, current, order));
+}
+
+pub(crate) fn trim_inactive(active_profiles: &std::collections::HashSet<ProfileId>) -> usize {
+    PAGE_SNAPSHOTS.with_borrow_mut(|map| {
+        let before = map.len();
+        map.retain(|_, kept| active_profiles.contains(&kept.profile));
+        before.saturating_sub(map.len())
+    })
 }
 
 fn insert<T>(
@@ -277,7 +283,9 @@ mod tests {
         visual.composite_mac_glass(true);
         browser.patch(
             cx,
-            ardia_state::settings::SettingsPatch::new().set("playingNowAcrossProfiles", shared),
+            ardia_state::settings::SettingsPatch::new()
+                .set("playingNowAcrossProfiles", shared)
+                .set("showTopAppBadges", true),
         );
         let first = browser.active();
         let slot = format!("{}:{}", browser.window, browser.profile());
@@ -316,8 +324,8 @@ mod tests {
         browser.redraw(cx);
         browser.redraw(cx);
         let expected_height = cached(&slot, |entry| {
-            assert!(!entry.key.docked);
-            Some(entry.key.player_height)
+            assert!(!entry.key.content.docked);
+            Some(entry.key.content.player_height)
         })
         .expect("undocked player");
         super::super::DOCKED.with_borrow_mut(|slots| slots.insert(slot.clone(), true));
@@ -326,9 +334,9 @@ mod tests {
             window.draw(cx).clear(cx);
         });
         let rows = cached(&slot, |entry| {
-            assert!(!entry.key.docked);
-            assert_eq!(entry.key.player_height, expected_height);
-            (entry.key.player_height != 0).then(|| Rc::clone(&entry.snapshot))
+            assert!(!entry.key.content.docked);
+            assert_eq!(entry.key.content.player_height, expected_height);
+            (entry.key.content.player_height != 0).then(|| Rc::clone(&entry.snapshot))
         })
         .expect("cached rows beside live media");
         browser.host.set_now_playing(&music, Some(song), now_ms());
@@ -348,13 +356,30 @@ mod tests {
             std::time::Duration::from_millis(crate::sidebar::tab_badge_motion::BADGE_MS + 1);
         browser.host.set_media_pip_open(&pip, true);
         browser.redraw(cx);
+        assert!(cached(&slot, |_| Some(())).is_none());
         crate::sidebar::motion_clock::advance(badge);
         browser.redraw(cx);
-        assert!(
-            cached(&slot, |_| Some(())).is_none(),
-            "PiP stays live after its badge settles"
+        let settled = cached(&slot, |entry| Some(Rc::clone(&entry.snapshot)))
+            .expect("settled PiP badge should allow row reuse");
+        assert!(!Rc::ptr_eq(&settled, &rows));
+        let built = crate::sidebar::tab_row::rows_built();
+        visual.simulate_event(swipe_event(at, -5.0, ScrollPhase::Changed));
+        browser.redraw(cx);
+        assert_eq!(crate::sidebar::tab_row::rows_built(), built);
+        assert_eq!(
+            cached(&slot, |entry| Some(Rc::ptr_eq(&entry.snapshot, &settled))),
+            Some(true)
         );
+        browser.host.set_media_pip_open(&first, true);
         browser.host.set_media_pip_open(&pip, false);
+        browser.redraw(cx);
+        assert!(cached(&slot, |_| Some(())).is_none());
+        crate::sidebar::motion_clock::advance(badge);
+        browser.redraw(cx);
+        let moved = cached(&slot, |entry| Some(Rc::clone(&entry.snapshot)))
+            .expect("the badge moved to a different tab");
+        assert!(!Rc::ptr_eq(&moved, &settled));
+        browser.host.set_media_pip_open(&first, false);
         browser.redraw(cx);
         crate::sidebar::motion_clock::advance(badge);
         browser.redraw(cx);

@@ -1,15 +1,6 @@
-#[cfg(not(target_os = "macos"))]
-#[path = "dialogs/gpui.rs"]
-mod platform;
-#[cfg(target_os = "macos")]
-#[path = "dialogs/macos.rs"]
-mod platform;
-
 use ardia_state::WindowId;
 use ardia_ui::{Confirmation, NativeMenuItem};
 use futures::channel::oneshot;
-#[cfg(target_os = "macos")]
-pub(crate) use platform::sheet_parent;
 
 use crate::coordinator::AppCoordinator;
 
@@ -40,14 +31,27 @@ impl AppCoordinator {
                 crate::menu_test::describe(&items)
             );
         }
+        let art = crate::native_ui::platform::prepare_menu_art(&items).map(|decode| {
+            crate::counted::prepare_in_background(
+                self.background_executor.get(),
+                "menu-art",
+                decode,
+            )
+        });
         self.spawn_under(crate::counted::token(), async move {
-            crate::popup_host::popup_menu(
-                &items,
-                bounds,
-                Box::new(move |chosen| {
-                    let _ = answer.send(chosen);
-                }),
-            );
+            let art = match art {
+                Some(art) => art.await.ok(),
+                None => None,
+            };
+            crate::native_ui::platform::with_menu_art(art, || {
+                crate::popup_host::popup_menu(
+                    &items,
+                    bounds,
+                    Box::new(move |chosen| {
+                        let _ = answer.send(chosen);
+                    }),
+                );
+            });
         });
         reply
     }

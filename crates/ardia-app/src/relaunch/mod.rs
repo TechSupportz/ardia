@@ -1,5 +1,5 @@
 #[cfg(unix)]
-mod unix;
+pub(crate) mod unix;
 #[cfg(any(windows, test))]
 mod windows;
 
@@ -11,25 +11,14 @@ use windows as platform;
 use std::path::{Path, PathBuf};
 
 use crate::coordinator::{AppCoordinator, CoordinatorConfig};
+use crate::platform::take_update;
 
 pub(crate) fn names_data_dir(config: &CoordinatorConfig) -> bool {
     config.scratch || config.data_dir_from_env
 }
 
-cfg_select! {
-    target_os = "linux" => {
-        use crate::linux_update_kind::take_relaunch as take_update;
-        pub(crate) use unix::platform::package_launcher;
-    }
-    _ => {
-        fn take_update(_: bool) -> Option<RelaunchTarget> {
-            None
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RelaunchFlags(Vec<String>);
+pub struct RelaunchFlags(pub(crate) Vec<String>);
 
 impl RelaunchFlags {
     pub(crate) fn from_launch(config: &crate::cli::LaunchConfig) -> Self {
@@ -51,10 +40,10 @@ impl RelaunchFlags {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RelaunchTarget {
     pub(crate) program: PathBuf,
-    data_dir: PathBuf,
-    named: bool,
-    background: bool,
-    flags: RelaunchFlags,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) named: bool,
+    pub(crate) background: bool,
+    pub(crate) flags: RelaunchFlags,
 }
 
 impl RelaunchTarget {
@@ -96,18 +85,6 @@ impl RelaunchTarget {
         })
     }
 
-    #[cfg(any(windows, target_os = "linux", test))]
-    fn apply_environment(&self, command: &mut std::process::Command) {
-        use crate::cli::{BACKGROUND_ENV, DATA_DIR_ENV};
-        command.env_remove(DATA_DIR_ENV).env_remove(BACKGROUND_ENV);
-        if self.named {
-            command.env(DATA_DIR_ENV, &self.data_dir);
-        }
-        if self.background {
-            command.env(BACKGROUND_ENV, "1");
-        }
-    }
-
     pub(crate) fn start(&self) -> std::io::Result<()> {
         if !platform::available(&self.program) {
             return Err(std::io::Error::other("restart target no longer available"));
@@ -143,4 +120,4 @@ pub(crate) fn if_chosen(app: &AppCoordinator) {
 }
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;

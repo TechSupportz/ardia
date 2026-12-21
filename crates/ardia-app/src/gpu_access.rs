@@ -1,9 +1,4 @@
-#[cfg(target_os = "macos")]
-#[path = "gpu_access/macos.rs"]
-mod platform;
-#[cfg(not(target_os = "macos"))]
-#[path = "gpu_access/other.rs"]
-mod platform;
+use crate::platform::gpu_access as platform;
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;

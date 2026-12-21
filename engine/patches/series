@@ -37,6 +37,7 @@ chromium chromium-capture-wake-lock-awake-only.patch
 chromium chromium-fullscreen-ignores-own-capture.patch
 chromium chromium-device-emulation-size-reset.patch
 chromium chromium-devtools-find-detach-keeps-selection.patch
+chromium chromium-devtools-device-mode-first-fit.patch
 chromium chromium-extension-install-prompt-hook.patch
 chromium chromium-action-popup-hook.patch
 chromium chromium-linux-settings-overrides.patch linux,win
@@ -134,6 +135,8 @@ chromium chromium-webstore-icon-optional.patch
 chromium chromium-enterprise-context-info.patch
 chromium chromium-password-store-conditional-writes.patch
 chromium chromium-mac-passkey-configured-cached.patch mac
+chromium chromium-mac-token-watcher-shared.patch mac
+chromium chromium-mac-secure-enclave-token-watcher.patch mac
 chromium chromium-mac-window-restoration.patch mac
 chromium chromium-ardia-layer.patch mac
 chromium chromium-session-ending-hook.patch mac
@@ -164,6 +167,7 @@ chromium chromium-linux-ime-password-copies.patch linux
 chromium chromium-linux-floating-windows.patch linux
 chromium chromium-linux-hosted-browser-windows.patch linux
 chromium chromium-linux-wayland-hosted-pages.patch linux
+chromium chromium-linux-wayland-tab-drag.patch linux
 
 chromium chromium-blink-page-snapshot.patch
 chromium chromium-agent-tab-interceptors.patch
@@ -173,6 +177,7 @@ chromium chromium-ardia-container-partitions.patch
 chromium chromium-adaptive-dark-web-content.patch
 chromium chromium-hidden-document-pip-focus.patch
 chromium chromium-extension-tab-opener.patch
+chromium chromium-extension-tab-activation.patch linux
 chromium chromium-hidden-window-navigate.patch
 chromium chromium-hosted-link-preview.patch linux
 chromium chromium-idle-timers-off.patch mac,linux
@@ -180,6 +185,7 @@ chromium chromium-isolated-world-trusted-events.patch linux,win
 chromium chromium-lazy-subframe-input-hook.patch linux,win
 chromium chromium-blink-memory-monitor-off.patch
 chromium chromium-selector-token-collector-fast-path.patch
+chromium chromium-viz-compositor-hang-watchdog.patch
 
 layer engine/chromium
 layer engine/ardiacore mac

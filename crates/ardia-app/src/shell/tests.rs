@@ -1,9 +1,11 @@
+use ardia_platform::{HostCapabilities, OsKind};
+
 use super::DownloadsQuestion;
 
 #[test]
 fn windows_claims_its_app_id_before_any_window_opens() {
     assert_eq!(super::WINDOWS_APP_ID, "Ardia.Browser");
-    let shell = include_str!("../shell.rs");
+    let shell = include_str!("mod.rs");
     let (_, install) = shell.split_once("pub fn install(").expect("install");
     let (_, body) = install.split_once(") {").expect("the body");
     assert!(
@@ -217,7 +219,11 @@ fn a_shown_settings_window_never_stands_in_for_a_minimized_or_closed_browser_win
         .expect("a main window");
     let browser: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
     let settings: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
-    app.bridge.lock().gpui.insert(main.clone(), browser);
+    {
+        let mut bridge = app.bridge.lock();
+        bridge.gpui.insert(main.clone(), browser);
+        bridge.mirror_escape_facts(&main);
+    }
     let only_settings = move |window: &mut gpui::Window| window.window_handle() == settings;
     let only_browser = move |window: &mut gpui::Window| window.window_handle() == browser;
 
@@ -354,9 +360,16 @@ fn the_last_window_quits_only_when_no_window_opened_before_the_check_ran(
     app.open_home_window_now(None);
     let main = app.store().snapshot().window_order[0].clone();
     let browser: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
-    app.bridge.lock().gpui.insert(main.clone(), browser);
+    {
+        let mut bridge = app.bridge.lock();
+        bridge.gpui.insert(main.clone(), browser);
+        bridge.mirror_escape_facts(&main);
+    }
     let mut shell = super::Shell::new(app.clone(), super::ShellMode::Standalone);
-    assert_eq!(shell.quits_with_last_window, !cfg!(target_os = "macos"));
+    assert_eq!(
+        shell.quits_with_last_window,
+        HostCapabilities::current().quits_with_last_window()
+    );
     shell.quits_with_last_window = true;
     cx.update(|cx| super::watch_closed_windows(app.clone(), cx));
     let run_out_checks = |shell: &mut super::Shell, cx: &mut gpui::TestAppContext| {
@@ -419,7 +432,7 @@ fn only_the_mac_shell_keeps_running_once_the_last_window_closes(cx: &mut gpui::T
 
     assert_eq!(
         app.take_effects().contains(&ShellEffect::Quit),
-        !cfg!(target_os = "macos"),
+        HostCapabilities::current().quits_with_last_window(),
         "Windows and Linux quit with their last window, the Mac keeps its dock"
     );
 }
@@ -449,7 +462,11 @@ fn a_relaunch_in_the_same_pump_as_the_last_window_closing_opens_a_window(
     shell.quits_with_last_window = true;
 
     app.effect(ShellEffect::WindowsRanOut);
-    mock.emit(EngineEvent::WindowRequested);
+    mock.emit(EngineEvent::WindowRequested {
+        private: false,
+        urls: Vec::new(),
+        activation: Default::default(),
+    });
     cx.update(|cx| {
         let _ = shell.run_pump(cx);
     });
@@ -641,6 +658,73 @@ fn the_intro_handoff_never_activates_ardia_even_once_the_intro_has_closed(
 }
 
 #[gpui::test]
+fn the_intro_closing_while_active_hands_activation_to_onboarding_over_the_browser(
+    cx: &mut gpui::TestAppContext,
+) {
+    use ardia_engine::{BrowserEngine, MockBrowserEngine};
+    use ardia_state::ids::IdGen;
+    use ardia_ui::UiHost;
+    use ardia_ui::host::UtilityWindowKind;
+    use std::sync::Arc;
+
+    struct Blank;
+    impl gpui::Render for Blank {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+
+    for (was_active, background) in [(true, false), (false, false), (true, true)] {
+        let store = Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(
+            "intro-closed",
+        )));
+        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+        let app = crate::AppCoordinator::new(
+            store,
+            engine,
+            crate::CoordinatorConfig {
+                background,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let browser: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
+        let onboarding: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
+        let mut shell = super::Shell::new(app.clone(), super::ShellMode::Standalone);
+        shell
+            .utility
+            .insert(UtilityWindowKind::Onboarding, onboarding);
+        app.intro_closed(was_active);
+        let effects = app.take_effects();
+        assert_eq!(
+            effects,
+            vec![crate::ShellEffect::IntroClosed { was_active }]
+        );
+        cx.update(|cx| {
+            browser
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            for effect in effects {
+                shell.apply(effect, cx);
+            }
+            let expected = if was_active && !background {
+                onboarding
+            } else {
+                browser
+            };
+            assert_eq!(
+                cx.active_window(),
+                Some(expected),
+                "intro was active {was_active}, background {background}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
 fn closing_a_little_ardia_placeholder_stops_counting_it_as_floating(cx: &mut gpui::TestAppContext) {
     use ardia_engine::{BrowserEngine, MockBrowserEngine};
     use ardia_state::ids::IdGen;
@@ -678,7 +762,7 @@ fn the_downloads_question_names_what_cancels_them() {
     );
     assert_eq!(closing.keep, "Keep Downloading");
     let quitting = DownloadsQuestion::new(3, true);
-    let (word, verb) = if cfg!(target_os = "windows") {
+    let (word, verb) = if OsKind::current().is_windows() {
         ("Exit", "exit")
     } else {
         ("Quit", "quit")
@@ -725,10 +809,10 @@ fn a_pump_that_stays_busy_gives_the_platform_a_turn_before_pumping_again(
         }
     }
     app.take_effects();
-    let (sender, wakes) = futures::channel::mpsc::unbounded();
+    let (sender, wakes) = super::wake_channel();
     let backlog = sender.clone();
     app.set_waker(move || {
-        let _ = sender.unbounded_send(());
+        let _ = sender.try_send(());
     });
     let shell = super::Shell::new(app.clone(), super::ShellMode::Standalone);
     let runs = Arc::new(AtomicUsize::new(0));
@@ -745,7 +829,7 @@ fn a_pump_that_stays_busy_gives_the_platform_a_turn_before_pumping_again(
         other_turn.load(Ordering::SeqCst) && first < BUSY_JOBS,
         "a pump that ends busy yields before pumping again, so other main-thread work runs ({first} busy jobs ran first)"
     );
-    let first_backlog = backlog.len();
+    let first_backlog = backlog.max_capacity() - backlog.capacity();
     let mut before = first;
     for _ in 0..3 {
         cx.executor().advance_clock(super::pump::PLATFORM_TURN);
@@ -756,9 +840,9 @@ fn a_pump_that_stays_busy_gives_the_platform_a_turn_before_pumping_again(
             "each turn pumps once more and yields again ({before} then {after})"
         );
         assert!(
-            backlog.len() <= first_backlog,
+            backlog.max_capacity() - backlog.capacity() <= first_backlog,
             "busy turns drain the wakes they already served ({} queued, {first_backlog} after the first turn)",
-            backlog.len()
+            backlog.max_capacity() - backlog.capacity()
         );
         before = after;
     }
@@ -776,16 +860,24 @@ fn an_idle_shell_waits_for_a_wake_and_stops_when_the_channel_closes() {
     let _scope = crate::control_scope::ControlScope::isolated();
     let world = crate::tab_lifecycle::tests::World::new(0);
     let mut shell = super::Shell::new(world.app, super::ShellMode::Standalone);
-    let (sender, mut wakes) = futures::channel::mpsc::unbounded();
+    let (sender, mut wakes) = super::wake_channel();
     let mut next = || {
         shell
             .wait_for_pump(&mut wakes, |_| panic!("no menu is pending"))
             .now_or_never()
     };
     assert_eq!(next(), None);
-    sender.unbounded_send(()).unwrap();
-    assert_eq!(next(), Some(true));
-    assert_eq!(next(), None);
+    for _ in 0..4 {
+        sender.try_send(()).unwrap();
+        for _ in 0..1024 {
+            assert!(matches!(
+                sender.try_send(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(()))
+            ));
+        }
+        assert_eq!(next(), Some(true));
+        assert_eq!(next(), None);
+    }
     drop(sender);
     assert_eq!(next(), Some(false));
 }
